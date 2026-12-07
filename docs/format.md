@@ -1,7 +1,7 @@
 # byob-sync storage format, version 1 (draft)
 
 Status: draft, written from the implementation. Covers plaintext and
-end-to-end encrypted segments. Key wrapping, checkpoints and compaction come
+end-to-end encrypted segments and key files. Checkpoints and compaction come
 later and will be added here before the format is frozen.
 
 ## Assumptions about storage
@@ -16,6 +16,7 @@ namespace, and every file is immutable once named.
 
 ```text
 byob/v1/<dataset>/dataset.cbor
+byob/v1/<dataset>/keys/<keyId>.cbor
 byob/v1/<dataset>/sites/<siteId>/seg/<seq:012>-<hash16>.seg
 ```
 
@@ -27,9 +28,15 @@ byob/v1/<dataset>/sites/<siteId>/seg/<seq:012>-<hash16>.seg
   digits. `hash16` is the first 8 bytes of the segment's SHA-256, in hex.
 - Readers ignore every other name: temp files, sync-client conflict copies
   (`… (conflicted copy).seg`), OS junk.
-- `dataset.cbor` is the deterministic CBOR map `{"dataset": <id>, "format": 1}`.
-  Concurrent first writers write identical bytes. Readers do not depend on it
-  in version 1.
+- `dataset.cbor` is the deterministic CBOR map
+  `{"dataset": <id>, "encrypted": bool, "format": 1}`. A missing `encrypted`
+  means plaintext. `createDataset` writes it, or the first device to flush
+  does. Concurrent first writers with the same setting write identical bytes.
+  Before its first write, a device checks that its own setting matches
+  (`BYOB_ENCRYPTION_MISMATCH` otherwise). A partial or corrupt `dataset.cbor`
+  makes the device refuse to write until it reads cleanly.
+- `keys/<keyId>.cbor` exists only for keys created with a passphrase (see
+  [Key files](#key-files)).
 
 ## Segment file
 
@@ -112,8 +119,38 @@ segments are counted, not applied, and retried on the next pull in case a key
 arrives. Because the AAD names the location, a sealed segment moved to
 another seq, site or dataset, or relabelled to another key id, fails to open.
 
-Rotation: add a new key and make it current. Old segments stay readable as
-long as devices keep the old key.
+### Key files
+
+`keys/<keyId>.cbor` is the deterministic CBOR map
+
+```text
+{ "check": bytes(16), "created": uint, "keyId": text, "wraps": [wrap, …] }
+passphrase wrap = { "ct", "kind": "passphrase", "m", "nonce", "p", "salt", "t" }
+recovery wrap   = { "ct", "kind": "recovery", "nonce", "salt" }
+```
+
+- `check` is the first 16 bytes of
+  `HMAC-SHA256(HKDF-SHA256(key, info "byob/key-check/v1"), CBOR {"dataset", "keyId"})`.
+  A device verifies its current key against it before its first write
+  (`BYOB_KEY_MISMATCH` otherwise), so a wrong raw key cannot write segments
+  no one else can read.
+- `created` orders keys. Unlocking makes the newest key it opens current.
+- Each wrap seals the 32-byte key with XChaCha20-Poly1305 under a key
+  encryption key (KEK) with AAD = CBOR
+  `{"dataset", "keyId", "kind", "purpose": "byob/key-wrap/v1"}`:
+  - passphrase: `KEK = Argon2id(NFKC(passphrase), salt(16), m KiB, t, p)`.
+    The default cost is m = 19456, t = 2, p = 1. Readers skip wraps above
+    m = 1 GiB, t = 16 or p = 16, because storage chooses these numbers.
+  - recovery: `KEK = HKDF-SHA256(code, salt, info "byob/recovery/v1")`, where
+    `code` is 20 random bytes shown to the user once as 32 Crockford base32
+    characters in groups of four.
+
+Rotation: `rotateKey` adds a new key and makes it current. Old segments stay readable as
+long as devices keep the old key. A new key is wrapped under the passphrase and
+a new recovery code, never under an old key, so a revoked device that kept the
+old key cannot unwrap it. Revoking a device also needs new storage
+credentials. `changePassphrase` rewrites the passphrase wraps and keeps the
+recovery wraps.
 
 Threat model: storage is honest but curious, and may also delete, withhold,
 reorder or forge files. Encryption guarantees confidentiality and integrity,
