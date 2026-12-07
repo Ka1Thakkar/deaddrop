@@ -13,7 +13,15 @@ export type ByobErrorCode =
   /** A segment fails authentication: wrong key, or tampered with. */
   | "BYOB_DECRYPT"
   /** A plaintext segment appeared in a dataset this device reads encrypted. */
-  | "BYOB_PLAINTEXT";
+  | "BYOB_PLAINTEXT"
+  /** `createDataset` found the dataset already exists. */
+  | "BYOB_DATASET_EXISTS"
+  /** A passphrase or recovery code unlocks no key. */
+  | "BYOB_UNLOCK"
+  /** A keyring's key differs from the key storage knows under that id. */
+  | "BYOB_KEY_MISMATCH"
+  /** The dataset is encrypted and this device has no keyring, or the reverse. */
+  | "BYOB_ENCRYPTION_MISMATCH";
 
 /** Failures carry a stable code; callers classify by code, never by message. */
 export class ByobError extends Error {

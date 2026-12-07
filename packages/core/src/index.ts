@@ -33,10 +33,27 @@ export {
 } from "./schema.ts";
 export {
   SyncEngine,
-  datasetRoot,
   newId,
   openSync,
   type FlushResult,
   type PullResult,
   type SyncOptions,
 } from "./engine.ts";
+export {
+  DEFAULT_KDF,
+  changePassphrase,
+  checkKeyring,
+  createDataset,
+  datasetRoot,
+  formatRecoveryCode,
+  inspectDataset,
+  parseRecoveryCode,
+  rotateKey,
+  unlockWithPassphrase,
+  unlockWithRecoveryCode,
+  type CreateDatasetOptions,
+  type CreatedDataset,
+  type DatasetInfo,
+  type KdfParams,
+  type RotateKeyOptions,
+} from "./keys.ts";
