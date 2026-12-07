@@ -34,7 +34,7 @@ describe("deterministic simulation", () => {
   });
 
   // The harness must be able to fail: each injected bug is caught within the budget.
-  for (const hook of ["ignoreSiteTiebreak", "skipHlcObserve", "markUnreadableApplied", "acceptPlaintext"] as const) {
+  for (const hook of ["ignoreSiteTiebreak", "skipHlcObserve", "markUnreadableApplied", "acceptPlaintext", "compactUncovered"] as const) {
     it(`catches the injected bug ${hook}`, async () => {
       const run = await runSeeds(1, Math.min(budget, 2_000), { hooks: { [hook]: true }, stopOnFailure: true });
       expect(run.failures.length).toBeGreaterThan(0);

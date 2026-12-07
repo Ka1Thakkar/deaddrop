@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -32,5 +32,7 @@ describe("two SQLite databases through a folder", () => {
     expect(a.trim()).toBe(b.trim());
     const count = new DatabaseSync(join(folder, "a.db")).prepare("SELECT count(*) AS n FROM notes").get() as { n: number };
     expect(count.n).toBeGreaterThan(0);
+    const files = readdirSync(join(folder, "store"), { recursive: true }).map(String);
+    expect(files.some((name) => name.endsWith(".ckpt"))).toBe(true);
   }, 120_000);
 });

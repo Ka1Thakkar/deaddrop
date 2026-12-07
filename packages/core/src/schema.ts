@@ -41,6 +41,7 @@ export interface TestHooks {
   readonly skipHlcObserve?: boolean;
   readonly markUnreadableApplied?: boolean;
   readonly acceptPlaintext?: boolean;
+  readonly compactUncovered?: boolean;
 }
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -82,7 +83,8 @@ CREATE TABLE IF NOT EXISTS byob_site (
   hlc INTEGER NOT NULL DEFAULT 0,
   last_seq INTEGER NOT NULL DEFAULT 0,
   capture INTEGER NOT NULL DEFAULT 1,
-  clock_ms INTEGER
+  clock_ms INTEGER,
+  own_seq INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS byob_cells (
   tbl TEXT NOT NULL,
@@ -101,6 +103,29 @@ CREATE TABLE IF NOT EXISTS byob_dirty (
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS byob_applied (
   key TEXT PRIMARY KEY
+) WITHOUT ROWID;
+-- The fold of every segment this site has written, up to byob_site.own_seq:
+-- exactly what its next checkpoint must hold.
+CREATE TABLE IF NOT EXISTS byob_own (
+  tbl TEXT NOT NULL,
+  pk NOT NULL,
+  col TEXT NOT NULL,
+  hlc INTEGER NOT NULL,
+  site TEXT NOT NULL,
+  value,
+  PRIMARY KEY (tbl, pk, col)
+) WITHOUT ROWID;
+-- Checkpoints this site wrote, with the local clock time, for the grace period.
+CREATE TABLE IF NOT EXISTS byob_ckpts (
+  seq INTEGER PRIMARY KEY,
+  key TEXT NOT NULL,
+  at INTEGER
+);
+-- Segments this database wrote and recorded, and the first checkpoint that
+-- covers each. Compaction deletes only these, never another writer's files.
+CREATE TABLE IF NOT EXISTS byob_written (
+  key TEXT PRIMARY KEY,
+  ckpt INTEGER
 ) WITHOUT ROWID;
 `;
 

@@ -15,6 +15,10 @@
  * 4. Monotonic frontiers: a device's applied-segment set never shrinks,
  *    except when it is restored from a backup.
  * 5. Nothing is left pending: `byob_dirty` is empty everywhere.
+ * The oracle folds every segment and checkpoint left in storage, so a
+ * compaction that deletes anything a checkpoint does not cover shows up as
+ * a device holding cells the oracle lacks, or as a lost edit.
+ *
  * 6. Encrypted runs: segments that storage forges (plaintext, unknown key,
  *    or sealed under a guessed key) are refused by every device, never
  *    merged, and excluded from the oracle.
@@ -134,6 +138,9 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     if (trace.length > 400) trace.shift();
   };
 
+  // Checkpoint and compact far more eagerly than the defaults, so runs exercise it.
+  const checkpointEvery = rng.int(1, 5);
+  const compactAfterMs = rng.pick([0, 500, 5_000]);
   const open = async (name: string, database: DatabaseSync): Promise<SyncEngine> =>
     openSync({
       db: nodeSqliteDriver(database),
@@ -143,6 +150,9 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       random: rng,
       ...(encrypted ? { keyring: keyringFor(name)! } : {}),
       maxCellsPerSegment: 8,
+      checkpointEvery,
+      compactAfterMs,
+      clock: { now: () => deviceClock(devices.find((device) => device.name === name)!) },
       testHooks: hooks,
     });
 
@@ -342,13 +352,14 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     for (const [key, bytes] of store.allObjects()) {
       if (!key.startsWith(root)) continue;
       const [site, folder, name] = key.slice(root.length).split("/");
-      if (!site || folder !== "seg" || !name || !parseSegmentName(name) || forged.has(key)) continue;
+      const parsed = name ? parseSegmentName(name) : undefined;
+      if (!site || !parsed || folder !== (parsed.checkpoint ? "ckpt" : "seg") || forged.has(key)) continue;
       try {
-        cells.push(...decodeSegment(bytes, { dataset: DATASET, site, name }, fullKeyring).cells);
+        cells.push(...decodeSegment(bytes, { dataset: DATASET, site, name: name! }, fullKeyring).cells);
         segments += 1;
       } catch (error) {
         if (!(error instanceof ByobError)) throw error;
-        throw new InvariantViolation(`storage holds an invalid segment ${key}: ${error.message}`);
+        throw new InvariantViolation(`storage holds an invalid file ${key}: ${error.message}`);
       }
     }
     const winners = foldCells(cells);
@@ -370,7 +381,9 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       const actualCells = (readAll(device.database, "SELECT tbl, pk, col, hlc, site, value FROM byob_cells"))
         .map((row) => canonicalCell(toCell(row))).sort();
       if (actualCells.join("\n") !== expectedCells.join("\n")) {
-        throw new InvariantViolation(`${device.name} byob_cells differ from the oracle (${actualCells.length} vs ${expectedCells.length} cells)`);
+        const extra = actualCells.filter((cell) => !expectedCells.includes(cell)).slice(0, 3);
+        const missing = expectedCells.filter((cell) => !actualCells.includes(cell)).slice(0, 3);
+        throw new InvariantViolation(`${device.name} byob_cells differ from the oracle (${actualCells.length} vs ${expectedCells.length} cells)\n  device has ${extra.join(" ; ")}\n  oracle has ${missing.join(" ; ")}`);
       }
       for (const [table, spec] of Object.entries(SIM_SCHEMA)) {
         const columns = [spec.pk, ...Object.keys(spec.columns)].map(quoteIdentifier).join(", ");

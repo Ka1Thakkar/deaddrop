@@ -4,21 +4,24 @@
  * at any await is therefore equivalent to stopping the process at that point,
  * which is exactly what the simulator exercises.
  *
- * Storage layout (milestone 1):
+ * Storage layout:
  *
  * ```text
  * byob/v1/<dataset>/dataset.cbor
+ * byob/v1/<dataset>/keys/<keyId>.cbor
  * byob/v1/<dataset>/sites/<siteId>/seg/<seq:012>-<hash16>.seg
+ * byob/v1/<dataset>/sites/<siteId>/ckpt/<seq:012>-<hash16>.ckpt
  * ```
  *
- * Each site writes only under its own `sites/<siteId>/`, and never rewrites a
- * file, so no storage-level locking or compare-and-swap is ever needed.
+ * Each site writes only under its own `sites/<siteId>/`, never rewrites a
+ * file, and deletes only its own files that a checkpoint covers, so no
+ * storage-level locking or compare-and-swap is ever needed.
  */
 
 import { validateKeyring, type Keyring } from "./crypto.ts";
 import { checkKeyring, datasetMarkerBytes, datasetMarkerKey, datasetRoot, parseDatasetMarker } from "./keys.ts";
 import { ByobError, type ByobErrorCode } from "./errors.ts";
-import type { BlobStore, Random, SqlDriver, SqlRow, SqlValue } from "./ports.ts";
+import type { BlobStore, Clock, Random, SqlDriver, SqlRow, SqlValue } from "./ports.ts";
 import {
   BYOB_TABLES_SQL,
   EXISTS_COLUMN,
@@ -47,12 +50,25 @@ export interface SyncOptions {
   readonly keyring?: Keyring;
   /** Maximum cells per segment; a row's cells are never split across segments. */
   readonly maxCellsPerSegment?: number;
+  /** Write a checkpoint once this many of this site's segments are not yet covered by one (default 64). */
+  readonly checkpointEvery?: number;
+  /**
+   * Wall clock for compaction. Without one, checkpoints are still written
+   * but no segment is ever deleted.
+   */
+  readonly clock?: Clock;
+  /**
+   * How long a checkpoint must have existed before the segments it covers
+   * are deleted (default 7 days), so slow sync clients deliver it everywhere
+   * first.
+   */
+  readonly compactAfterMs?: number;
   /** Simulator-only bug injection. */
   readonly testHooks?: TestHooks;
 }
 
 export interface PullResult {
-  /** Segments merged into the local database. */
+  /** Segments and checkpoints merged into the local database. */
   readonly applied: number;
   /** Segments listed but not readable yet (absent, partial, or corrupt); retried next time. */
   readonly unreadable: number;
@@ -73,10 +89,16 @@ export interface FlushResult {
   readonly segment?: string;
   /** Set when this database was found to be a restored or cloned copy and took a new site id. */
   readonly newSiteId?: string;
+  /** Key of the checkpoint written by this flush, if any. */
+  readonly checkpoint?: string;
+  /** Files of this site deleted because a checkpoint old enough covers them. */
+  readonly deleted?: number;
 }
 
 const DATASET_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const DEFAULT_MAX_CELLS = 50_000;
+const DEFAULT_CHECKPOINT_EVERY = 64;
+const DEFAULT_COMPACT_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 
 export function newId(random: Random): string {
   return toHex(random.bytes(16));
@@ -150,55 +172,72 @@ export class SyncEngine {
     return { pull, flush };
   }
 
-  /** Read every segment this database has not merged yet. */
+  /**
+   * Read everything this database has not merged yet: checkpoints first,
+   * marking the segments each one covers as applied, then the remaining
+   * segments.
+   */
   async pull(): Promise<PullResult> {
-    const { db, store, dataset } = this.#options;
+    const { db, store } = this.#options;
     const sitesPrefix = `${this.#root}/sites/`;
     const keys = await store.list(sitesPrefix);
-    const appliedRows = await db.all("SELECT key FROM byob_applied");
-    const applied = new Set(appliedRows.map((row) => String(row["key"])));
+    const applied = new Set((await db.all("SELECT key FROM byob_applied")).map((row) => String(row["key"])));
     const candidates = keys
       .map((key) => parseKey(sitesPrefix, key))
-      .filter((candidate) => candidate !== undefined && !applied.has(candidate.key))
-      .sort((a, b) => (a!.site < b!.site ? -1 : a!.site > b!.site ? 1 : a!.seq - b!.seq)) as ParsedKey[];
-    let appliedCount = 0;
-    let unreadable = 0;
-    let tooNew = 0;
-    let rejected = 0;
-    for (const candidate of candidates) {
-      const bytes = await store.get(candidate.key);
-      let segment: Segment;
-      try {
-        if (!bytes) throw new ByobError("BYOB_FORMAT", "Segment is not visible yet");
-        const expected = { dataset, site: candidate.site, name: candidate.name };
-        try {
-          segment = decodeSegment(bytes, expected, this.#options.keyring);
-        } catch (error) {
-          if (!(this.#options.testHooks?.acceptPlaintext && error instanceof ByobError && error.code === "BYOB_PLAINTEXT")) throw error;
-          segment = decodeSegment(bytes, expected);
-        }
-        validateCells(segment.cells);
-      } catch (error) {
-        if (!(error instanceof ByobError)) throw error;
-        if (error.code === "BYOB_FORMAT_TOO_NEW") {
-          tooNew += 1;
-        } else if (REJECTED_CODES.has(error.code)) {
-          rejected += 1;
-        } else {
-          unreadable += 1;
-          if (this.#options.testHooks?.markUnreadableApplied) {
-            await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [candidate.key]);
-          }
-        }
-        continue;
-      }
-      await this.#apply(segment, candidate.key);
-      appliedCount += 1;
+      .filter((candidate): candidate is ParsedKey => candidate !== undefined && !applied.has(candidate.key))
+      .sort((a, b) => (a.site < b.site ? -1 : a.site > b.site ? 1 : a.seq - b.seq));
+    const counts = { applied: 0, unreadable: 0, tooNew: 0, rejected: 0 };
+    for (const checkpoint of candidates.filter((candidate) => candidate.checkpoint)) {
+      const segment = await this.#read(checkpoint, counts);
+      if (!segment) continue;
+      const covered = (segment.covers ?? []).map((name) => `${sitesPrefix}${checkpoint.site}/seg/${name}`);
+      await this.#apply(segment, checkpoint.key, covered);
+      for (const key of covered) applied.add(key);
+      counts.applied += 1;
     }
-    return { applied: appliedCount, unreadable, tooNew, rejected };
+    for (const candidate of candidates.filter((candidate) => !candidate.checkpoint && !applied.has(candidate.key))) {
+      const segment = await this.#read(candidate, counts);
+      if (!segment) continue;
+      await this.#apply(segment, candidate.key);
+      counts.applied += 1;
+    }
+    return counts;
   }
 
-  async #apply(segment: Segment, key: string): Promise<void> {
+  /** Fetch and verify one file; on failure count why and return undefined. */
+  async #read(candidate: ParsedKey, counts: { unreadable: number; tooNew: number; rejected: number }): Promise<Segment | undefined> {
+    const { db, store, dataset } = this.#options;
+    try {
+      const bytes = await store.get(candidate.key);
+      if (!bytes) throw new ByobError("BYOB_FORMAT", "File is not visible yet");
+      const expected = { dataset, site: candidate.site, name: candidate.name };
+      let segment: Segment;
+      try {
+        segment = decodeSegment(bytes, expected, this.#options.keyring);
+      } catch (error) {
+        if (!(this.#options.testHooks?.acceptPlaintext && error instanceof ByobError && error.code === "BYOB_PLAINTEXT")) throw error;
+        segment = decodeSegment(bytes, expected);
+      }
+      validateCells(segment.cells);
+      return segment;
+    } catch (error) {
+      if (!(error instanceof ByobError)) throw error;
+      if (error.code === "BYOB_FORMAT_TOO_NEW") {
+        counts.tooNew += 1;
+      } else if (REJECTED_CODES.has(error.code)) {
+        counts.rejected += 1;
+      } else {
+        counts.unreadable += 1;
+        if (this.#options.testHooks?.markUnreadableApplied) {
+          await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [candidate.key]);
+        }
+      }
+      return undefined;
+    }
+  }
+
+  /** Merge one segment or checkpoint in one transaction, recording it and the segments it covers as applied. */
+  async #apply(segment: Segment, key: string, covered: readonly string[] = []): Promise<void> {
     const { db } = this.#options;
     await db.transaction(async () => {
       const dirtyBefore = await this.#dirtyCount();
@@ -213,6 +252,7 @@ export class SyncEngine {
       }
       await db.exec(this.#mergeSql);
       await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [key]);
+      for (const coveredKey of covered) await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [coveredKey]);
       await db.run("UPDATE byob_site SET capture = 1 WHERE id = 1");
       if ((await this.#dirtyCount()) !== dirtyBefore) {
         throw new ByobError("BYOB_INVARIANT", "Applying incoming changes recorded new local changes");
@@ -220,12 +260,29 @@ export class SyncEngine {
     });
   }
 
-  /** Write every pending local change as one new immutable segment. */
+  /**
+   * Write every pending local change as one new immutable segment, write a
+   * checkpoint when enough segments have accumulated, and delete this site's
+   * files that an old enough checkpoint covers.
+   */
   async flush(): Promise<FlushResult> {
-    const { db, store, dataset } = this.#options;
     const newSiteId = await this.#detectRestore();
     const cells = await this.#pendingCells();
-    if (cells.length === 0) return newSiteId ? { cells: 0, newSiteId } : { cells: 0 };
+    let segment: string | undefined;
+    if (cells.length > 0) segment = await this.#writeSegment(cells);
+    const checkpoint = await this.#maybeCheckpoint();
+    const deleted = await this.#compact();
+    return {
+      cells: cells.length,
+      ...(segment ? { segment } : {}),
+      ...(newSiteId ? { newSiteId } : {}),
+      ...(checkpoint ? { checkpoint } : {}),
+      ...(deleted > 0 ? { deleted } : {}),
+    };
+  }
+
+  async #writeSegment(cells: readonly Cell[]): Promise<string> {
+    const { db, store, dataset, keyring, random } = this.#options;
     await this.#checkDataset();
     // Reserve the seq before writing: a crash after the put can then never make
     // this site reuse a seq, which is what restore detection relies on.
@@ -234,7 +291,6 @@ export class SyncEngine {
       const row = await this.#site();
       return { site: String(row["site_id"]), seq: Number(row["last_seq"]) };
     });
-    const { keyring, random } = this.#options;
     const encoded = encodeSegment({ dataset, site, seq, cells }, keyring ? { keyring, random } : undefined);
     const key = `${this.#root}/sites/${site}/seg/${encoded.name}`;
     await store.put(key, encoded.bytes);
@@ -246,33 +302,115 @@ export class SyncEngine {
              AND (SELECT hlc FROM byob_cells c WHERE c.tbl = ? AND c.pk = ? AND c.col = ?) = ?`,
           [cell.table, cell.pk, cell.column, cell.table, cell.pk, cell.column, cell.hlc],
         );
+        // byob_own stays the fold of this site's written segments. A segment
+        // that landed without this transaction committing is dominated by the
+        // next one, which re-sends every cell still dirty.
+        await db.run(
+          `INSERT INTO byob_own (tbl, pk, col, hlc, site, value) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = excluded.value
+           WHERE excluded.hlc > byob_own.hlc OR (excluded.hlc = byob_own.hlc AND excluded.site > byob_own.site)`,
+          [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value],
+        );
       }
+      await db.run("UPDATE byob_site SET own_seq = max(own_seq, ?) WHERE id = 1", [seq]);
       await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [key]);
+      await db.run("INSERT OR IGNORE INTO byob_written (key) VALUES (?)", [key]);
     });
-    return { cells: cells.length, segment: key, ...(newSiteId ? { newSiteId } : {}) };
+    return key;
   }
 
   /**
-   * If storage holds a segment from this site with a higher seq than this
-   * database ever reserved, this database is a restored backup or a clone.
-   * Writing on as the same site would reuse seqs and stamps, so take a new
-   * site id. Everything local is kept and the old site's segments are pulled
-   * like any other site's.
+   * Once `checkpointEvery` recorded segments are not yet covered, write a
+   * checkpoint: the fold of every segment this site recorded (`byob_own`),
+   * listing the names of those still in storage.
+   */
+  async #maybeCheckpoint(): Promise<string | undefined> {
+    const { db, store, dataset, keyring, random, clock } = this.#options;
+    const every = this.#options.checkpointEvery ?? DEFAULT_CHECKPOINT_EVERY;
+    const [row] = await db.all("SELECT site_id, own_seq, (SELECT count(*) FROM byob_written WHERE ckpt IS NULL) AS pending FROM byob_site WHERE id = 1");
+    if (Number(row!["pending"]) === 0 || Number(row!["pending"]) < every) return undefined;
+    const site = String(row!["site_id"]);
+    const seq = Number(row!["own_seq"]);
+    await this.#checkDataset();
+    const segPrefix = `${this.#root}/sites/${site}/seg/`;
+    const written = (await db.all("SELECT key FROM byob_written ORDER BY key")).map((r) => String(r["key"]));
+    const covers = written.filter((key) => key.startsWith(segPrefix)).map((key) => key.slice(segPrefix.length));
+    const cells = (await db.all("SELECT tbl, pk, col, hlc, site, value FROM byob_own ORDER BY tbl, pk, col")).map(toCell);
+    const encoded = encodeSegment({ dataset, site, seq, cells, covers }, keyring ? { keyring, random } : undefined, true);
+    const key = `${this.#root}/sites/${site}/ckpt/${encoded.name}`;
+    await store.put(key, encoded.bytes);
+    await db.transaction(async () => {
+      await db.run("INSERT OR REPLACE INTO byob_ckpts (seq, key, at) VALUES (?, ?, ?)", [seq, key, clock ? clock.now() : null]);
+      await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [key]);
+      for (const name of covers) {
+        await db.run("UPDATE byob_written SET ckpt = ? WHERE key = ? AND ckpt IS NULL", [seq, segPrefix + name]);
+      }
+    });
+    return key;
+  }
+
+  /**
+   * Delete the segments this database wrote that its newest checkpoint older
+   * than the grace period covers, and its own older checkpoints. That
+   * checkpoint is read back and verified first, so a write that never fully
+   * landed covers nothing. Files other writers made are never touched.
+   */
+  async #compact(): Promise<number> {
+    const { db, store, dataset, keyring, clock } = this.#options;
+    if (!clock) return 0;
+    const graceMs = this.#options.compactAfterMs ?? DEFAULT_COMPACT_AFTER_MS;
+    const [newest] = await db.all("SELECT seq, key FROM byob_ckpts WHERE at IS NOT NULL AND at <= ? ORDER BY seq DESC LIMIT 1", [clock.now() - graceMs]);
+    if (!newest) return 0;
+    const upto = Number(newest["seq"]);
+    const uncovered = this.#options.testHooks?.compactUncovered ? " OR ckpt IS NULL" : "";
+    const segments = (await db.all(`SELECT key FROM byob_written WHERE ckpt <= ?${uncovered}`, [upto])).map((r) => String(r["key"]));
+    const checkpoints = (await db.all("SELECT key FROM byob_ckpts WHERE seq < ?", [upto])).map((r) => String(r["key"]));
+    if (segments.length === 0 && checkpoints.length === 0) return 0;
+    const checkpointKey = String(newest["key"]);
+    const site = checkpointKey.slice(`${this.#root}/sites/`.length).split("/")[0]!;
+    try {
+      const bytes = await store.get(checkpointKey);
+      if (!bytes) return 0;
+      decodeSegment(bytes, { dataset, site, name: checkpointKey.slice(checkpointKey.lastIndexOf("/") + 1) }, keyring);
+    } catch (error) {
+      if (error instanceof ByobError) return 0;
+      throw error;
+    }
+    for (const key of segments) {
+      await store.delete(key);
+      await db.run("DELETE FROM byob_written WHERE key = ?", [key]);
+    }
+    for (const key of checkpoints) {
+      await store.delete(key);
+      await db.run("DELETE FROM byob_ckpts WHERE key = ?", [key]);
+    }
+    return segments.length + checkpoints.length;
+  }
+
+  /**
+   * If storage holds a segment or checkpoint from this site with a higher
+   * seq than this database ever reserved, this database is a restored backup
+   * or a clone. Writing on as the same site would reuse seqs and stamps, so
+   * take a new site id, and start a fresh own-log. Everything local is kept
+   * and the old site's files are pulled like any other site's.
    */
   async #detectRestore(): Promise<string | undefined> {
     const { db, store, random } = this.#options;
     const site = await this.#site();
     const siteId = String(site["site_id"]);
-    const prefix = `${this.#root}/sites/${siteId}/seg/`;
-    const keys = await store.list(prefix);
     let highest = 0;
-    for (const key of keys) {
-      const parsed = parseSegmentName(key.slice(prefix.length));
-      if (parsed && parsed.seq > highest) highest = parsed.seq;
+    for (const key of await store.list(`${this.#root}/sites/${siteId}/`)) {
+      const parsed = parseKey(`${this.#root}/sites/`, key);
+      if (parsed && parsed.site === siteId && parsed.seq > highest) highest = parsed.seq;
     }
     if (highest <= Number(site["last_seq"])) return undefined;
     const fresh = newId(random);
-    await db.run("UPDATE byob_site SET site_id = ?, last_seq = 0 WHERE id = 1 AND site_id = ?", [fresh, siteId]);
+    await db.transaction(async () => {
+      await db.run("UPDATE byob_site SET site_id = ?, last_seq = 0, own_seq = 0 WHERE id = 1 AND site_id = ?", [fresh, siteId]);
+      await db.run("DELETE FROM byob_own");
+      await db.run("DELETE FROM byob_ckpts");
+      await db.run("DELETE FROM byob_written");
+    });
     return fresh;
   }
 
@@ -344,15 +482,28 @@ interface ParsedKey {
   readonly site: string;
   readonly name: string;
   readonly seq: number;
+  readonly checkpoint: boolean;
 }
 
+/** `sites/<site>/seg/<name>.seg` or `sites/<site>/ckpt/<name>.ckpt`; anything else is ignored. */
 function parseKey(sitesPrefix: string, key: string): ParsedKey | undefined {
   if (!key.startsWith(sitesPrefix)) return undefined;
   const parts = key.slice(sitesPrefix.length).split("/");
-  if (parts.length !== 3 || parts[1] !== "seg" || !/^[0-9a-f]{32}$/.test(parts[0]!)) return undefined;
+  if (parts.length !== 3 || !/^[0-9a-f]{32}$/.test(parts[0]!)) return undefined;
   const parsed = parseSegmentName(parts[2]!);
-  if (!parsed) return undefined;
-  return { key, site: parts[0]!, name: parts[2]!, seq: parsed.seq };
+  if (!parsed || parts[1] !== (parsed.checkpoint ? "ckpt" : "seg")) return undefined;
+  return { key, site: parts[0]!, name: parts[2]!, seq: parsed.seq, checkpoint: parsed.checkpoint };
+}
+
+function toCell(row: SqlRow): Cell {
+  return {
+    table: String(row["tbl"]),
+    pk: row["pk"] ?? null,
+    column: String(row["col"]),
+    hlc: row["hlc"] as bigint,
+    site: String(row["site"]),
+    value: row["value"] ?? null,
+  };
 }
 
 /** Reject cells the merge must never see; the whole segment is then treated as unreadable. */

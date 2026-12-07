@@ -22,6 +22,10 @@ const engine = await openSync({
   schema: { notes: { pk: "id", columns: { title: lww(), body: lww(), n: lww() } } },
   dataset: "two-process",
   random: { bytes: (length) => new Uint8Array(randomBytes(length)) },
+  // Checkpoint and compact aggressively so deletion runs on a real folder.
+  checkpointEvery: 5,
+  compactAfterMs: 1_000,
+  clock: { now: () => Date.now() },
 });
 
 const deadline = Date.now() + Number(seconds) * 1000;
