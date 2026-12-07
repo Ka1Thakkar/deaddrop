@@ -117,6 +117,19 @@ export interface FlushResult {
 const DATASET_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const DEFAULT_MAX_CELLS = 50_000;
 const DEFAULT_CHECKPOINT_EVERY = 64;
+/** Staging for the cells a flush just wrote, so its bookkeeping is two statements, not two per cell. */
+const FLUSHED_TABLE_SQL = `
+CREATE TEMP TABLE IF NOT EXISTS byob_flushed (
+  tbl TEXT NOT NULL,
+  pk NOT NULL,
+  col TEXT NOT NULL,
+  hlc INTEGER NOT NULL,
+  site TEXT NOT NULL,
+  value,
+  PRIMARY KEY (tbl, pk, col)
+);
+DELETE FROM temp.byob_flushed;
+`;
 const DEFAULT_SNAPSHOT_EVERY = 256;
 const DEFAULT_COMPACT_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -351,23 +364,28 @@ export class SyncEngine {
     const key = `${this.#root}/sites/${site}/seg/${encoded.name}`;
     await store.put(key, encoded.bytes);
     await db.transaction(async () => {
-      for (const cell of cells) {
-        // A cell edited again since it was read stays pending.
+      await db.exec(FLUSHED_TABLE_SQL);
+      for (let offset = 0; offset < cells.length; offset += 100) {
+        const chunk = cells.slice(offset, offset + 100);
         await db.run(
-          `DELETE FROM byob_dirty WHERE tbl = ? AND pk = ? AND col = ?
-             AND (SELECT hlc FROM byob_cells c WHERE c.tbl = ? AND c.pk = ? AND c.col = ?) = ?`,
-          [cell.table, cell.pk, cell.column, cell.table, cell.pk, cell.column, cell.hlc],
-        );
-        // byob_own stays the fold of this site's written segments. A segment
-        // that landed without this transaction committing is dominated by the
-        // next one, which re-sends every cell still dirty.
-        await db.run(
-          `INSERT INTO byob_own (tbl, pk, col, hlc, site, value) VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = excluded.value
-           WHERE excluded.hlc > byob_own.hlc OR (excluded.hlc = byob_own.hlc AND excluded.site > byob_own.site)`,
-          [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value],
+          `INSERT INTO temp.byob_flushed (tbl, pk, col, hlc, site, value) VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?)").join(", ")}`,
+          chunk.flatMap((cell) => [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value]),
         );
       }
+      // A cell edited again since it was read stays pending.
+      await db.run(
+        `DELETE FROM byob_dirty WHERE (tbl, pk, col) IN (
+           SELECT f.tbl, f.pk, f.col FROM temp.byob_flushed f
+           JOIN byob_cells c ON c.tbl = f.tbl AND c.pk = f.pk AND c.col = f.col AND c.hlc = f.hlc)`,
+      );
+      // byob_own stays the fold of this site's written segments. A segment
+      // that landed without this transaction committing is dominated by the
+      // next one, which re-sends every cell still dirty.
+      await db.run(
+        `INSERT INTO byob_own (tbl, pk, col, hlc, site, value) SELECT tbl, pk, col, hlc, site, value FROM temp.byob_flushed WHERE true
+         ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = excluded.value
+         WHERE excluded.hlc > byob_own.hlc OR (excluded.hlc = byob_own.hlc AND excluded.site > byob_own.site)`,
+      );
       await db.run("UPDATE byob_site SET own_seq = max(own_seq, ?) WHERE id = 1", [seq]);
       await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [key]);
       await db.run("INSERT OR IGNORE INTO byob_written (key) VALUES (?)", [key]);
@@ -555,31 +573,42 @@ export class SyncEngine {
     // Leave room for the header, the trailing hash, and in sealed files the
     // envelope, the Poly1305 tag and up to 12.5% PADMÉ padding.
     const byteBudget = Math.floor(this.#maxBytes / 1.13) - 1024;
-    const rows = (await db.all(
-      `SELECT d.tbl, d.pk, d.col, c.hlc, c.site, c.value
-       FROM byob_dirty d JOIN byob_cells c ON c.tbl = d.tbl AND c.pk = d.pk AND c.col = d.col
-       ORDER BY d.tbl, d.pk, d.col`,
-    )).map(toCell);
+    // Read the backlog in pages with a keyset cursor, so draining a large
+    // backlog reads each pending cell about once. A page always holds whole
+    // rows: SQLite tables have at most 2000 columns.
+    const pageSize = Math.max(cellLimit, 2048) + 1;
     const cells: Cell[] = [];
     let bytes = 0;
     let oversized = 0;
-    for (let start = 0; start < rows.length;) {
-      let end = start + 1;
-      const identity = `${rows[start]!.table}\u0000${rowIdentity(rows[start]!.pk)}`;
-      while (end < rows.length && `${rows[end]!.table}\u0000${rowIdentity(rows[end]!.pk)}` === identity) end += 1;
-      const row = rows.slice(start, end);
-      start = end;
-      const rowBytes = encodeCbor(row.map((cell) => [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value])).length;
-      if (rowBytes > byteBudget) {
-        oversized += 1;
-        continue;
+    let cursor: Cell | undefined;
+    for (;;) {
+      const page = (await db.all(
+        `SELECT d.tbl, d.pk, d.col, c.hlc, c.site, c.value
+         FROM byob_dirty d JOIN byob_cells c ON c.tbl = d.tbl AND c.pk = d.pk AND c.col = d.col
+         ${cursor ? "WHERE (d.tbl, d.pk, d.col) > (?, ?, ?)" : ""}
+         ORDER BY d.tbl, d.pk, d.col LIMIT ?`,
+        cursor ? [cursor.table, cursor.pk, cursor.column, pageSize] : [pageSize],
+      )).map(toCell);
+      const full = page.length === pageSize;
+      const rows = groupRows(page);
+      // The last row of a full page may continue on the next page.
+      if (full) rows.pop();
+      for (const row of rows) {
+        const rowBytes = encodeCbor(row.map((cell) => [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value])).length;
+        if (rowBytes > byteBudget) {
+          oversized += 1;
+          continue;
+        }
+        if (cells.length > 0 && (cells.length + row.length > cellLimit || bytes + rowBytes > byteBudget)) return { cells, oversized };
+        cells.push(...row);
+        bytes += rowBytes;
       }
-      if (cells.length > 0 && (cells.length + row.length > cellLimit || bytes + rowBytes > byteBudget)) break;
-      cells.push(...row);
-      bytes += rowBytes;
+      if (!full) return { cells, oversized };
+      cursor = rows.at(-1)?.at(-1);
+      if (!cursor) throw new ByobError("BYOB_INVARIANT", "A row has more cells than a page holds");
     }
-    return { cells, oversized };
   }
+
 
 
   /**
@@ -654,6 +683,19 @@ function validateCells(cells: readonly Cell[]): void {
       throw new ByobError("BYOB_FORMAT", "Segment cell is invalid");
     }
   }
+}
+
+/** Split cells ordered by (table, pk, column) into rows. */
+function groupRows(cells: readonly Cell[]): Cell[][] {
+  const rows: Cell[][] = [];
+  let identity: string | undefined;
+  for (const cell of cells) {
+    const next = `${cell.table}\u0000${rowIdentity(cell.pk)}`;
+    if (next !== identity) rows.push([]);
+    identity = next;
+    rows.at(-1)!.push(cell);
+  }
+  return rows;
 }
 
 function rowIdentity(pk: SqlValue): string {
