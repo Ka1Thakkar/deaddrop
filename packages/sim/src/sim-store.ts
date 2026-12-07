@@ -94,7 +94,8 @@ export class SimStore {
         guard("put");
         this.#write(key, bytes.slice(), observer);
         if (this.#rng.chance(this.faults.strayFileChance)) {
-          const stray = this.#rng.chance(0.5)
+          // A stray file sits beside the real one and never replaces it.
+          const stray = this.#rng.chance(0.5) && key.endsWith(".seg")
             ? key.replace(/\.seg$/, " (conflicted copy).seg")
             : key.replace(/[^/]+$/, ".DS_Store");
           this.#write(stray, this.#rng.bytes(this.#rng.int(0, 64)), observer);
