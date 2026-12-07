@@ -14,3 +14,25 @@ export {
   type EncodedSegment,
   type Segment,
 } from "./segment.ts";
+export {
+  EXISTS_COLUMN,
+  lww,
+  mergeSql,
+  quoteIdentifier,
+  triggersSql,
+  validateSchema,
+  type ColumnPolicy,
+  type LwwPolicy,
+  type Schema,
+  type TableSpec,
+  type TestHooks,
+} from "./schema.ts";
+export {
+  SyncEngine,
+  datasetRoot,
+  newId,
+  openSync,
+  type FlushResult,
+  type PullResult,
+  type SyncOptions,
+} from "./engine.ts";

@@ -1,0 +1,256 @@
+/**
+ * Table registration and everything generated from it: byob-owned tables,
+ * capture triggers, and the merge/projection SQL that applies incoming cells.
+ *
+ * The CRDT state lives in `byob_cells`, one row per (table, pk, column) holding
+ * the winning value and the (hlc, site) stamp that wrote it. Column `-` is the
+ * row-existence register (1 = alive, 0 = deleted). App tables are projections
+ * of that state: a row is written to the app table only when it is alive and
+ * every registered column has a value, so cells that arrive before their row
+ * wait in `byob_cells` instead of being lost.
+ */
+
+import { ByobError } from "./errors.ts";
+import { hlcNextSql } from "./hlc.ts";
+
+export interface LwwPolicy {
+  readonly kind: "lww";
+}
+
+/** Last-writer-wins register per column, ordered by (hlc, site). */
+export function lww(): LwwPolicy {
+  return { kind: "lww" };
+}
+
+export type ColumnPolicy = LwwPolicy;
+
+export interface TableSpec {
+  /** A single TEXT or BLOB primary key column holding globally unique ids (UUIDv7 recommended). */
+  readonly pk: string;
+  readonly columns: Readonly<Record<string, ColumnPolicy>>;
+}
+
+export type Schema = Readonly<Record<string, TableSpec>>;
+
+/** The row-existence register's column name; never a valid SQL identifier, so it cannot collide. */
+export const EXISTS_COLUMN = "-";
+
+/** Deliberate bugs the simulator injects to prove it can catch them. Never set these in an app. */
+export interface TestHooks {
+  readonly ignoreSiteTiebreak?: boolean;
+  readonly skipHlcObserve?: boolean;
+  readonly markUnreadableApplied?: boolean;
+}
+
+const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+export function validateSchema(schema: Schema): void {
+  const tables = Object.entries(schema);
+  if (tables.length === 0) throw new ByobError("BYOB_SCHEMA", "Register at least one table");
+  for (const [table, spec] of tables) {
+    assertIdentifier(table, "table");
+    if (table.toLowerCase().startsWith("byob_")) throw new ByobError("BYOB_SCHEMA", `Table name ${table} is reserved`);
+    assertIdentifier(spec.pk, "primary key");
+    const columns = Object.keys(spec.columns);
+    if (columns.length === 0) throw new ByobError("BYOB_SCHEMA", `Table ${table} registers no columns`);
+    for (const column of columns) {
+      assertIdentifier(column, "column");
+      if (column === spec.pk) throw new ByobError("BYOB_SCHEMA", `Primary key ${table}.${column} is not a synced column`);
+      if (spec.columns[column]?.kind !== "lww") throw new ByobError("BYOB_SCHEMA", `Unsupported policy for ${table}.${column}`);
+    }
+  }
+}
+
+function assertIdentifier(name: string, what: string): void {
+  if (!IDENTIFIER.test(name)) throw new ByobError("BYOB_SCHEMA", `Invalid ${what} name: ${JSON.stringify(name)}`);
+}
+
+export function quoteIdentifier(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+export function quoteText(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+export const BYOB_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS byob_site (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  dataset TEXT NOT NULL,
+  site_id TEXT NOT NULL,
+  hlc INTEGER NOT NULL DEFAULT 0,
+  last_seq INTEGER NOT NULL DEFAULT 0,
+  capture INTEGER NOT NULL DEFAULT 1,
+  clock_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS byob_cells (
+  tbl TEXT NOT NULL,
+  pk NOT NULL,
+  col TEXT NOT NULL,
+  hlc INTEGER NOT NULL,
+  site TEXT NOT NULL,
+  value,
+  PRIMARY KEY (tbl, pk, col)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS byob_dirty (
+  tbl TEXT NOT NULL,
+  pk NOT NULL,
+  col TEXT NOT NULL,
+  PRIMARY KEY (tbl, pk, col)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS byob_applied (
+  key TEXT PRIMARY KEY
+) WITHOUT ROWID;
+`;
+
+export const INCOMING_TABLE_SQL = `
+CREATE TEMP TABLE IF NOT EXISTS byob_incoming (
+  tbl TEXT NOT NULL,
+  pk NOT NULL,
+  col TEXT NOT NULL,
+  hlc INTEGER NOT NULL,
+  site TEXT NOT NULL,
+  value
+);
+DELETE FROM temp.byob_incoming;
+`;
+
+/**
+ * Trigger time source: SQLite's own clock, unless `byob_site.clock_ms` is set.
+ * Only tests and the simulator set it.
+ */
+const NOW_MS_SQL = "coalesce(clock_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER))";
+const STAMP_SQL = `UPDATE byob_site SET hlc = ${hlcNextSql("hlc", NOW_MS_SQL)} WHERE id = 1;`;
+const CAPTURE_ON = "(SELECT capture FROM byob_site WHERE id = 1) = 1";
+
+function upsertCell(table: string, pkExpr: string, column: string, valueExpr: string, condition = ""): string {
+  return `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
+    SELECT ${quoteText(table)}, ${pkExpr}, ${quoteText(column)}, hlc, site_id, ${valueExpr}
+    FROM byob_site WHERE id = 1${condition ? ` AND ${condition}` : ""}
+    ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = excluded.value;`;
+}
+
+function markDirty(table: string, pkExpr: string, column: string, condition = ""): string {
+  return `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col)
+    SELECT ${quoteText(table)}, ${pkExpr}, ${quoteText(column)}${condition ? ` WHERE ${condition}` : ""};`;
+}
+
+function changed(column: string): string {
+  const name = quoteIdentifier(column);
+  return `(OLD.${name} IS NOT NEW.${name} OR typeof(OLD.${name}) IS NOT typeof(NEW.${name}))`;
+}
+
+function triggerNames(table: string): readonly string[] {
+  return ["ai", "au", "ad"].map((suffix) => quoteIdentifier(`byob_${table}_${suffix}`));
+}
+
+/** Drop and recreate the capture triggers so they always match the registration. */
+export function triggersSql(table: string, spec: TableSpec): string {
+  const t = quoteIdentifier(table);
+  const pk = quoteIdentifier(spec.pk);
+  const columns = Object.keys(spec.columns);
+  const [insertName, updateName, deleteName] = triggerNames(table);
+  const newPk = `NEW.${pk}`;
+  const insertBody = [
+    STAMP_SQL,
+    upsertCell(table, newPk, EXISTS_COLUMN, "1"),
+    markDirty(table, newPk, EXISTS_COLUMN),
+    ...columns.flatMap((column) => [
+      upsertCell(table, newPk, column, `NEW.${quoteIdentifier(column)}`),
+      markDirty(table, newPk, column),
+    ]),
+  ];
+  const updateBody = [
+    `SELECT RAISE(ABORT, 'byob-sync: the primary key of a synced row cannot change') WHERE OLD.${pk} IS NOT NEW.${pk};`,
+    STAMP_SQL,
+    ...columns.flatMap((column) => [
+      upsertCell(table, newPk, column, `NEW.${quoteIdentifier(column)}`, changed(column)),
+      markDirty(table, newPk, column, changed(column)),
+    ]),
+  ];
+  const deleteBody = [
+    STAMP_SQL,
+    upsertCell(table, `OLD.${pk}`, EXISTS_COLUMN, "0"),
+    markDirty(table, `OLD.${pk}`, EXISTS_COLUMN),
+  ];
+  return [
+    ...triggerNames(table).map((name) => `DROP TRIGGER IF EXISTS ${name};`),
+    `CREATE TRIGGER ${insertName} AFTER INSERT ON ${t} WHEN ${CAPTURE_ON} BEGIN\n${insertBody.join("\n")}\nEND;`,
+    `CREATE TRIGGER ${updateName} AFTER UPDATE ON ${t} WHEN ${CAPTURE_ON} BEGIN\n${updateBody.join("\n")}\nEND;`,
+    `CREATE TRIGGER ${deleteName} AFTER DELETE ON ${t} WHEN ${CAPTURE_ON} BEGIN\n${deleteBody.join("\n")}\nEND;`,
+  ].join("\n");
+}
+
+/**
+ * Stamp rows that existed before the table was registered, so they sync too.
+ * Rows that already have an existence cell are left alone.
+ */
+export function backfillSql(table: string, spec: TableSpec): string {
+  const t = quoteIdentifier(table);
+  const pk = quoteIdentifier(spec.pk);
+  const missing = `NOT EXISTS (SELECT 1 FROM byob_cells c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${t}.${pk} AND c.col = '${EXISTS_COLUMN}')`;
+  const columns: [string, string][] = [
+    [EXISTS_COLUMN, "1"],
+    ...Object.keys(spec.columns).map((column): [string, string] => [column, `${t}.${quoteIdentifier(column)}`]),
+  ];
+  // The existence cell is written last because the others test for its absence.
+  const ordered = [...columns.slice(1), columns[0]!];
+  return [
+    // Only advance the clock when there is something to stamp, so opening an
+    // empty or already-synced table never reads the wall clock.
+    `UPDATE byob_site SET hlc = ${hlcNextSql("hlc", NOW_MS_SQL)} WHERE id = 1 AND EXISTS (SELECT 1 FROM ${t} WHERE ${missing});`,
+    ...ordered.flatMap(([column, valueExpr]) => [
+      `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col)
+        SELECT ${quoteText(table)}, ${t}.${pk}, ${quoteText(column)} FROM ${t} WHERE ${missing};`,
+      `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
+        SELECT ${quoteText(table)}, ${t}.${pk}, ${quoteText(column)}, s.hlc, s.site_id, ${valueExpr}
+        FROM ${t}, byob_site s WHERE s.id = 1 AND ${missing}
+        ON CONFLICT (tbl, pk, col) DO NOTHING;`,
+    ]),
+  ].join("\n");
+}
+
+/** Is the incoming stamp strictly greater than the stored one? Total order, so every replica picks the same winner. */
+function incomingWins(hooks: TestHooks): string {
+  if (hooks.ignoreSiteTiebreak) return "excluded.hlc > byob_cells.hlc";
+  return `(excluded.hlc > byob_cells.hlc
+    OR (excluded.hlc = byob_cells.hlc AND excluded.site > byob_cells.site)
+    OR (excluded.hlc = byob_cells.hlc AND excluded.site = byob_cells.site
+        AND excluded.value IS NOT byob_cells.value
+        AND (byob_cells.value IS NULL OR excluded.value > byob_cells.value)))`;
+}
+
+/**
+ * Merge everything in `temp.byob_incoming` into `byob_cells`, then project the
+ * touched rows into the app tables. Runs with capture turned off.
+ */
+export function mergeSql(schema: Schema, hooks: TestHooks = {}): string {
+  const statements: string[] = [];
+  if (!hooks.skipHlcObserve) {
+    statements.push(`UPDATE byob_site SET hlc = max(hlc, (SELECT coalesce(max(hlc), 0) FROM temp.byob_incoming)) WHERE id = 1;`);
+  }
+  statements.push(`INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
+    SELECT tbl, pk, col, hlc, site, value FROM temp.byob_incoming WHERE true
+    ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = excluded.value
+    WHERE ${incomingWins(hooks)};`);
+  for (const [table, spec] of Object.entries(schema)) {
+    const t = quoteIdentifier(table);
+    const pk = quoteIdentifier(spec.pk);
+    const tableText = quoteText(table);
+    const touched = `SELECT DISTINCT pk FROM temp.byob_incoming WHERE tbl = ${tableText}`;
+    statements.push(`DELETE FROM ${t} WHERE ${pk} IN (
+      SELECT e.pk FROM byob_cells e
+      WHERE e.tbl = ${tableText} AND e.col = '${EXISTS_COLUMN}' AND e.value = 0 AND e.pk IN (${touched}));`);
+    const columns = Object.keys(spec.columns);
+    const joins = columns.map((column, index) =>
+      `JOIN byob_cells c${index} ON c${index}.tbl = ${tableText} AND c${index}.pk = r.pk AND c${index}.col = ${quoteText(column)}`);
+    statements.push(`INSERT INTO ${t} (${[pk, ...columns.map(quoteIdentifier)].join(", ")})
+      SELECT r.pk, ${columns.map((_, index) => `c${index}.value`).join(", ")}
+      FROM (${touched}) r
+      JOIN byob_cells e ON e.tbl = ${tableText} AND e.pk = r.pk AND e.col = '${EXISTS_COLUMN}' AND e.value = 1
+      ${joins.join("\n      ")}
+      WHERE true
+      ON CONFLICT (${pk}) DO UPDATE SET ${columns.map((column) => `${quoteIdentifier(column)} = excluded.${quoteIdentifier(column)}`).join(", ")};`);
+  }
+  return statements.join("\n");
+}
