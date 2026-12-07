@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { lww, openSync, toHex, type BlobStore, type Keyring } from "@byob-sync/core";
+import { createDataset, lww, openSync, toHex, type BlobStore, type Keyring } from "@byob-sync/core";
 import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
 import { Prng } from "@byob-sync/sim";
 
@@ -71,5 +71,38 @@ describe("end-to-end encrypted sync", () => {
     const caughtUp = await openSync({ db: nodeSqliteDriver(stale.database), store, schema, dataset: "enc", random: new Prng(99), keyring: { current: "k2", keys: { k1, k2 } } });
     expect(await caughtUp.pull()).toMatchObject({ applied: 1, rejected: 0 });
     expect(stale.bodies()).toEqual(["old", "new"]);
+  });
+});
+
+describe("checks before writing", () => {
+  it("a device without a keyring cannot write into an encrypted dataset, nor the reverse", async () => {
+    const encryptedStore = memoryStore();
+    const a = await device(encryptedStore, { current: "k1", keys: { k1 } });
+    a.database.exec("INSERT INTO notes VALUES ('n1', 'x')");
+    await a.engine.flush();
+    const keyless = await device(encryptedStore);
+    keyless.database.exec("INSERT INTO notes VALUES ('n2', 'leak')");
+    await expect(keyless.engine.flush()).rejects.toMatchObject({ code: "BYOB_ENCRYPTION_MISMATCH" });
+
+    const plainStore = memoryStore();
+    const plain = await device(plainStore);
+    plain.database.exec("INSERT INTO notes VALUES ('n1', 'x')");
+    await plain.engine.flush();
+    const keyed = await device(plainStore, { current: "k1", keys: { k1 } });
+    keyed.database.exec("INSERT INTO notes VALUES ('n2', 'y')");
+    await expect(keyed.engine.flush()).rejects.toMatchObject({ code: "BYOB_ENCRYPTION_MISMATCH" });
+  });
+
+  it("a device holding the wrong key for an id refuses to write anything", async () => {
+    const store = memoryStore();
+    const { keyring } = await createDataset({ store, dataset: "enc", random: new Prng(5), passphrase: "p", kdf: { m: 8, t: 1, p: 1 } });
+    const ok = await device(store, keyring!);
+    ok.database.exec("INSERT INTO notes VALUES ('n1', 'x')");
+    await ok.engine.flush();
+    const before = store.files.size;
+    const wrong = await device(store, { current: "k1", keys: { k1: k2 } });
+    wrong.database.exec("INSERT INTO notes VALUES ('n2', 'y')");
+    await expect(wrong.engine.flush()).rejects.toMatchObject({ code: "BYOB_KEY_MISMATCH" });
+    expect(store.files.size).toBe(before);
   });
 });

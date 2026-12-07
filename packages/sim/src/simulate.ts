@@ -26,7 +26,9 @@
 import { DatabaseSync } from "node:sqlite";
 import {
   ByobError,
+  createDataset,
   datasetRoot,
+  rotateKey,
   decodeSegment,
   encodeSegment,
   lww,
@@ -109,8 +111,19 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   let faults = 0;
   let restores = 0;
   const encrypted = options.encrypted ?? rng.chance(0.5);
-  const keys = { k1: rng.bytes(32), k2: rng.bytes(32) };
-  const currentKey = new Map<string, keyof typeof keys>();
+  // Encrypted runs set the dataset up as an app would: create it with a
+  // passphrase, then rotate once, so devices hold key files' keys k1 and k2.
+  let keys: Readonly<Record<string, Uint8Array>> = {};
+  if (encrypted) {
+    store.faults = NO_FAULTS;
+    const setup = store.view("setup", () => true);
+    const kdf = { m: 8, t: 1, p: 1 };
+    const created = await createDataset({ store: setup, dataset: DATASET, random: rng, passphrase: "sim", kdf });
+    const rotated = await rotateKey({ store: setup, dataset: DATASET, random: rng, keyring: created.keyring!, passphrase: "sim", kdf });
+    keys = rotated.keyring.keys;
+    store.faults = options.faults ?? DEFAULT_FAULTS;
+  }
+  const currentKey = new Map<string, string>();
   const keyringFor = (name: string): Keyring | undefined =>
     encrypted ? { current: currentKey.get(name) ?? "k1", keys } : undefined;
   const fullKeyring: Keyring | undefined = encrypted ? { current: "k1", keys } : undefined;
@@ -292,7 +305,9 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       const result = await device.engine[operation]();
       log(`${step} ${device.name} ${operation} ${JSON.stringify(result, (_, value) => typeof value === "bigint" ? String(value) : value)}`);
     } catch (error) {
-      if (!(error instanceof SimFault)) throw error;
+      // A partial read of dataset.cbor or a key file makes flush refuse to write.
+      const partialRead = error instanceof ByobError && error.code === "BYOB_FORMAT" && operation !== "pull";
+      if (!(error instanceof SimFault) && !partialRead) throw error;
       faults += 1;
       log(`${step} ${device.name} ${operation} fault: ${error.message}`);
     }

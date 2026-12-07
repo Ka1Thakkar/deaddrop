@@ -15,8 +15,8 @@
  * file, so no storage-level locking or compare-and-swap is ever needed.
  */
 
-import { encodeCbor } from "./cbor.ts";
 import { validateKeyring, type Keyring } from "./crypto.ts";
+import { checkKeyring, datasetMarkerBytes, datasetMarkerKey, datasetRoot, parseDatasetMarker } from "./keys.ts";
 import { ByobError, type ByobErrorCode } from "./errors.ts";
 import type { BlobStore, Random, SqlDriver, SqlRow, SqlValue } from "./ports.ts";
 import {
@@ -30,7 +30,7 @@ import {
   type Schema,
   type TestHooks,
 } from "./schema.ts";
-import { FORMAT_VERSION, decodeSegment, encodeSegment, parseSegmentName, toHex, type Cell, type Segment } from "./segment.ts";
+import { decodeSegment, encodeSegment, parseSegmentName, toHex, type Cell, type Segment } from "./segment.ts";
 
 export interface SyncOptions {
   readonly db: SqlDriver;
@@ -77,10 +77,6 @@ export interface FlushResult {
 
 const DATASET_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const DEFAULT_MAX_CELLS = 50_000;
-
-export function datasetRoot(dataset: string): string {
-  return `byob/v1/${dataset}`;
-}
 
 export function newId(random: Random): string {
   return toHex(random.bytes(16));
@@ -134,6 +130,8 @@ export class SyncEngine {
   readonly #options: SyncOptions;
   readonly #root: string;
   readonly #mergeSql: string;
+  /** The current key id (or "" for plaintext) whose dataset check passed. */
+  #checkedFor: string | undefined;
 
   constructor(options: SyncOptions) {
     this.#options = options;
@@ -228,7 +226,7 @@ export class SyncEngine {
     const newSiteId = await this.#detectRestore();
     const cells = await this.#pendingCells();
     if (cells.length === 0) return newSiteId ? { cells: 0, newSiteId } : { cells: 0 };
-    await this.#ensureDatasetMarker();
+    await this.#checkDataset();
     // Reserve the seq before writing: a crash after the put can then never make
     // this site reuse a seq, which is what restore detection relies on.
     const { site, seq } = await db.transaction(async () => {
@@ -304,12 +302,29 @@ export class SyncEngine {
     return cells;
   }
 
-  async #ensureDatasetMarker(): Promise<void> {
-    const { store, dataset } = this.#options;
-    const key = `${this.#root}/dataset.cbor`;
-    if (await store.get(key)) return;
-    // Deterministic contents: concurrent first writers produce identical bytes.
-    await store.put(key, encodeCbor({ format: BigInt(FORMAT_VERSION), dataset }));
+  /**
+   * Before the first write: make sure this device's encryption setting
+   * matches the dataset's, and that its current key is the one storage knows
+   * under that id. Creates `dataset.cbor` if no device has yet. A partial or
+   * unreadable file refuses the write (`BYOB_FORMAT`); retry later.
+   */
+  async #checkDataset(): Promise<void> {
+    const { store, dataset, keyring } = this.#options;
+    const current = keyring?.current;
+    if (this.#checkedFor === (current ?? "")) return;
+    const marker = await store.get(datasetMarkerKey(dataset));
+    if (!marker) {
+      // Deterministic contents: concurrent first writers with the same setting write identical bytes.
+      await store.put(datasetMarkerKey(dataset), datasetMarkerBytes(dataset, { encrypted: keyring !== undefined }));
+    } else if (parseDatasetMarker(marker, dataset).encrypted !== (keyring !== undefined)) {
+      throw new ByobError("BYOB_ENCRYPTION_MISMATCH", keyring
+        ? "This dataset is not encrypted, but a keyring was given"
+        : "This dataset is encrypted; open it with a keyring");
+    }
+    if (keyring && (await checkKeyring(store, dataset, keyring, [keyring.current])).length > 0) {
+      throw new ByobError("BYOB_KEY_MISMATCH", `Key ${keyring.current} is not the key this dataset uses under that id`);
+    }
+    this.#checkedFor = current ?? "";
   }
 
   async #site(): Promise<SqlRow> {
