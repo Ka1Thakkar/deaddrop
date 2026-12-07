@@ -1,0 +1,100 @@
+import { describe, expect, it } from "vitest";
+import fc from "fast-check";
+import vector from "../../../testdata/segment-v1-basic.json" with { type: "json" };
+import { ByobError, decodeSegment, encodeSegment, parseSegmentName, toHex, type Cell } from "@byob-sync/core";
+
+const site = "0123456789abcdef0123456789abcdef";
+const sqlValue = fc.oneof(
+  fc.constant(null),
+  fc.bigInt({ min: -(2n ** 63n), max: 2n ** 63n - 1n }),
+  fc.double({ noNaN: true }).filter((value) => !Object.is(value, -0)),
+  fc.string(),
+  fc.uint8Array({ maxLength: 16 }),
+);
+const cell: fc.Arbitrary<Cell> = fc.record({
+  table: fc.constantFrom("items", "tags"),
+  pk: fc.string({ minLength: 1, maxLength: 8 }),
+  column: fc.constantFrom("-", "a", "b"),
+  hlc: fc.bigInt({ min: 0n, max: 2n ** 63n - 1n }),
+  site: fc.constant(site),
+  value: sqlValue,
+});
+
+describe("segment format", () => {
+  it("round-trips and names the file after its hash", () => {
+    fc.assert(fc.property(fc.array(cell, { maxLength: 20 }), fc.integer({ min: 1, max: 1e9 }), (cells, seq) => {
+      const encoded = encodeSegment({ dataset: "ds", site, seq, cells });
+      expect(parseSegmentName(encoded.name)?.seq).toBe(seq);
+      const decoded = decodeSegment(encoded.bytes, { dataset: "ds", site, name: encoded.name });
+      expect(decoded).toEqual({ dataset: "ds", site, seq, cells });
+    }));
+  });
+
+  it("matches the committed test vector byte for byte", async () => {
+    const encoded = encodeSegment({ dataset: "ds", site, seq: 1, cells: [
+      { table: "items", pk: "k1", column: "-", hlc: 1n << 16n, site, value: 1n },
+      { table: "items", pk: "k1", column: "a", hlc: 1n << 16n, site, value: 0.5 },
+      { table: "items", pk: "k1", column: "b", hlc: (1n << 16n) | 1n, site, value: "é" },
+      { table: "items", pk: "k1", column: "c", hlc: 2n << 16n, site, value: new Uint8Array([0, 255]) },
+      { table: "tags", pk: "k2", column: "-", hlc: 3n << 16n, site, value: 0n },
+      { table: "tags", pk: "k2", column: "name", hlc: 3n << 16n, site, value: null },
+    ]});
+    expect(toHex(encoded.bytes)).toBe(vector.hex);
+    expect(encoded.name).toBe(vector.name);
+    // Check the trailing hash and the name with an independent SHA-256 (WebCrypto).
+    const bytes = Uint8Array.from(vector.hex.match(/../g)!, (pair) => parseInt(pair, 16));
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.subarray(0, bytes.length - 32)));
+    expect(digest).toEqual(bytes.subarray(bytes.length - 32));
+    expect(vector.name).toBe(`000000000001-${toHex(digest.subarray(0, 8))}.seg`);
+  });
+
+  it("rejects every truncation, as a partially synced file would be", () => {
+    const encoded = encodeSegment({ dataset: "ds", site, seq: 3, cells: [{ table: "t", pk: "p", column: "a", hlc: 5n, site, value: "v" }] });
+    for (let length = 0; length < encoded.bytes.length; length += 1) {
+      expect(() => decodeSegment(encoded.bytes.slice(0, length), { dataset: "ds", site, name: encoded.name })).toThrow(ByobError);
+    }
+  });
+
+  it("rejects any flipped byte", () => {
+    const encoded = encodeSegment({ dataset: "ds", site, seq: 3, cells: [{ table: "t", pk: "p", column: "a", hlc: 5n, site, value: "v" }] });
+    fc.assert(fc.property(fc.nat({ max: encoded.bytes.length - 1 }), fc.integer({ min: 1, max: 255 }), (index, flip) => {
+      const bytes = encoded.bytes.slice();
+      bytes[index]! ^= flip;
+      expect(() => decodeSegment(bytes, { dataset: "ds", site, name: encoded.name })).toThrow(ByobError);
+    }));
+  });
+
+  it("rejects a segment moved to another site, dataset or seq", () => {
+    const encoded = encodeSegment({ dataset: "ds", site, seq: 3, cells: [] });
+    const other = "f".repeat(32);
+    expect(() => decodeSegment(encoded.bytes, { dataset: "ds", site: other, name: encoded.name })).toThrow(/location/);
+    expect(() => decodeSegment(encoded.bytes, { dataset: "other", site, name: encoded.name })).toThrow(/location/);
+    const renamed = encoded.name.replace(/^\d{12}/, "000000000004");
+    expect(() => decodeSegment(encoded.bytes, { dataset: "ds", site, name: renamed })).toThrow(/location/);
+  });
+
+  it("refuses a newer format with its own code", () => {
+    const encoded = encodeSegment({ dataset: "ds", site, seq: 1, cells: [] });
+    const bytes = encoded.bytes.slice();
+    bytes[5] = 2;
+    expect(() => decodeSegment(bytes, { dataset: "ds", site, name: encoded.name })).toThrow(
+      expect.objectContaining({ code: "BYOB_FORMAT_TOO_NEW" }),
+    );
+  });
+
+  it("ignores names that are not segments", () => {
+    for (const name of ["000000000001-2ed1ae3b8d35a07f (conflicted copy).seg", ".DS_Store", "1-ab.seg", ".byob-tmp-1"]) {
+      expect(parseSegmentName(name)).toBeUndefined();
+    }
+  });
+
+  it("decodes arbitrary bytes only with a coded error", () => {
+    fc.assert(fc.property(fc.uint8Array({ maxLength: 200 }), (bytes) => {
+      try {
+        decodeSegment(bytes, { dataset: "ds", site, name: "000000000001-0000000000000000.seg" });
+      } catch (error) {
+        expect(error).toBeInstanceOf(ByobError);
+      }
+    }), { numRuns: 5_000 });
+  });
+});
