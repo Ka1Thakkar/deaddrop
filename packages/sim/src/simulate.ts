@@ -22,7 +22,16 @@
  * Devices also join mid-run with an empty database and bootstrap from a
  * snapshot when one is readable.
  *
- * 6. Encrypted runs: segments that storage forges (plaintext, unknown key,
+ * 6. Storage rollback: once in some runs, storage loses every file written in
+ *    the last few seconds. Writers republish what they lost, so devices still
+ *    converge, and after healing no device reports a vanished file, except
+ *    one whose put landed but reported failure, which its writer never
+ *    knew it wrote. Device
+ *    restores stop after a rollback, and a rollback is skipped when a lost
+ *    file's writer no longer holds its content (it was restored from an older
+ *    backup, or changed site id), since that loss is real and unrepairable.
+ *
+ * 7. Encrypted runs: segments that storage forges (plaintext, unknown key,
  *    or sealed under a guessed key) are refused by every device, never
  *    merged, and excluded from the oracle.
  *
@@ -117,6 +126,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   const witnesses: Witness[] = [];
   let faults = 0;
   let restores = 0;
+  let rolledBack = false;
   const encrypted = options.encrypted ?? rng.chance(0.5);
   // Encrypted runs set the dataset up as an app would: create it with a
   // passphrase, then rotate once, so devices hold key files' keys k1 and k2.
@@ -182,6 +192,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     for (let step = 0; step < steps; step += 1) {
       now += rng.int(0, 400);
       if (encrypted && rng.chance(0.03)) forge(step);
+      if (!rolledBack && rng.chance(0.005)) rollBackStorage(step);
       if (devices.length < 6 && rng.chance(0.02)) log(`${step} ${(await addDevice()).name} joins`);
       const device = rng.pick(devices);
       const roll = rng.float();
@@ -195,7 +206,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       } else if (roll < 0.89) {
         device.backups.push({ atStep: step, snapshot: snapshotDatabase(device.database) });
         log(`${step} ${device.name} backup`);
-      } else if (roll < 0.92 && device.backups.length > 0) {
+      } else if (roll < 0.92 && device.backups.length > 0 && !rolledBack) {
         const backup = rng.pick(device.backups);
         for (const witness of witnesses) {
           if (witness.device === device.name && witness.step >= backup.atStep) witness.lost = true;
@@ -235,6 +246,17 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       }
     }
     if (!settled) throw new InvariantViolation("devices did not reach a fixpoint");
+    for (const device of devices) {
+      // A put that landed but reported failure leaves a file its writer never
+      // recorded; if storage then loses it, readers that saw it are right to
+      // keep reporting it until the writer's next checkpoint covers its seq.
+      await device.engine.pull();
+      const keys = readAll(device.database, "SELECT key FROM byob_vanished")
+        .map((row) => String(row["key"])).filter((key) => !store.landedButFailed.has(key));
+      if (keys.length > 0) {
+        throw new InvariantViolation(`${device.name} still reports ${keys.length} vanished files after healing: ${keys.join(", ")}`);
+      }
+    }
     const segments = checkFinalState();
     return { seed: options.seed, ok: true, trace, stats: { segments, faults, restores } };
   } catch (error) {
@@ -242,6 +264,33 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     return { seed: options.seed, ok: false, failure, trace, stats: { segments: 0, faults, restores } };
   } finally {
     for (const device of devices) device.database.close();
+  }
+
+  /** Storage loses every file written in the last few seconds, unless a writer could not republish one. */
+  function rollBackStorage(step: number): void {
+    const root = `${datasetRoot(DATASET)}/sites/`;
+    const since = now - rng.int(0, 3_000);
+    const sites = new Map(devices.map((device) => {
+      const row = device.database.prepare("SELECT site_id, last_seq FROM byob_site WHERE id = 1").get() as { site_id: string; last_seq: number } | undefined;
+      return [row?.site_id ?? "", Number(row?.last_seq ?? 0)] as const;
+    }));
+    const doomed = [...store.allObjects().keys()].filter((key) => key.startsWith(root) && !forged.has(key));
+    for (const key of doomed) {
+      const [site, , name] = key.slice(root.length).split("/");
+      const parsed = name ? parseSegmentName(name) : undefined;
+      if (!parsed || !site || parsed.kind === "snap") continue;
+      // Only files written in the window matter; the store knows which, so ask it below.
+      if (!store.writtenSince(key, since)) continue;
+      const lastSeq = sites.get(site);
+      if (lastSeq === undefined || parsed.seq > lastSeq) {
+        log(`${step} storage rollback skipped: ${key} could not be republished`);
+        return;
+      }
+    }
+    const lost = store.rollBack(root, since);
+    for (const key of lost) forged.delete(key);
+    rolledBack = true;
+    log(`${step} storage rolls back ${now - since} ms, losing ${lost.length} files`);
   }
 
   /** Storage forges a segment that would win every cell it touches if it were merged. */
