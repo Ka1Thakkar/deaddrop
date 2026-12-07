@@ -1,5 +1,5 @@
 /**
- * Segment files: the only thing a site ever writes to storage in milestone 1.
+ * Segment and checkpoint files: what a site writes to storage.
  *
  * ```text
  * "BYOB" | formatVersion u16 BE | kind u8 | bodyLength u32 BE | body (CBOR) | SHA-256 of everything before
@@ -10,8 +10,12 @@
  * `crypto.ts`). The outer hash still lets readers tell a partial file from a
  * complete one without any key.
  *
+ * Kinds 3 and 4 are checkpoints, plain and sealed: the same body plus a
+ * `covers` list of segment names, holding the fold of those segments, so they
+ * can be deleted.
+ *
  * The file name is `<seq:012>-<first 16 hex chars of the hash>.seg` under
- * `sites/<siteId>/seg/`. Readers check the length, the hash, the name, and that
+ * `sites/<siteId>/seg/`, or `.ckpt` under `sites/<siteId>/ckpt/`. Readers check the length, the hash, the name, and that
  * the header's dataset, site and seq match the path, so a truncated, swapped or
  * corrupted file is never applied.
  */
@@ -27,6 +31,10 @@ export const FORMAT_VERSION = 1;
 export const SEGMENT_KIND = 1;
 /** A segment whose body is a CBOR envelope `{ct, keyId, nonce}` sealing the plaintext body. */
 export const SEALED_SEGMENT_KIND = 2;
+/** A checkpoint in the clear. */
+export const CHECKPOINT_KIND = 3;
+/** A sealed checkpoint. */
+export const SEALED_CHECKPOINT_KIND = 4;
 const MAGIC = [0x42, 0x59, 0x4f, 0x42]; // "BYOB"
 const HEADER_LENGTH = 4 + 2 + 1 + 4;
 const HASH_LENGTH = 32;
@@ -48,6 +56,12 @@ export interface Segment {
   readonly site: string;
   readonly seq: number;
   readonly cells: readonly Cell[];
+  /**
+   * Checkpoints only: the names of this site's segments whose cells the
+   * checkpoint holds. Readers skip exactly these, never "everything up to
+   * seq", so a restored device that reuses a seq cannot hide its new segment.
+   */
+  readonly covers?: readonly string[];
 }
 
 export interface EncodedSegment {
@@ -55,17 +69,20 @@ export interface EncodedSegment {
   readonly bytes: Uint8Array;
 }
 
-export function segmentName(seq: number, hash: Uint8Array): string {
-  return `${String(seq).padStart(12, "0")}-${toHex(hash.subarray(0, 8))}.seg`;
+export function segmentName(seq: number, hash: Uint8Array, checkpoint = false): string {
+  return `${String(seq).padStart(12, "0")}-${toHex(hash.subarray(0, 8))}.${checkpoint ? "ckpt" : "seg"}`;
 }
 
-const SEGMENT_NAME = /^(\d{12})-([0-9a-f]{16})\.seg$/;
+const SEGMENT_NAME = /^(\d{12})-([0-9a-f]{16})\.(seg|ckpt)$/;
 
-/** Parse a segment file name; anything else (temp files, conflicted copies, OS junk) is not a segment. */
-export function parseSegmentName(name: string): { readonly seq: number; readonly hashPrefix: string } | undefined {
+/**
+ * Parse a segment or checkpoint file name; anything else (temp files,
+ * conflicted copies, OS junk) is neither.
+ */
+export function parseSegmentName(name: string): { readonly seq: number; readonly hashPrefix: string; readonly checkpoint: boolean } | undefined {
   const match = SEGMENT_NAME.exec(name);
   if (!match) return undefined;
-  return { seq: Number(match[1]), hashPrefix: match[2]! };
+  return { seq: Number(match[1]), hashPrefix: match[2]!, checkpoint: match[3] === "ckpt" };
 }
 
 export interface SegmentEncryption {
@@ -73,17 +90,24 @@ export interface SegmentEncryption {
   readonly random: Random;
 }
 
-/** Encode a segment, sealing its body when `encryption` is given. */
-export function encodeSegment(segment: Segment, encryption?: SegmentEncryption): EncodedSegment {
+/**
+ * Encode a segment, sealing its body when `encryption` is given. With
+ * `checkpoint`, encode a checkpoint covering the site's segments up to `seq`.
+ */
+export function encodeSegment(segment: Segment, encryption?: SegmentEncryption, checkpoint = false): EncodedSegment {
+  if (checkpoint !== (segment.covers !== undefined)) {
+    throw new ByobError("BYOB_INVARIANT", "A checkpoint, and only a checkpoint, lists the segments it covers");
+  }
   let body = encodeCbor({
     dataset: segment.dataset,
     site: segment.site,
     seq: BigInt(segment.seq),
     cells: segment.cells.map((cell) => [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value]),
+    ...(segment.covers ? { covers: [...segment.covers] } : {}),
   });
-  let kind = SEGMENT_KIND;
+  let kind = checkpoint ? CHECKPOINT_KIND : SEGMENT_KIND;
   if (encryption) {
-    kind = SEALED_SEGMENT_KIND;
+    kind = checkpoint ? SEALED_CHECKPOINT_KIND : SEALED_SEGMENT_KIND;
     const keyId = encryption.keyring.current;
     const nonce = encryption.random.bytes(NONCE_LENGTH);
     const context = { dataset: segment.dataset, site: segment.site, seq: segment.seq, kind, format: FORMAT_VERSION, keyId };
@@ -99,7 +123,7 @@ export function encodeSegment(segment: Segment, encryption?: SegmentEncryption):
   bytes.set(body, HEADER_LENGTH);
   const hash = sha256(bytes.subarray(0, HEADER_LENGTH + body.length));
   bytes.set(hash, HEADER_LENGTH + body.length);
-  return { name: segmentName(segment.seq, hash), bytes };
+  return { name: segmentName(segment.seq, hash, checkpoint), bytes };
 }
 
 /**
@@ -131,8 +155,10 @@ export function decodeSegment(
   const version = view.getUint16(4);
   if (version > FORMAT_VERSION) throw new ByobError("BYOB_FORMAT_TOO_NEW", `Segment format ${version} is newer than this build`);
   const kind = view.getUint8(6);
-  if (version !== FORMAT_VERSION || (kind !== SEGMENT_KIND && kind !== SEALED_SEGMENT_KIND)) {
-    throw new ByobError("BYOB_FORMAT", "Unsupported segment version or kind");
+  const plainKind = parsedName.checkpoint ? CHECKPOINT_KIND : SEGMENT_KIND;
+  const sealedKind = parsedName.checkpoint ? SEALED_CHECKPOINT_KIND : SEALED_SEGMENT_KIND;
+  if (version !== FORMAT_VERSION || (kind !== plainKind && kind !== sealedKind)) {
+    throw new ByobError("BYOB_FORMAT", "Unsupported version, or a kind that does not match the file name");
   }
   const bodyLength = view.getUint32(7);
   if (HEADER_LENGTH + bodyLength + HASH_LENGTH !== bytes.length) {
@@ -146,10 +172,10 @@ export function decodeSegment(
     throw new ByobError("BYOB_FORMAT", "Segment hash does not match its name");
   }
   let body = bytes.subarray(HEADER_LENGTH, HEADER_LENGTH + bodyLength);
-  if (kind === SEGMENT_KIND && keyring) {
+  if (kind === plainKind && keyring) {
     throw new ByobError("BYOB_PLAINTEXT", "Plaintext segment in a dataset read with a key");
   }
-  if (kind === SEALED_SEGMENT_KIND) {
+  if (kind === sealedKind) {
     if (!keyring) throw new ByobError("BYOB_KEY_REQUIRED", "Segment is encrypted and no key was given");
     const envelope = decodeCbor(body);
     if (!isRecord(envelope)) throw new ByobError("BYOB_FORMAT", "Sealed segment envelope is not a map");
@@ -163,16 +189,21 @@ export function decodeSegment(
     const context = { dataset: expected.dataset, site: expected.site, seq: parsedName.seq, kind, format: version, keyId };
     body = open(key, nonce, context, ct);
   }
-  const segment = readBody(decodeCbor(body));
+  const segment = readBody(decodeCbor(body), parsedName.checkpoint);
   if (segment.dataset !== expected.dataset || segment.site !== expected.site || segment.seq !== parsedName.seq) {
     throw new ByobError("BYOB_FORMAT", "Segment header does not match its location");
   }
   return segment;
 }
 
-function readBody(body: CborValue): Segment {
+function readBody(body: CborValue, checkpoint: boolean): Segment {
   if (!isRecord(body)) throw new ByobError("BYOB_FORMAT", "Segment body is not a map");
-  const { dataset, site, seq, cells } = body;
+  const { dataset, site, seq, cells, covers } = body;
+  if (checkpoint !== (covers !== undefined)) throw new ByobError("BYOB_FORMAT", "Only a checkpoint has a covers list");
+  if (covers !== undefined && (!Array.isArray(covers) ||
+      !(covers as readonly CborValue[]).every((name) => typeof name === "string" && parseSegmentName(name)?.checkpoint === false))) {
+    throw new ByobError("BYOB_FORMAT", "Checkpoint covers list is malformed");
+  }
   if (typeof dataset !== "string" || typeof site !== "string" || typeof seq !== "bigint" || !Array.isArray(cells)) {
     throw new ByobError("BYOB_FORMAT", "Segment body is missing fields");
   }
@@ -182,6 +213,7 @@ function readBody(body: CborValue): Segment {
     site,
     seq: Number(seq),
     cells: (cells as readonly CborValue[]).map(readCell),
+    ...(covers !== undefined ? { covers: covers as readonly string[] } : {}),
   };
 }
 

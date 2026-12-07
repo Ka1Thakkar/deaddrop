@@ -98,3 +98,17 @@ describe("segment format", () => {
     }), { numRuns: 5_000 });
   });
 });
+
+describe("checkpoint files", () => {
+  it("round-trip, and are not accepted under a segment name or the reverse", () => {
+    const cells: Cell[] = [{ table: "t", pk: "p", column: "a", hlc: 5n, site, value: "v" }];
+    const covers = ["000000000003-0123456789abcdef.seg"];
+    const checkpoint = encodeSegment({ dataset: "ds", site, seq: 9, cells, covers }, undefined, true);
+    expect(checkpoint.name).toMatch(/^000000000009-[0-9a-f]{16}\.ckpt$/);
+    expect(parseSegmentName(checkpoint.name)).toMatchObject({ seq: 9, checkpoint: true });
+    expect(decodeSegment(checkpoint.bytes, { dataset: "ds", site, name: checkpoint.name })).toMatchObject({ cells, covers });
+    expect(() => decodeSegment(checkpoint.bytes, { dataset: "ds", site, name: checkpoint.name.replace(".ckpt", ".seg") })).toThrow(/kind/);
+    const segment = encodeSegment({ dataset: "ds", site, seq: 9, cells });
+    expect(() => decodeSegment(segment.bytes, { dataset: "ds", site, name: segment.name.replace(".seg", ".ckpt") })).toThrow(/kind/);
+  });
+});
