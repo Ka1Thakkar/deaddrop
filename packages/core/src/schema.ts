@@ -270,6 +270,11 @@ function incomingWins(hooks: TestHooks): string {
  * an app write landing while capture is off would never sync.
  */
 export function mergeSql(schema: Schema, hooks: TestHooks = {}): string {
+  return mergeStatements(schema, hooks).join("\n");
+}
+
+/** The statements of `mergeSql`, one per entry, for inspection (query plans) in tests. */
+export function mergeStatements(schema: Schema, hooks: TestHooks = {}): string[] {
   const statements: string[] = [
     `UPDATE byob_site SET capture = 0 WHERE id = 1;`,
     `CREATE TEMP TABLE IF NOT EXISTS byob_dirty_before (n INTEGER NOT NULL);`,
@@ -292,12 +297,15 @@ export function mergeSql(schema: Schema, hooks: TestHooks = {}): string {
       SELECT e.pk FROM byob_cells e
       WHERE e.tbl = ${tableText} AND e.col = '${EXISTS_COLUMN}' AND e.value = 0 AND e.pk IN (${touched}));`);
     const columns = Object.keys(spec.columns);
+    // CROSS JOIN fixes the join order in SQLite: touched keys first, then one
+    // primary-key lookup per cell. Left to itself the planner may start from
+    // every cell of the table, making a one-cell pull cost the table's size.
     const joins = columns.map((column, index) =>
-      `JOIN byob_cells c${index} ON c${index}.tbl = ${tableText} AND c${index}.pk = r.pk AND c${index}.col = ${quoteText(column)}`);
+      `CROSS JOIN byob_cells c${index} ON c${index}.tbl = ${tableText} AND c${index}.pk = r.pk AND c${index}.col = ${quoteText(column)}`);
     statements.push(`INSERT INTO ${t} (${[pk, ...columns.map(quoteIdentifier)].join(", ")})
       SELECT r.pk, ${columns.map((_, index) => `c${index}.value`).join(", ")}
       FROM (${touched}) r
-      JOIN byob_cells e ON e.tbl = ${tableText} AND e.pk = r.pk AND e.col = '${EXISTS_COLUMN}' AND e.value = 1
+      CROSS JOIN byob_cells e ON e.tbl = ${tableText} AND e.pk = r.pk AND e.col = '${EXISTS_COLUMN}' AND e.value = 1
       ${joins.join("\n      ")}
       WHERE true
       ON CONFLICT (${pk}) DO UPDATE SET ${columns.map((column) => `${quoteIdentifier(column)} = excluded.${quoteIdentifier(column)}`).join(", ")};`);
@@ -308,5 +316,5 @@ export function mergeSql(schema: Schema, hooks: TestHooks = {}): string {
     `INSERT INTO temp.byob_no_echo SELECT (SELECT count(*) FROM byob_dirty) = (SELECT n FROM temp.byob_dirty_before);`,
     `DELETE FROM temp.byob_no_echo;`,
   );
-  return statements.join("\n");
+  return statements;
 }

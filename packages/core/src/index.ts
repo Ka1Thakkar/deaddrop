@@ -23,6 +23,7 @@ export {
   EXISTS_COLUMN,
   lww,
   mergeSql,
+  mergeStatements,
   quoteIdentifier,
   triggersSql,
   validateSchema,
