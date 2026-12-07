@@ -1,8 +1,8 @@
 # byob-sync storage format, version 1 (draft)
 
-Status: draft, written from the milestone 1 implementation. Plaintext only;
-encryption, checkpoints and compaction come later and will bump the format
-version where they change bytes on disk.
+Status: draft, written from the implementation. Covers plaintext and
+end-to-end encrypted segments. Key wrapping, checkpoints and compaction come
+later and will be added here before the format is frozen.
 
 ## Assumptions about storage
 
@@ -41,7 +41,7 @@ byob/v1/<dataset>/sites/<siteId>/seg/<seq:012>-<hash16>.seg
 |---|---|
 | magic | `42 59 4f 42` |
 | formatVersion | `1` |
-| kind | `1` (segment) |
+| kind | `1` (plaintext segment) or `2` (sealed segment) |
 | bodyLength | length of `body` in bytes |
 | body | deterministic CBOR, below |
 | sha256 | SHA-256 of every preceding byte |
@@ -53,6 +53,12 @@ Body: a CBOR map with text keys in deterministic order:
 cell = [table: text, pk: value, column: text, hlc: uint, site: text, value: value]
 value = null | int | float64 | text | bytes
 ```
+
+In a sealed segment (kind 2), `body` is instead the CBOR map
+`{ "ct": bytes, "keyId": text, "nonce": bytes(24) }`, and `ct` seals the body
+above (see [Encryption](#encryption)). The outer SHA-256 still covers the
+whole file, so a reader without any key can tell a partial file from a
+complete one.
 
 A segment holds the latest state of each cell the site changed since its
 previous segment. A row's cells are never split across two segments.
@@ -67,10 +73,12 @@ it as not yet readable and retries on a later pull:
 2. The magic, version and kind are as above. A higher version is reported as
    `BYOB_FORMAT_TOO_NEW` and left untouched until the app upgrades.
 3. The trailing SHA-256 matches, and its first 8 bytes match the file name.
-4. The body decodes under strict deterministic CBOR (shortest-form integers,
+4. Encryption matches the reader's setting (see [Encryption](#encryption)),
+   and a sealed body opens.
+5. The body decodes under strict deterministic CBOR (shortest-form integers,
    definite lengths, sorted unique map keys, no trailing bytes, depth ≤ 16).
-5. The body's `dataset`, `site` and `seq` match the path it was read from.
-6. Every existence cell (`column = "-"`) holds `0` or `1`.
+6. The body's `dataset`, `site` and `seq` match the path it was read from.
+7. Every existence cell (`column = "-"`) holds `0` or `1`.
 
 ### CBOR profile
 
@@ -78,6 +86,40 @@ RFC 8949 §4.2.1 core deterministic encoding, restricted to: unsigned and
 negative integers (any signed 64-bit value), float64 (always float64, so a REAL
 never decodes as an INTEGER), text, byte strings, arrays, maps with text keys,
 `null`, `true`, `false`. No tags, no indefinite lengths.
+
+## Encryption
+
+A dataset is either plaintext or encrypted; every device must agree. Each
+device of an encrypted dataset holds a keyring: one or more 32-byte dataset
+keys, each with an id matching `[A-Za-z0-9_-]{1,32}`, one of them current.
+
+Sealing a body `B` for the segment at `(dataset, site, seq)`:
+
+1. `subkey = HKDF-SHA256(ikm = key, salt = empty, info = "byob/seg/v1", L = 32)`.
+2. `P = u32BE(len(B)) | B | zero bytes`, padded to `padme(4 + len(B))` bytes.
+   PADMÉ rounds a length `L ≥ 2` up so that its lowest `E − S` bits are zero,
+   where `E = floor(log2 L)` and `S = floor(log2 E) + 1`.
+3. `AAD` = deterministic CBOR of
+   `{"dataset", "format": 1, "keyId", "kind": 2, "seq", "site"}`.
+4. `ct = XChaCha20-Poly1305(subkey, nonce, AAD).encrypt(P)` with a fresh
+   random 24-byte nonce.
+
+Readers with a keyring refuse plaintext segments (`BYOB_PLAINTEXT`), so
+storage cannot inject unauthenticated data. Readers without one refuse sealed
+segments (`BYOB_KEY_REQUIRED`). A key id the reader does not hold is
+`BYOB_KEY_UNKNOWN`; a failed tag or bad padding is `BYOB_DECRYPT`. Refused
+segments are counted, not applied, and retried on the next pull in case a key
+arrives. Because the AAD names the location, a sealed segment moved to
+another seq, site or dataset, or relabelled to another key id, fails to open.
+
+Rotation: add a new key and make it current. Old segments stay readable as
+long as devices keep the old key.
+
+Threat model: storage is honest but curious, and may also delete, withhold,
+reorder or forge files. Encryption guarantees confidentiality and integrity,
+not availability. Storage still sees dataset and site ids, file counts,
+padded sizes and timing. Every key holder is fully trusted and can write as
+any site.
 
 ## Cells and merge
 
@@ -109,7 +151,11 @@ the segment, so a crash can never make it reuse a seq.
 
 ## Test vectors
 
-`testdata/segment-v1-basic.json` holds `{name, hex}` for a six-cell segment
-covering every value type, built by `packages/core/test/segment.test.ts`. An
-independent implementation should produce the same bytes from the cells
-listed in that test.
+- `testdata/segment-v1-basic.json`: `{name, hex}` for a six-cell plaintext
+  segment covering every value type (cells listed in
+  `packages/core/test/segment.test.ts`).
+- `testdata/segment-v1-sealed.json`: a two-cell sealed segment with key bytes
+  `00..1f` and nonce bytes `00..17` (cells listed in
+  `packages/core/test/crypto.test.ts`).
+
+An independent implementation should produce the same bytes.
