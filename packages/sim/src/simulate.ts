@@ -248,11 +248,12 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     if (!settled) throw new InvariantViolation("devices did not reach a fixpoint");
     for (const device of devices) {
       // A put that landed but reported failure leaves a file its writer never
-      // recorded; if storage then loses it, readers that saw it are right to
-      // keep reporting it until the writer's next checkpoint covers its seq.
+      // recorded. If the writer never saw it either and storage then loses it,
+      // readers that saw it are right to keep reporting it until the writer's
+      // next checkpoint covers its seq.
       await device.engine.pull();
       const keys = readAll(device.database, "SELECT key FROM byob_vanished")
-        .map((row) => String(row["key"])).filter((key) => !store.landedButFailed.has(key));
+        .map((row) => String(row["key"])).filter((key) => !store.landedButFailed.has(key) || writerKnows(key));
       if (keys.length > 0) {
         throw new InvariantViolation(`${device.name} still reports ${keys.length} vanished files after healing: ${keys.join(", ")}`);
       }
@@ -264,6 +265,16 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     return { seed: options.seed, ok: false, failure, trace, stats: { segments: 0, faults, restores } };
   } finally {
     for (const device of devices) device.database.close();
+  }
+
+  /** Whether the device that wrote `key` recorded it or applied it. */
+  function writerKnows(key: string): boolean {
+    const site = key.slice(`${datasetRoot(DATASET)}/sites/`.length).split("/")[0];
+    return devices.some((device) => {
+      const row = device.database.prepare("SELECT site_id FROM byob_site WHERE id = 1").get() as { site_id: string } | undefined;
+      return row?.site_id === site && device.database.prepare(
+        "SELECT 1 FROM byob_applied WHERE key = ? UNION SELECT 1 FROM byob_written WHERE key = ?").get(key, key) !== undefined;
+    });
   }
 
   /** Storage loses every file written in the last few seconds, unless a writer could not republish one. */
