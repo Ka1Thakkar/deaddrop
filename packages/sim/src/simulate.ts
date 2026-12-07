@@ -15,6 +15,12 @@
  * 4. Monotonic frontiers: a device's applied-segment set never shrinks,
  *    except when it is restored from a backup.
  * 5. Nothing is left pending: `byob_dirty` is empty everywhere.
+ * 6. Encrypted runs: segments that storage forges (plaintext, unknown key,
+ *    or sealed under a guessed key) are refused by every device, never
+ *    merged, and excluded from the oracle.
+ *
+ * About half the seeds run end-to-end encrypted with two keys, each device
+ * sealing under one of them, as during a key rotation.
  */
 
 import { DatabaseSync } from "node:sqlite";
@@ -22,11 +28,13 @@ import {
   ByobError,
   datasetRoot,
   decodeSegment,
+  encodeSegment,
   lww,
   openSync,
   parseSegmentName,
   quoteIdentifier,
   type Cell,
+  type Keyring,
   type Schema,
   type SqlValue,
   type SyncEngine,
@@ -56,6 +64,8 @@ export interface SimOptions {
   readonly steps?: number;
   readonly hooks?: TestHooks;
   readonly faults?: FaultRates;
+  /** Run end-to-end encrypted. Chosen by the seed when absent. */
+  readonly encrypted?: boolean;
 }
 
 export interface SimResult {
@@ -98,6 +108,14 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   const witnesses: Witness[] = [];
   let faults = 0;
   let restores = 0;
+  const encrypted = options.encrypted ?? rng.chance(0.5);
+  const keys = { k1: rng.bytes(32), k2: rng.bytes(32) };
+  const currentKey = new Map<string, keyof typeof keys>();
+  const keyringFor = (name: string): Keyring | undefined =>
+    encrypted ? { current: currentKey.get(name) ?? "k1", keys } : undefined;
+  const fullKeyring: Keyring | undefined = encrypted ? { current: "k1", keys } : undefined;
+  /** Keys of segments storage forged; they must never be merged. */
+  const forged = new Set<string>();
   const log = (line: string) => {
     trace.push(line);
     if (trace.length > 400) trace.shift();
@@ -110,6 +128,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       schema: SIM_SCHEMA,
       dataset: DATASET,
       random: rng,
+      ...(encrypted ? { keyring: keyringFor(name)! } : {}),
       maxCellsPerSegment: 8,
       testHooks: hooks,
     });
@@ -118,6 +137,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   const deviceCount = options.devices ?? rng.int(2, 5);
   for (let index = 0; index < deviceCount; index += 1) {
     const name = `d${index}`;
+    currentKey.set(name, rng.chance(0.5) ? "k1" : "k2");
     const database = new DatabaseSync(":memory:");
     database.exec(TABLE_SQL);
     devices.push({
@@ -130,6 +150,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   try {
     for (let step = 0; step < steps; step += 1) {
       now += rng.int(0, 400);
+      if (encrypted && rng.chance(0.03)) forge(step);
       const device = rng.pick(devices);
       const roll = rng.float();
       if (roll < 0.45) {
@@ -175,6 +196,9 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
         if (result.pull.unreadable > 0 || result.pull.tooNew > 0) {
           throw new InvariantViolation(`${device.name} still has unreadable segments after healing`);
         }
+        if (round > 0 && result.pull.rejected !== forged.size) {
+          throw new InvariantViolation(`${device.name} rejected ${result.pull.rejected} segments, but storage forged ${forged.size}`);
+        }
         if (result.pull.applied > 0 || result.flush.cells > 0) settled = false;
       }
     }
@@ -186,6 +210,26 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     return { seed: options.seed, ok: false, failure, trace, stats: { segments: 0, faults, restores } };
   } finally {
     for (const device of devices) device.database.close();
+  }
+
+  /** Storage forges a segment that would win every cell it touches if it were merged. */
+  function forge(step: number): void {
+    const site = Array.from(rng.bytes(16), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const pk = rng.pick(KEYS);
+    const hlc = 1n << 62n;
+    const cells: Cell[] = [
+      { table: "items", pk, column: "-", hlc, site, value: 1n },
+      ...["a", "b", "c"].map((column) => ({ table: "items", pk, column, hlc, site, value: "forged" })),
+    ];
+    const kind = rng.int(0, 2);
+    const guessed = { current: "k1", keys: { k1: rng.bytes(32) } };
+    const unknown = { current: "evil", keys: { evil: rng.bytes(32) } };
+    const encoded = encodeSegment({ dataset: DATASET, site, seq: 1, cells },
+      kind === 0 ? undefined : { keyring: kind === 1 ? guessed : unknown, random: rng });
+    const key = `${datasetRoot(DATASET)}/sites/${site}/seg/${encoded.name}`;
+    store.inject(key, encoded.bytes);
+    forged.add(key);
+    log(`${step} storage forges ${["plaintext", "guessed-key", "unknown-key"][kind]} segment ${key}`);
   }
 
   function deviceClock(device: Device): number {
@@ -283,9 +327,9 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     for (const [key, bytes] of store.allObjects()) {
       if (!key.startsWith(root)) continue;
       const [site, folder, name] = key.slice(root.length).split("/");
-      if (!site || folder !== "seg" || !name || !parseSegmentName(name)) continue;
+      if (!site || folder !== "seg" || !name || !parseSegmentName(name) || forged.has(key)) continue;
       try {
-        cells.push(...decodeSegment(bytes, { dataset: DATASET, site, name }).cells);
+        cells.push(...decodeSegment(bytes, { dataset: DATASET, site, name }, fullKeyring).cells);
         segments += 1;
       } catch (error) {
         if (!(error instanceof ByobError)) throw error;

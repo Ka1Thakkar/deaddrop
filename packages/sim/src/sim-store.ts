@@ -131,6 +131,11 @@ export class SimStore {
     };
   }
 
+  /** Storage itself writes an object (a hostile or buggy provider), subject to the usual visibility faults. */
+  inject(key: string, bytes: Uint8Array): void {
+    this.#write(key, bytes.slice(), "storage");
+  }
+
   #write(key: string, bytes: Uint8Array, writer: string): void {
     const truncatedFor = this.#rng.chance(this.faults.truncatedChance)
       ? this.#rng.int(1, Math.max(1, this.faults.maxTruncatedWindowMs))

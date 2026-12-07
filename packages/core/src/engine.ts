@@ -16,7 +16,8 @@
  */
 
 import { encodeCbor } from "./cbor.ts";
-import { ByobError } from "./errors.ts";
+import { validateKeyring, type Keyring } from "./crypto.ts";
+import { ByobError, type ByobErrorCode } from "./errors.ts";
 import type { BlobStore, Random, SqlDriver, SqlRow, SqlValue } from "./ports.ts";
 import {
   BYOB_TABLES_SQL,
@@ -38,6 +39,12 @@ export interface SyncOptions {
   /** Dataset id: every device that should share data uses the same one. */
   readonly dataset: string;
   readonly random: Random;
+  /**
+   * End-to-end encryption. When set, every segment this device writes is
+   * sealed under `keyring.current`, and it accepts only sealed segments.
+   * Every device of a dataset must use the same setting.
+   */
+  readonly keyring?: Keyring;
   /** Maximum cells per segment; a row's cells are never split across segments. */
   readonly maxCellsPerSegment?: number;
   /** Simulator-only bug injection. */
@@ -51,7 +58,15 @@ export interface PullResult {
   readonly unreadable: number;
   /** Segments written by a newer format; left untouched until this app is upgraded. */
   readonly tooNew: number;
+  /**
+   * Segments refused for their encryption: plaintext in an encrypted dataset,
+   * sealed when this device has no keyring, sealed under a key it does not
+   * hold, or failing authentication. Retried next time, in case a key arrives.
+   */
+  readonly rejected: number;
 }
+
+const REJECTED_CODES: ReadonlySet<ByobErrorCode> = new Set(["BYOB_PLAINTEXT", "BYOB_KEY_REQUIRED", "BYOB_KEY_UNKNOWN", "BYOB_DECRYPT"]);
 
 export interface FlushResult {
   readonly cells: number;
@@ -74,6 +89,7 @@ export function newId(random: Random): string {
 /** Register the schema, install byob tables and triggers, and return the engine. */
 export async function openSync(options: SyncOptions): Promise<SyncEngine> {
   validateSchema(options.schema);
+  if (options.keyring) validateKeyring(options.keyring);
   if (!DATASET_ID.test(options.dataset)) throw new ByobError("BYOB_DATASET", "Dataset id is invalid");
   const { db, schema } = options;
   await db.transaction(async () => {
@@ -150,17 +166,26 @@ export class SyncEngine {
     let appliedCount = 0;
     let unreadable = 0;
     let tooNew = 0;
+    let rejected = 0;
     for (const candidate of candidates) {
       const bytes = await store.get(candidate.key);
       let segment: Segment;
       try {
         if (!bytes) throw new ByobError("BYOB_FORMAT", "Segment is not visible yet");
-        segment = decodeSegment(bytes, { dataset, site: candidate.site, name: candidate.name });
+        const expected = { dataset, site: candidate.site, name: candidate.name };
+        try {
+          segment = decodeSegment(bytes, expected, this.#options.keyring);
+        } catch (error) {
+          if (!(this.#options.testHooks?.acceptPlaintext && error instanceof ByobError && error.code === "BYOB_PLAINTEXT")) throw error;
+          segment = decodeSegment(bytes, expected);
+        }
         validateCells(segment.cells);
       } catch (error) {
         if (!(error instanceof ByobError)) throw error;
         if (error.code === "BYOB_FORMAT_TOO_NEW") {
           tooNew += 1;
+        } else if (REJECTED_CODES.has(error.code)) {
+          rejected += 1;
         } else {
           unreadable += 1;
           if (this.#options.testHooks?.markUnreadableApplied) {
@@ -172,7 +197,7 @@ export class SyncEngine {
       await this.#apply(segment, candidate.key);
       appliedCount += 1;
     }
-    return { applied: appliedCount, unreadable, tooNew };
+    return { applied: appliedCount, unreadable, tooNew, rejected };
   }
 
   async #apply(segment: Segment, key: string): Promise<void> {
@@ -211,7 +236,8 @@ export class SyncEngine {
       const row = await this.#site();
       return { site: String(row["site_id"]), seq: Number(row["last_seq"]) };
     });
-    const encoded = encodeSegment({ dataset, site, seq, cells });
+    const { keyring, random } = this.#options;
+    const encoded = encodeSegment({ dataset, site, seq, cells }, keyring ? { keyring, random } : undefined);
     const key = `${this.#root}/sites/${site}/seg/${encoded.name}`;
     await store.put(key, encoded.bytes);
     await db.transaction(async () => {

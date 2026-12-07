@@ -40,6 +40,7 @@ export interface TestHooks {
   readonly ignoreSiteTiebreak?: boolean;
   readonly skipHlcObserve?: boolean;
   readonly markUnreadableApplied?: boolean;
+  readonly acceptPlaintext?: boolean;
 }
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
