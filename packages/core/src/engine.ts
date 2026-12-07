@@ -117,6 +117,9 @@ export interface FlushResult {
 const DATASET_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const DEFAULT_MAX_CELLS = 50_000;
 const DEFAULT_CHECKPOINT_EVERY = 64;
+/** Storage requests a pull keeps in flight; every request is a network round trip on real backends. */
+const FETCH_CONCURRENCY = 8;
+const DELETE_CONCURRENCY = 8;
 /** Staging for the cells a flush just wrote, so its bookkeeping is two statements, not two per cell. */
 const FLUSHED_TABLE_SQL = `
 CREATE TEMP TABLE IF NOT EXISTS byob_flushed (
@@ -203,10 +206,10 @@ export class SyncEngine {
     return String((await this.#site())["site_id"]);
   }
 
-  /** Pull, then flush. */
+  /** Pull, then flush, listing storage once for both. */
   async sync(): Promise<{ readonly pull: PullResult; readonly flush: FlushResult }> {
-    const pull = await this.pull();
-    const flush = await this.flush();
+    const { result: pull, keys } = await this.#pull();
+    const flush = await this.#flush(keys);
     return { pull, flush };
   }
 
@@ -216,6 +219,10 @@ export class SyncEngine {
    * segments.
    */
   async pull(): Promise<PullResult> {
+    return (await this.#pull()).result;
+  }
+
+  async #pull(): Promise<{ result: PullResult; keys: readonly string[] }> {
     const { db, store } = this.#options;
     const sitesPrefix = `${this.#root}/sites/`;
     const keys = await store.list(sitesPrefix);
@@ -230,21 +237,24 @@ export class SyncEngine {
       const snapshot = await this.#bootstrap(candidates, applied, counts);
       if (snapshot) counts.snapshot = snapshot;
     }
-    for (const checkpoint of candidates.filter((candidate) => candidate.kind === "ckpt" && !applied.has(candidate.key))) {
-      const segment = await this.#read(checkpoint, counts);
-      if (!segment) continue;
+    // Fetch and verify up to FETCH_CONCURRENCY files ahead, but apply them
+    // one at a time, in order: checkpoints first, then the segments they
+    // do not cover.
+    const checkpoints = candidates.filter((candidate) => candidate.kind === "ckpt" && !applied.has(candidate.key));
+    await inOrder(checkpoints, FETCH_CONCURRENCY, (checkpoint) => this.#read(checkpoint, counts), async (checkpoint, segment) => {
+      if (!segment) return;
       const covered = (segment.covers ?? []).map((name) => `${sitesPrefix}${checkpoint.site}/seg/${name}`);
       await this.#apply(segment, checkpoint.key, covered);
       for (const key of covered) applied.add(key);
       counts.applied += 1;
-    }
-    for (const candidate of candidates.filter((candidate) => candidate.kind === "seg" && !applied.has(candidate.key))) {
-      const segment = await this.#read(candidate, counts);
-      if (!segment) continue;
+    });
+    const segments = candidates.filter((candidate) => candidate.kind === "seg" && !applied.has(candidate.key));
+    await inOrder(segments, FETCH_CONCURRENCY, (candidate) => this.#read(candidate, counts), async (candidate, segment) => {
+      if (!segment) return;
       await this.#apply(segment, candidate.key);
       counts.applied += 1;
-    }
-    return counts;
+    });
+    return { result: counts, keys };
   }
 
   /**
@@ -329,7 +339,12 @@ export class SyncEngine {
    * files that an old enough checkpoint covers.
    */
   async flush(): Promise<FlushResult> {
-    const newSiteId = await this.#detectRestore();
+    return this.#flush();
+  }
+
+  /** `listing`: the keys a pull just listed under `sites/`, reused for restore detection. */
+  async #flush(listing?: readonly string[]): Promise<FlushResult> {
+    const newSiteId = await this.#detectRestore(listing);
     const { cells, oversized } = await this.#pendingCells();
     let segment: string | undefined;
     if (cells.length > 0) segment = await this.#writeSegment(cells);
@@ -489,10 +504,10 @@ export class SyncEngine {
     if (!newest) return 0;
     const older = (await db.all("SELECT key FROM byob_snaps WHERE seq < ?", [newest["seq"] ?? 0])).map((r) => String(r["key"]));
     if (older.length === 0 || !(await this.#readsBack(String(newest["key"])))) return 0;
-    for (const key of older) {
+    await forEachLimit(older, DELETE_CONCURRENCY, async (key) => {
       await store.delete(key);
       await db.run("DELETE FROM byob_snaps WHERE key = ?", [key]);
-    }
+    });
     return older.length;
   }
 
@@ -522,14 +537,14 @@ export class SyncEngine {
     const checkpoints = (await db.all("SELECT key FROM byob_ckpts WHERE seq < ?", [upto])).map((r) => String(r["key"]));
     if (segments.length === 0 && checkpoints.length === 0) return 0;
     if (!(await this.#readsBack(String(newest["key"])))) return 0;
-    for (const key of segments) {
+    await forEachLimit(segments, DELETE_CONCURRENCY, async (key) => {
       await store.delete(key);
       await db.run("DELETE FROM byob_written WHERE key = ?", [key]);
-    }
-    for (const key of checkpoints) {
+    });
+    await forEachLimit(checkpoints, DELETE_CONCURRENCY, async (key) => {
       await store.delete(key);
       await db.run("DELETE FROM byob_ckpts WHERE key = ?", [key]);
-    }
+    });
     return segments.length + checkpoints.length;
   }
 
@@ -540,12 +555,14 @@ export class SyncEngine {
    * take a new site id, and start a fresh own-log. Everything local is kept
    * and the old site's files are pulled like any other site's.
    */
-  async #detectRestore(): Promise<string | undefined> {
+  async #detectRestore(listing?: readonly string[]): Promise<string | undefined> {
     const { db, store, random } = this.#options;
     const site = await this.#site();
     const siteId = String(site["site_id"]);
+    const prefix = `${this.#root}/sites/${siteId}/`;
+    const keys = listing ? listing.filter((key) => key.startsWith(prefix)) : await store.list(prefix);
     let highest = 0;
-    for (const key of await store.list(`${this.#root}/sites/${siteId}/`)) {
+    for (const key of keys) {
       const parsed = parseKey(`${this.#root}/sites/`, key);
       // Snapshots number themselves separately, so they say nothing about last_seq.
       if (parsed && parsed.site === siteId && parsed.kind !== "snap" && parsed.seq > highest) highest = parsed.seq;
@@ -683,6 +700,40 @@ function validateCells(cells: readonly Cell[]): void {
       throw new ByobError("BYOB_FORMAT", "Segment cell is invalid");
     }
   }
+}
+
+/**
+ * Run `fetch` on up to `limit` items ahead, and `consume` each result one at
+ * a time in input order. A failure stops new work and is rethrown once the
+ * requests already started have settled.
+ */
+async function inOrder<T, R>(items: readonly T[], limit: number, fetch: (item: T) => Promise<R>, consume: (item: T, result: R) => Promise<void>): Promise<void> {
+  const pending: Promise<R>[] = [];
+  let next = 0;
+  const fill = () => {
+    while (next < items.length && pending.length < limit) pending.push(fetch(items[next++]!));
+  };
+  try {
+    fill();
+    for (let index = 0; index < items.length; index += 1) {
+      const result = await pending.shift()!;
+      await consume(items[index]!, result);
+      fill();
+    }
+  } finally {
+    await Promise.allSettled(pending);
+  }
+}
+
+/** Run `fn` on every item with at most `limit` running at once; rethrow the first failure after all settle. */
+async function forEachLimit<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) await fn(items[next++]!);
+  });
+  const results = await Promise.allSettled(workers);
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure) throw failure.reason;
 }
 
 /** Split cells ordered by (table, pk, column) into rows. */
