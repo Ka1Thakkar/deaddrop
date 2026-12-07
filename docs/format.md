@@ -72,6 +72,10 @@ complete one.
 
 A segment holds the latest state of each cell the site changed since its
 previous segment. A row's cells are never split across two segments.
+Writers pack rows so every file stays within the 64 MiB readers accept (or a
+lower `maxSegmentBytes`). A row too large for any segment stays pending and
+is reported as `oversized`. A checkpoint or snapshot that would exceed the
+limit is not written.
 
 ### Reading a segment
 

@@ -34,7 +34,8 @@ import {
   type Schema,
   type TestHooks,
 } from "./schema.ts";
-import { decodeSegment, encodeSegment, parseSegmentName, toHex, type Cell, type FileKind, type Segment } from "./segment.ts";
+import { encodeCbor } from "./cbor.ts";
+import { MAX_SEGMENT_BYTES, decodeSegment, encodeSegment, parseSegmentName, toHex, type Cell, type FileKind, type Segment } from "./segment.ts";
 
 export interface SyncOptions {
   readonly db: SqlDriver;
@@ -51,6 +52,12 @@ export interface SyncOptions {
   readonly keyring?: Keyring;
   /** Maximum cells per segment; a row's cells are never split across segments. */
   readonly maxCellsPerSegment?: number;
+  /**
+   * Largest file this device writes, in bytes (default and maximum: the 64 MiB
+   * every reader accepts). Rows are packed into segments under it; a row
+   * that cannot fit stays pending and is reported as `oversized`.
+   */
+  readonly maxSegmentBytes?: number;
   /** Write a checkpoint once this many of this site's segments are not yet covered by one (default 64). */
   readonly checkpointEvery?: number;
   /**
@@ -94,6 +101,8 @@ const REJECTED_CODES: ReadonlySet<ByobErrorCode> = new Set(["BYOB_PLAINTEXT", "B
 
 export interface FlushResult {
   readonly cells: number;
+  /** Rows left pending because even alone they exceed the segment size limit. */
+  readonly oversized?: number;
   readonly segment?: string;
   /** Set when this database was found to be a restored or cloned copy and took a new site id. */
   readonly newSiteId?: string;
@@ -119,6 +128,9 @@ export function newId(random: Random): string {
 export async function openSync(options: SyncOptions): Promise<SyncEngine> {
   validateSchema(options.schema);
   if (options.keyring) validateKeyring(options.keyring);
+  if (options.maxSegmentBytes !== undefined && !(options.maxSegmentBytes >= 1024 && options.maxSegmentBytes <= MAX_SEGMENT_BYTES)) {
+    throw new ByobError("BYOB_SCHEMA", `maxSegmentBytes must be between 1024 and ${MAX_SEGMENT_BYTES}`);
+  }
   if (!DATASET_ID.test(options.dataset)) throw new ByobError("BYOB_DATASET", "Dataset id is invalid");
   const { db, schema } = options;
   await db.transaction(async () => {
@@ -163,6 +175,7 @@ export class SyncEngine {
   readonly #options: SyncOptions;
   readonly #root: string;
   readonly #mergeSql: string;
+  readonly #maxBytes: number;
   /** The current key id (or "" for plaintext) whose dataset check passed. */
   #checkedFor: string | undefined;
 
@@ -170,6 +183,7 @@ export class SyncEngine {
     this.#options = options;
     this.#root = datasetRoot(options.dataset);
     this.#mergeSql = mergeSql(options.schema, options.testHooks);
+    this.#maxBytes = options.maxSegmentBytes ?? MAX_SEGMENT_BYTES;
   }
 
   async siteId(): Promise<string> {
@@ -302,7 +316,7 @@ export class SyncEngine {
    */
   async flush(): Promise<FlushResult> {
     const newSiteId = await this.#detectRestore();
-    const cells = await this.#pendingCells();
+    const { cells, oversized } = await this.#pendingCells();
     let segment: string | undefined;
     if (cells.length > 0) segment = await this.#writeSegment(cells);
     const checkpoint = await this.#maybeCheckpoint();
@@ -310,6 +324,7 @@ export class SyncEngine {
     const deleted = await this.#compact();
     return {
       cells: cells.length,
+      ...(oversized > 0 ? { oversized } : {}),
       ...(segment ? { segment } : {}),
       ...(newSiteId ? { newSiteId } : {}),
       ...(checkpoint ? { checkpoint } : {}),
@@ -329,6 +344,9 @@ export class SyncEngine {
       return { site: String(row["site_id"]), seq: Number(row["last_seq"]) };
     });
     const encoded = encodeSegment({ dataset, site, seq, cells }, keyring ? { keyring, random } : undefined);
+    if (encoded.bytes.length > this.#maxBytes) {
+      throw new ByobError("BYOB_INVARIANT", `Segment of ${encoded.bytes.length} bytes exceeds the limit despite packing`);
+    }
     const key = `${this.#root}/sites/${site}/seg/${encoded.name}`;
     await store.put(key, encoded.bytes);
     await db.transaction(async () => {
@@ -374,6 +392,8 @@ export class SyncEngine {
     const covers = written.filter((key) => key.startsWith(segPrefix)).map((key) => key.slice(segPrefix.length));
     const cells = (await db.all("SELECT tbl, pk, col, hlc, site, value FROM byob_own ORDER BY tbl, pk, col")).map(toCell);
     const encoded = encodeSegment({ dataset, site, seq, cells, covers }, keyring ? { keyring, random } : undefined, "ckpt");
+    // Too large for readers: skip it. Segments stay uncompacted, which is safe.
+    if (encoded.bytes.length > this.#maxBytes) return undefined;
     const key = `${this.#root}/sites/${site}/ckpt/${encoded.name}`;
     await store.put(key, encoded.bytes);
     await db.transaction(async () => {
@@ -419,6 +439,8 @@ export class SyncEngine {
     const [row] = await db.all("UPDATE byob_site SET snap_seq = snap_seq + 1 WHERE id = 1 RETURNING snap_seq");
     const seq = Number(row!["snap_seq"]);
     const encoded = encodeSegment({ dataset, site: taken.site, seq, cells: taken.cells, frontier }, keyring ? { keyring, random } : undefined, "snap");
+    // Snapshots are only an optimisation: skip one readers would refuse.
+    if (encoded.bytes.length > this.#maxBytes) return undefined;
     const key = `${sitesPrefix}${taken.site}/snap/${encoded.name}`;
     await store.put(key, encoded.bytes);
     await db.transaction(async () => {
@@ -521,31 +543,43 @@ export class SyncEngine {
     return fresh;
   }
 
-  async #pendingCells(): Promise<Cell[]> {
+  /**
+   * The pending cells for the next segment: whole rows, in order, while they
+   * fit the cell limit and an estimated byte budget. A row too large for any
+   * segment is skipped and counted, and stays pending.
+   */
+  async #pendingCells(): Promise<{ cells: Cell[]; oversized: number }> {
     const { db } = this.#options;
-    const limit = this.#options.maxCellsPerSegment ?? DEFAULT_MAX_CELLS;
-    const rows = await db.all(
+    const cellLimit = this.#options.maxCellsPerSegment ?? DEFAULT_MAX_CELLS;
+    // Leave room for the header, the trailing hash, and in sealed files the
+    // envelope, the Poly1305 tag and up to 12.5% PADMÉ padding.
+    const byteBudget = Math.floor(this.#maxBytes / 1.13) - 1024;
+    const rows = (await db.all(
       `SELECT d.tbl, d.pk, d.col, c.hlc, c.site, c.value
        FROM byob_dirty d JOIN byob_cells c ON c.tbl = d.tbl AND c.pk = d.pk AND c.col = d.col
        ORDER BY d.tbl, d.pk, d.col`,
-    );
+    )).map(toCell);
     const cells: Cell[] = [];
-    let previousRow: string | undefined;
-    for (const row of rows) {
-      const rowKey = `${String(row["tbl"])}\u0000${rowIdentity(row["pk"] ?? null)}`;
-      if (cells.length >= limit && rowKey !== previousRow) break;
-      previousRow = rowKey;
-      cells.push({
-        table: String(row["tbl"]),
-        pk: row["pk"] ?? null,
-        column: String(row["col"]),
-        hlc: row["hlc"] as bigint,
-        site: String(row["site"]),
-        value: row["value"] ?? null,
-      });
+    let bytes = 0;
+    let oversized = 0;
+    for (let start = 0; start < rows.length;) {
+      let end = start + 1;
+      const identity = `${rows[start]!.table}\u0000${rowIdentity(rows[start]!.pk)}`;
+      while (end < rows.length && `${rows[end]!.table}\u0000${rowIdentity(rows[end]!.pk)}` === identity) end += 1;
+      const row = rows.slice(start, end);
+      start = end;
+      const rowBytes = encodeCbor(row.map((cell) => [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value])).length;
+      if (rowBytes > byteBudget) {
+        oversized += 1;
+        continue;
+      }
+      if (cells.length > 0 && (cells.length + row.length > cellLimit || bytes + rowBytes > byteBudget)) break;
+      cells.push(...row);
+      bytes += rowBytes;
     }
-    return cells;
+    return { cells, oversized };
   }
+
 
   /**
    * Before the first write: make sure this device's encryption setting
