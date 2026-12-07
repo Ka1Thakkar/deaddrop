@@ -14,7 +14,14 @@ export type SqlRow = Record<string, SqlValue>;
  * library in the process: two copies of SQLite break its POSIX advisory locks.
  *
  * Drivers must return INTEGER values as `bigint` and REAL values as `number`
- * so values round-trip without losing their storage class.
+ * so values round-trip without losing their storage class. A multi-statement
+ * `exec` must run as one unit, with no other statement on the connection in
+ * between: the merge relies on it.
+ *
+ * App writes made while an engine call is in a transaction are captured and
+ * synced, but they join that transaction, so they roll back with it if the
+ * call fails. Apps that cannot tolerate that should not write on the
+ * connection while `pull`, `flush` or `sync` runs.
  */
 export interface SqlDriver {
   exec(sql: string): Promise<void>;

@@ -289,8 +289,6 @@ export class SyncEngine {
   async #apply(segment: Segment, key: string, covered: readonly string[] = []): Promise<void> {
     const { db } = this.#options;
     await db.transaction(async () => {
-      const dirtyBefore = await this.#dirtyCount();
-      await db.run("UPDATE byob_site SET capture = 0 WHERE id = 1");
       await db.exec(INCOMING_TABLE_SQL);
       for (let offset = 0; offset < segment.cells.length; offset += 100) {
         const chunk = segment.cells.slice(offset, offset + 100);
@@ -299,13 +297,16 @@ export class SyncEngine {
           chunk.flatMap((cell) => [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value]),
         );
       }
-      await db.exec(this.#mergeSql);
+      try {
+        await db.exec(this.#mergeSql);
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("byob_no_echo")) {
+          throw new ByobError("BYOB_INVARIANT", "Applying incoming changes recorded new local changes");
+        }
+        throw error;
+      }
       await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [key]);
       for (const coveredKey of covered) await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [coveredKey]);
-      await db.run("UPDATE byob_site SET capture = 1 WHERE id = 1");
-      if ((await this.#dirtyCount()) !== dirtyBefore) {
-        throw new ByobError("BYOB_INVARIANT", "Applying incoming changes recorded new local changes");
-      }
     });
   }
 
@@ -612,10 +613,6 @@ export class SyncEngine {
     return row;
   }
 
-  async #dirtyCount(): Promise<bigint> {
-    const [row] = await this.#options.db.all("SELECT count(*) AS n FROM byob_dirty");
-    return row!["n"] as bigint;
-  }
 }
 
 interface ParsedKey {

@@ -262,10 +262,20 @@ function incomingWins(hooks: TestHooks): string {
 
 /**
  * Merge everything in `temp.byob_incoming` into `byob_cells`, then project the
- * touched rows into the app tables. Runs with capture turned off.
+ * touched rows into the app tables.
+ *
+ * The script turns capture off at its start and on again at its end, and
+ * asserts that it recorded no local change (a CHECK constraint fails
+ * otherwise). It must run as one `exec`: the app shares this connection, and
+ * an app write landing while capture is off would never sync.
  */
 export function mergeSql(schema: Schema, hooks: TestHooks = {}): string {
-  const statements: string[] = [];
+  const statements: string[] = [
+    `UPDATE byob_site SET capture = 0 WHERE id = 1;`,
+    `CREATE TEMP TABLE IF NOT EXISTS byob_dirty_before (n INTEGER NOT NULL);`,
+    `DELETE FROM temp.byob_dirty_before;`,
+    `INSERT INTO temp.byob_dirty_before SELECT count(*) FROM byob_dirty;`,
+  ];
   if (!hooks.skipHlcObserve) {
     statements.push(`UPDATE byob_site SET hlc = max(hlc, (SELECT coalesce(max(hlc), 0) FROM temp.byob_incoming)) WHERE id = 1;`);
   }
@@ -292,5 +302,11 @@ export function mergeSql(schema: Schema, hooks: TestHooks = {}): string {
       WHERE true
       ON CONFLICT (${pk}) DO UPDATE SET ${columns.map((column) => `${quoteIdentifier(column)} = excluded.${quoteIdentifier(column)}`).join(", ")};`);
   }
+  statements.push(
+    `UPDATE byob_site SET capture = 1 WHERE id = 1;`,
+    `CREATE TEMP TABLE IF NOT EXISTS byob_no_echo (ok INTEGER NOT NULL CONSTRAINT byob_no_echo CHECK (ok = 1));`,
+    `INSERT INTO temp.byob_no_echo SELECT (SELECT count(*) FROM byob_dirty) = (SELECT n FROM temp.byob_dirty_before);`,
+    `DELETE FROM temp.byob_no_echo;`,
+  );
   return statements.join("\n");
 }

@@ -122,6 +122,56 @@ describe("equal stamps", () => {
   });
 });
 
+describe("app writes during an apply", () => {
+  it("are captured and synced, even when they land between the engine's statements", async () => {
+    const store = memoryStore();
+    const writer = await replica(store, 3);
+    writer.database.exec("INSERT INTO items (id, a, b, c) VALUES ('w', 1, 2, 3)");
+    await writer.engine.flush();
+
+    // The reader's driver lets "another task" write on the same connection
+    // right after the engine stages incoming cells, before they merge.
+    const database = new DatabaseSync(":memory:");
+    database.exec("CREATE TABLE items (id TEXT PRIMARY KEY, a, b, c); CREATE TABLE tags (id TEXT PRIMARY KEY, name);");
+    const driver = nodeSqliteDriver(database);
+    let interleaved = false;
+    const interleaving = {
+      ...driver,
+      async run(sql: string, params?: readonly SqlValue[]) {
+        const result = await driver.run(sql, params);
+        if (!interleaved && sql.includes("byob_incoming")) {
+          interleaved = true;
+          database.exec("INSERT INTO tags (id, name) VALUES ('during', 'apply')");
+        }
+        return result;
+      },
+    };
+    const reader = await openSync({ db: interleaving, store, schema: SIM_SCHEMA, dataset: DATASET, random: new Prng(4) });
+    await reader.pull();
+    expect(interleaved).toBe(true);
+    await reader.flush();
+
+    const other = await replica(store, 5);
+    await other.engine.pull();
+    expect(dump(other.database).tags).toEqual([canonicalRow(["during", "apply"])]);
+  });
+});
+
+describe("no echo", () => {
+  it("an apply that would record local changes fails and rolls back", async () => {
+    const store = memoryStore();
+    const writer = await replica(store, 6);
+    writer.database.exec("INSERT INTO items (id, a, b, c) VALUES ('w', 1, 2, 3)");
+    await writer.engine.flush();
+    const reader = await replica(store, 7);
+    // Sabotage: re-enable capture whenever the engine turns it off.
+    reader.database.exec(`CREATE TRIGGER sabotage AFTER UPDATE OF capture ON byob_site WHEN NEW.capture = 0
+      BEGIN UPDATE byob_site SET capture = 1 WHERE id = 1; END;`);
+    await expect(reader.engine.pull()).rejects.toMatchObject({ code: "BYOB_INVARIANT" });
+    expect(dump(reader.database).items).toEqual([]);
+  });
+});
+
 describe("capture", () => {
   async function local() {
     const store = memoryStore();
