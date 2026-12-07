@@ -8,7 +8,7 @@ import { EXISTS_COLUMN, compareBytes, type Cell, type Schema, type SqlValue } fr
 
 const utf8 = new TextEncoder();
 
-/** SQLite's ordering: NULL < numbers < TEXT (bytewise UTF-8) < BLOB (bytewise). */
+/** SQLite's ordering: NULL < numbers (equal ones: INTEGER < REAL) < TEXT (bytewise UTF-8) < BLOB (bytewise). */
 export function compareSqlValues(a: SqlValue, b: SqlValue): number {
   const rank = (value: SqlValue) =>
     value === null ? 0 : typeof value === "bigint" || typeof value === "number" ? 1 : typeof value === "string" ? 2 : 3;
@@ -18,7 +18,10 @@ export function compareSqlValues(a: SqlValue, b: SqlValue): number {
   if (rank(a) === 1) {
     const x = a as bigint | number;
     const y = b as bigint | number;
-    return x < y ? -1 : x > y ? 1 : 0;
+    if (x < y) return -1;
+    if (x > y) return 1;
+    // Equal numbers: REAL above INTEGER, so the storage class is deterministic too.
+    return (typeof x === "number" ? 1 : 0) - (typeof y === "number" ? 1 : 0);
   }
   if (typeof a === "string") return compareBytes(utf8.encode(a), utf8.encode(b as string));
   return compareBytes(a as Uint8Array, b as Uint8Array);

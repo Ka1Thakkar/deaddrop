@@ -245,14 +245,19 @@ export function backfillSql(table: string, spec: TableSpec): string {
   ].join("\n");
 }
 
-/** Is the incoming stamp strictly greater than the stored one? Total order, so every replica picks the same winner. */
+/**
+ * Is the incoming stamp strictly greater than the stored one? Ordered by
+ * (hlc, site, value), with values in SQLite's order and, among equal numbers,
+ * REAL above INTEGER. A total order, so every replica picks the same winner.
+ */
 function incomingWins(hooks: TestHooks): string {
   if (hooks.ignoreSiteTiebreak) return "excluded.hlc > byob_cells.hlc";
   return `(excluded.hlc > byob_cells.hlc
     OR (excluded.hlc = byob_cells.hlc AND excluded.site > byob_cells.site)
     OR (excluded.hlc = byob_cells.hlc AND excluded.site = byob_cells.site
-        AND excluded.value IS NOT byob_cells.value
-        AND (byob_cells.value IS NULL OR excluded.value > byob_cells.value)))`;
+        AND ((byob_cells.value IS NULL AND excluded.value IS NOT NULL)
+          OR excluded.value > byob_cells.value
+          OR (excluded.value = byob_cells.value AND typeof(excluded.value) = 'real' AND typeof(byob_cells.value) = 'integer'))))`;
 }
 
 /**

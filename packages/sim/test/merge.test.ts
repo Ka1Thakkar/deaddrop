@@ -20,7 +20,7 @@ function memoryStore(): BlobStore & { files: Map<string, Uint8Array> } {
 }
 
 const value: fc.Arbitrary<SqlValue> = fc.oneof(
-  fc.constant(null), fc.bigInt({ min: -5n, max: 5n }), fc.constantFrom(0.5, -1.25), fc.constantFrom("x", "y", ""),
+  fc.constant(null), fc.bigInt({ min: -5n, max: 5n }), fc.constantFrom(0.5, -1.25, 1.0, 0.0, -2.0), fc.constantFrom("x", "y", ""),
   fc.constantFrom(new Uint8Array([1]), new Uint8Array([])),
 );
 const cell: fc.Arbitrary<Cell> = fc.record({
@@ -94,6 +94,31 @@ describe("generated merge SQL", () => {
       }
       expect(dump(b.database)).toEqual(dump(a.database));
     }), { numRuns: 200 });
+  });
+});
+
+describe("equal stamps", () => {
+  it("INTEGER 1 and REAL 1.0 under one stamp resolve the same in either order, and the oracle agrees", async () => {
+    const results: string[] = [];
+    for (const order of [[1n, 1.0], [1.0, 1n]] as const) {
+      const store = memoryStore();
+      const site = SITES[0]!;
+      for (const [index, value] of order.entries()) {
+        const cells: Cell[] = [
+          { table: "tags", pk: "k", column: "-", hlc: 1n << 16n, site, value: 1n },
+          { table: "tags", pk: "k", column: "name", hlc: 1n << 16n, site, value },
+        ];
+        const encoded = encodeSegment({ dataset: DATASET, site, seq: index + 1, cells });
+        await store.put(`${datasetRoot(DATASET)}/sites/${site}/seg/${encoded.name}`, encoded.bytes);
+      }
+      // Files apply in seq order, so the two runs see the values in opposite orders.
+      const { database, engine } = await replica(store, 1);
+      await engine.pull();
+      results.push(String(database.prepare("SELECT typeof(name) AS t FROM tags").get()!["t"]));
+    }
+    expect(results).toEqual(["real", "real"]);
+    const oracle = foldCells([1n, 1.0].map((value) => ({ table: "tags", pk: "k", column: "name", hlc: 1n, site: SITES[0]!, value })));
+    expect(typeof [...oracle.values()][0]!.value).toBe("number");
   });
 });
 
