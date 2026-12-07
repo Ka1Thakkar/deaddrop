@@ -95,6 +95,14 @@ export interface PullResult {
   readonly rejected: number;
   /** The snapshot this database started from, on its first pull. */
   readonly snapshot?: string;
+  /**
+   * Files this database applied that storage no longer has, with no newer
+   * checkpoint of their writer to explain the deletion: storage rolled back
+   * or lost them. Counted on every pull until a checkpoint explains them,
+   * which their writer writes as soon as it notices. On a store that shows
+   * new files late, it can briefly count files compaction deleted.
+   */
+  readonly vanished: number;
 }
 
 const REJECTED_CODES: ReadonlySet<ByobErrorCode> = new Set(["BYOB_PLAINTEXT", "BYOB_KEY_REQUIRED", "BYOB_KEY_UNKNOWN", "BYOB_DECRYPT"]);
@@ -231,8 +239,8 @@ export class SyncEngine {
       .map((key) => parseKey(sitesPrefix, key))
       .filter((candidate): candidate is ParsedKey => candidate !== undefined && !applied.has(candidate.key))
       .sort((a, b) => (a.site < b.site ? -1 : a.site > b.site ? 1 : a.seq - b.seq));
-    const counts: { applied: number; unreadable: number; tooNew: number; rejected: number; snapshot?: string } =
-      { applied: 0, unreadable: 0, tooNew: 0, rejected: 0 };
+    const counts: { applied: number; unreadable: number; tooNew: number; rejected: number; vanished: number; snapshot?: string } =
+      { applied: 0, unreadable: 0, tooNew: 0, rejected: 0, vanished: 0 };
     if (applied.size === 0) {
       const snapshot = await this.#bootstrap(candidates, applied, counts);
       if (snapshot) counts.snapshot = snapshot;
@@ -254,7 +262,54 @@ export class SyncEngine {
       await this.#apply(segment, candidate.key);
       counts.applied += 1;
     });
+    counts.vanished = await this.#vanished(keys, applied);
     return { result: counts, keys };
+  }
+
+  /**
+   * Count applied files that are missing from `listed` and that no newer
+   * checkpoint of their site explains, since compaction only deletes files
+   * below a checkpoint. A listing can miss files that exist, so each one is
+   * confirmed with a read before it counts, and remembered once confirmed.
+   */
+  async #vanished(listed: readonly string[], applied: ReadonlySet<string>): Promise<number> {
+    const { db, store } = this.#options;
+    const sitesPrefix = `${this.#root}/sites/`;
+    const present = new Set(listed);
+    // The two newest checkpoints known per site: a lost checkpoint is explained
+    // by another one at least as new, such as its writer's repair.
+    const newest = new Map<string, { key: string; seq: number }[]>();
+    for (const key of new Set([...listed, ...applied])) {
+      const parsed = parseKey(sitesPrefix, key);
+      if (parsed?.kind !== "ckpt") continue;
+      const top = [...(newest.get(parsed.site) ?? []), { key, seq: parsed.seq }].sort((x, y) => y.seq - x.seq);
+      newest.set(parsed.site, top.slice(0, 2));
+    }
+    const suspects: string[] = [];
+    for (const key of applied) {
+      if (present.has(key)) continue;
+      const parsed = parseKey(sitesPrefix, key);
+      if (!parsed || parsed.kind === "snap") continue;
+      const other = (newest.get(parsed.site) ?? []).find((checkpoint) => checkpoint.key !== key);
+      // A checkpoint takes the seq of the last segment it covers.
+      const explained = other !== undefined && other.seq >= parsed.seq;
+      if (!explained) suspects.push(key);
+    }
+    const known = new Set((await db.all("SELECT key FROM byob_vanished")).map((row) => String(row["key"])));
+    const gone = suspects.filter((key) => known.has(key));
+    const unconfirmed = suspects.filter((key) => !known.has(key));
+    const confirmed = new Set<string>();
+    await forEachLimit(unconfirmed, FETCH_CONCURRENCY, async (key) => {
+      if ((await store.get(key)) === undefined) confirmed.add(key);
+    });
+    gone.push(...unconfirmed.filter((key) => confirmed.has(key)));
+    if (gone.length !== known.size || gone.some((key) => !known.has(key))) {
+      await db.transaction(async () => {
+        await db.run("DELETE FROM byob_vanished");
+        for (const key of gone) await db.run("INSERT INTO byob_vanished (key) VALUES (?)", [key]);
+      });
+    }
+    return gone.length;
   }
 
   /**
@@ -344,11 +399,11 @@ export class SyncEngine {
 
   /** `listing`: the keys a pull just listed under `sites/`, reused for restore detection. */
   async #flush(listing?: readonly string[]): Promise<FlushResult> {
-    const newSiteId = await this.#detectRestore(listing);
+    const { newSiteId, lost } = await this.#detectRestore(listing);
     const { cells, oversized } = await this.#pendingCells();
     let segment: string | undefined;
     if (cells.length > 0) segment = await this.#writeSegment(cells);
-    const checkpoint = await this.#maybeCheckpoint();
+    const checkpoint = await this.#maybeCheckpoint(lost);
     const snapshot = await this.#maybeSnapshot();
     const deleted = await this.#compact();
     return {
@@ -413,11 +468,13 @@ export class SyncEngine {
    * checkpoint: the fold of every segment this site recorded (`byob_own`),
    * listing the names of those still in storage.
    */
-  async #maybeCheckpoint(): Promise<string | undefined> {
+  /** `repair`: write one now, because storage lost files this site wrote. */
+  async #maybeCheckpoint(repair: boolean): Promise<string | undefined> {
     const { db, store, dataset, keyring, random, clock } = this.#options;
     const every = this.#options.checkpointEvery ?? DEFAULT_CHECKPOINT_EVERY;
     const [row] = await db.all("SELECT site_id, own_seq, (SELECT count(*) FROM byob_written WHERE ckpt IS NULL) AS pending FROM byob_site WHERE id = 1");
-    if (Number(row!["pending"]) === 0 || Number(row!["pending"]) < every) return undefined;
+    const pending = Number(row!["pending"]);
+    if (!repair && (pending === 0 || pending < every)) return undefined;
     const site = String(row!["site_id"]);
     const seq = Number(row!["own_seq"]);
     await this.#checkDataset();
@@ -555,7 +612,12 @@ export class SyncEngine {
    * take a new site id, and start a fresh own-log. Everything local is kept
    * and the old site's files are pulled like any other site's.
    */
-  async #detectRestore(listing?: readonly string[]): Promise<string | undefined> {
+  /**
+   * Restore detection, and whether storage lost files this site wrote:
+   * `lost` means the next checkpoint must be written now, since it holds
+   * the fold of everything this site ever wrote.
+   */
+  async #detectRestore(listing?: readonly string[]): Promise<{ newSiteId?: string; lost: boolean }> {
     const { db, store, random } = this.#options;
     const site = await this.#site();
     const siteId = String(site["site_id"]);
@@ -567,7 +629,7 @@ export class SyncEngine {
       // Snapshots number themselves separately, so they say nothing about last_seq.
       if (parsed && parsed.site === siteId && parsed.kind !== "snap" && parsed.seq > highest) highest = parsed.seq;
     }
-    if (highest <= Number(site["last_seq"])) return undefined;
+    if (highest <= Number(site["last_seq"])) return { lost: await this.#ownFilesLost(prefix, keys) };
     const fresh = newId(random);
     await db.transaction(async () => {
       await db.run("UPDATE byob_site SET site_id = ?, last_seq = 0, own_seq = 0 WHERE id = 1 AND site_id = ?", [fresh, siteId]);
@@ -576,7 +638,33 @@ export class SyncEngine {
       await db.run("DELETE FROM byob_written");
       await db.run("DELETE FROM byob_snaps");
     });
-    return fresh;
+    return { newSiteId: fresh, lost: false };
+  }
+
+  /**
+   * Whether a file this site wrote is gone: its newest checkpoint, or a
+   * segment after it, whether recorded at write time or seen in a pull (a
+   * put can land and still fail). Older files are covered by that
+   * checkpoint. A listing can miss files, so absence is confirmed with a read.
+   */
+  async #ownFilesLost(prefix: string, listed: readonly string[]): Promise<boolean> {
+    if (this.#options.testHooks?.skipRepair) return false;
+    const { db, store } = this.#options;
+    const present = new Set(listed);
+    const exists = async (key: string) => present.has(key) || (await store.get(key)) !== undefined;
+    const [newest] = await db.all("SELECT seq, key FROM byob_ckpts ORDER BY seq DESC LIMIT 1");
+    if (newest && !(await exists(String(newest["key"])))) return true;
+    const after = newest ? Number(newest["seq"]) : 0;
+    const own = await db.all(
+      "SELECT key FROM byob_written UNION SELECT key FROM byob_applied WHERE key > ? AND key < ?",
+      [`${prefix}seg/`, `${prefix}seg0`],
+    );
+    for (const row of own) {
+      const key = String(row["key"]);
+      const parsed = parseKey(`${this.#root}/sites/`, key);
+      if (parsed && parsed.seq > after && !(await exists(key))) return true;
+    }
+    return false;
   }
 
   /**

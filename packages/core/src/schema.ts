@@ -43,6 +43,8 @@ export interface TestHooks {
   readonly acceptPlaintext?: boolean;
   readonly compactUncovered?: boolean;
   readonly snapshotClaimsListed?: boolean;
+  /** Never republish files storage lost. */
+  readonly skipRepair?: boolean;
 }
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -135,6 +137,11 @@ CREATE TABLE IF NOT EXISTS byob_snaps (
 CREATE TABLE IF NOT EXISTS byob_written (
   key TEXT PRIMARY KEY,
   ckpt INTEGER
+) WITHOUT ROWID;
+-- Applied files storage no longer has and nothing explains: no newer
+-- checkpoint of their site is known. Kept so a pull does not fetch them again.
+CREATE TABLE IF NOT EXISTS byob_vanished (
+  key TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 `;
 

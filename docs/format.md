@@ -1,8 +1,8 @@
 # byob-sync storage format, version 1 (draft)
 
 Status: draft, written from the implementation. Covers plaintext and
-end-to-end encrypted segments, key files, checkpoints, compaction and
-bootstrap snapshots. Tombstone garbage collection comes later.
+end-to-end encrypted segments, key files, checkpoints, compaction,
+bootstrap snapshots and lost-file repair. Tombstone garbage collection comes later.
 
 ## Assumptions about storage
 
@@ -11,7 +11,8 @@ no read-after-write or list-after-write consistency, and that a reader may see
 a partly written, late, duplicated or missing object. Correctness never
 depends on any of these. Each device only ever **creates** files in its own
 namespace, and every file is immutable once named. The only deletions are a
-device removing files it wrote itself once a checkpoint covers them.
+device removing files it wrote itself once a checkpoint covers them. Storage
+may still lose files; see "Lost files" for how devices notice and repair.
 
 ## Layout
 
@@ -248,6 +249,36 @@ id, starts a fresh own-log (nothing to checkpoint or delete yet), and keeps
 every local change. Listings may miss files, so detection is best effort;
 correctness does not depend on it (see checkpoint reading above). A site reserves a seq in a committed transaction **before** it writes
 the segment, so a crash can never make it reuse a seq.
+
+## Lost files
+
+Storage can lose files: a provider restores an older backup, or someone
+deletes files by hand. Compaction also deletes files, but only ones below a
+checkpoint of the same site, so the two can be told apart.
+
+A reader treats an applied segment as **vanished** when it is missing from a
+listing, no checkpoint of its site with an equal or higher seq is known
+(listed or applied), and reading it returns nothing. An applied checkpoint
+is vanished on the same terms, except that it does not explain itself. A
+listing can miss files that exist, so the read is required. Confirmed
+vanished files are remembered and counted on every pull until a checkpoint
+explains them. A store that shows new files late can make a reader briefly
+count a file whose covering checkpoint it cannot see yet.
+
+A writer checks, before it writes, that the files it recorded writing still
+exist: its newest checkpoint, and every segment with a higher seq. If one is
+gone (missing from the listing and from a read), it writes a checkpoint at
+once. A checkpoint holds the fold of everything the site ever wrote, so this
+republishes whatever was lost, and it explains the lost files to readers.
+Own files it saw in a pull count too, since a put can land and still report
+failure. If only other devices saw such a file before storage lost it, its
+cells are not lost: they were still pending, and went out in a later
+segment. Readers keep counting it until the writer's next checkpoint.
+
+What a writer no longer holds cannot be republished: files of a site whose
+database was restored from an older backup, or that took a new site id.
+Readers that applied them keep their cells and keep counting them as
+vanished; other devices never receive them.
 
 ## Test vectors
 
