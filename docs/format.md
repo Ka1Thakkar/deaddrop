@@ -1,8 +1,8 @@
 # byob-sync storage format, version 1 (draft)
 
 Status: draft, written from the implementation. Covers plaintext and
-end-to-end encrypted segments, key files, checkpoints and compaction.
-Bootstrap snapshots and tombstone garbage collection come later.
+end-to-end encrypted segments, key files, checkpoints, compaction and
+bootstrap snapshots. Tombstone garbage collection comes later.
 
 ## Assumptions about storage
 
@@ -20,6 +20,7 @@ byob/v1/<dataset>/dataset.cbor
 byob/v1/<dataset>/keys/<keyId>.cbor
 byob/v1/<dataset>/sites/<siteId>/seg/<seq:012>-<hash16>.seg
 byob/v1/<dataset>/sites/<siteId>/ckpt/<seq:012>-<hash16>.ckpt
+byob/v1/<dataset>/sites/<siteId>/snap/<seq:012>-<hash16>.snap
 ```
 
 - `dataset` matches `[A-Za-z0-9_-]{1,64}`. Every device that shares data uses
@@ -50,7 +51,7 @@ byob/v1/<dataset>/sites/<siteId>/ckpt/<seq:012>-<hash16>.ckpt
 |---|---|
 | magic | `42 59 4f 42` |
 | formatVersion | `1` |
-| kind | `1` plaintext segment, `2` sealed segment, `3` plaintext checkpoint, `4` sealed checkpoint |
+| kind | `1`/`2` segment, `3`/`4` checkpoint, `5`/`6` snapshot (plaintext/sealed) |
 | bodyLength | length of `body` in bytes |
 | body | deterministic CBOR, below |
 | sha256 | SHA-256 of every preceding byte |
@@ -80,7 +81,7 @@ it as not yet readable and retries on a later pull:
 1. The total length is between 43 bytes and 64 MiB and equals
    `11 + bodyLength + 32`.
 2. The magic and version are as above, and the kind matches the file name:
-   1 or 2 for `.seg`, 3 or 4 for `.ckpt`. A higher version is reported as
+   1 or 2 for `.seg`, 3 or 4 for `.ckpt`, 5 or 6 for `.snap`. A higher version is reported as
    `BYOB_FORMAT_TOO_NEW` and left untouched until the app upgrades.
 3. The trailing SHA-256 matches, and its first 8 bytes match the file name.
 4. Encryption matches the reader's setting (see [Encryption](#encryption)),
@@ -208,10 +209,33 @@ the same as applying all of them. `seq` is the highest such segment's seq.
   it is never covered or deleted. Readers apply it like any other segment,
   and its cells are re-sent in the next segment anyway.
 
+## Bootstrap snapshots
+
+A snapshot `sites/<siteId>/snap/<seq>-<hash16>.snap` has the segment body
+plus `"frontier": [entry, …]`, where each entry is `<siteId>/seg/<name>` or
+`<siteId>/ckpt/<name>`. Only snapshots carry `frontier`. Its cells are every
+winning cell the writer holds, and the frontier names exactly the files those
+cells are the fold of. Snapshot seqs are a separate per-site counter and say
+nothing about segment seqs.
+
+- **Writing.** A device writes a snapshot once `snapshotEvery` (default 256)
+  files have been applied since its last one, and only when no local change
+  is pending, so the cells contain nothing that is not already in storage.
+  The cells and the frontier are read in one transaction.
+- **Reading.** Only a database that has applied nothing yet uses a snapshot.
+  It applies the first readable one, highest seq first, records it and every
+  frontier entry as applied, and then pulls the remaining checkpoints and
+  segments as usual. A device that has synced before never reads snapshots.
+- **Compaction.** Once a device's newest snapshot is past the grace period
+  and reads back intact, the device deletes its own older snapshots.
+- Snapshots are an optimisation. Deleting every snapshot loses nothing.
+- The frontier grows with the number of files ever applied, including ones
+  since deleted. Pruning it is future work.
+
 ## Restore and clone detection
 
 Before writing, a site lists its own namespace. If storage holds a segment or
-checkpoint from its site id with a higher seq than this database ever
+checkpoint (not a snapshot) from its site id with a higher seq than this database ever
 reserved, the database is a restored backup or a copy. It takes a fresh site
 id, starts a fresh own-log (nothing to checkpoint or delete yet), and keeps
 every local change. Listings may miss files, so detection is best effort;
