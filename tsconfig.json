@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "types": ["node"], "lib": ["ES2023"] },
+  "include": ["packages/*/src", "packages/*/test", "examples", "vitest.config.ts", "eslint.config.js"]
+}
