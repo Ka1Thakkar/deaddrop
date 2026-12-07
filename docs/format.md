@@ -75,7 +75,10 @@ previous segment. A row's cells are never split across two segments.
 Writers pack rows so every file stays within the 64 MiB readers accept (or a
 lower `maxSegmentBytes`). A row too large for any segment stays pending and
 is reported as `oversized`. A checkpoint or snapshot that would exceed the
-limit is not written.
+limit is not written. Readers then fall back to the segments, so nothing is
+lost, but a site whose state outgrows one file stops compacting, and new
+devices stop bootstrapping. Splitting checkpoints and snapshots into chunks
+is planned for a later format version.
 
 ### Reading a segment
 
