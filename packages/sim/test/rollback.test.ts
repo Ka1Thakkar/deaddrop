@@ -152,4 +152,26 @@ describe("storage rollback", () => {
     expect((await b.engine.pull()).vanished).toBe(0);
     expect(b.bodies()).toEqual(["n0=zero", "n1=one"]);
   });
+
+  it("a writer whose repair checkpoint would be too large republishes its cells as segments instead", async () => {
+    const store = memoryStore();
+    const a = await device(store, { maxSegmentBytes: 4096, checkpointEvery: 1_000 });
+    const body = (n: number) => `${n}`.padEnd(1_000, "x");
+    a.database.exec(`INSERT INTO notes VALUES ('n0', '${body(0)}')`);
+    await a.engine.flush();
+    const before = new Set(store.files.keys());
+    for (let n = 1; n < 10; n += 1) {
+      a.database.exec(`INSERT INTO notes VALUES ('n${n}', '${body(n)}')`);
+      await a.engine.flush();
+    }
+    rollBack(store, before);
+    expect((await a.engine.flush()).checkpoint).toBeUndefined();
+    let republished = 0;
+    for (let round = 0; round < 10; round += 1) republished += (await a.engine.flush()).cells;
+    expect(republished).toBe(20);
+    expect((await a.engine.flush()).cells).toBe(0);
+    const c = await device(store);
+    await c.engine.pull();
+    expect(c.bodies()).toEqual(a.bodies());
+  });
 });

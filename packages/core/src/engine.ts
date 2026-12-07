@@ -403,7 +403,8 @@ export class SyncEngine {
     const { cells, oversized } = await this.#pendingCells();
     let segment: string | undefined;
     if (cells.length > 0) segment = await this.#writeSegment(cells);
-    const checkpoint = await this.#maybeCheckpoint(lost);
+    const checkpoint = await this.#maybeCheckpoint(lost.length > 0);
+    if (lost.length > 0 && !checkpoint) await this.#requeueOwn(lost);
     const snapshot = await this.#maybeSnapshot();
     const deleted = await this.#compact();
     return {
@@ -617,7 +618,7 @@ export class SyncEngine {
    * `lost` means the next checkpoint must be written now, since it holds
    * the fold of everything this site ever wrote.
    */
-  async #detectRestore(listing?: readonly string[]): Promise<{ newSiteId?: string; lost: boolean }> {
+  async #detectRestore(listing?: readonly string[]): Promise<{ newSiteId?: string; lost: readonly string[] }> {
     const { db, store, random } = this.#options;
     const site = await this.#site();
     const siteId = String(site["site_id"]);
@@ -637,8 +638,9 @@ export class SyncEngine {
       await db.run("DELETE FROM byob_ckpts");
       await db.run("DELETE FROM byob_written");
       await db.run("DELETE FROM byob_snaps");
+      await db.run("DELETE FROM byob_republished");
     });
-    return { newSiteId: fresh, lost: false };
+    return { newSiteId: fresh, lost: [] };
   }
 
   /**
@@ -647,13 +649,17 @@ export class SyncEngine {
    * put can land and still fail). Older files are covered by that
    * checkpoint. A listing can miss files, so absence is confirmed with a read.
    */
-  async #ownFilesLost(prefix: string, listed: readonly string[]): Promise<boolean> {
-    if (this.#options.testHooks?.skipRepair) return false;
+  async #ownFilesLost(prefix: string, listed: readonly string[]): Promise<string[]> {
+    if (this.#options.testHooks?.skipRepair) return [];
     const { db, store } = this.#options;
     const present = new Set(listed);
-    const exists = async (key: string) => present.has(key) || (await store.get(key)) !== undefined;
+    const handled = new Set((await db.all("SELECT key FROM byob_republished")).map((row) => String(row["key"])));
+    const lost: string[] = [];
+    const check = async (key: string) => {
+      if (!handled.has(key) && !present.has(key) && (await store.get(key)) === undefined) lost.push(key);
+    };
     const [newest] = await db.all("SELECT seq, key FROM byob_ckpts ORDER BY seq DESC LIMIT 1");
-    if (newest && !(await exists(String(newest["key"])))) return true;
+    if (newest) await check(String(newest["key"]));
     const after = newest ? Number(newest["seq"]) : 0;
     const own = await db.all(
       "SELECT key FROM byob_written UNION SELECT key FROM byob_applied WHERE key > ? AND key < ?",
@@ -662,9 +668,28 @@ export class SyncEngine {
     for (const row of own) {
       const key = String(row["key"]);
       const parsed = parseKey(`${this.#root}/sites/`, key);
-      if (parsed && parsed.seq > after && !(await exists(key))) return true;
+      if (parsed && parsed.seq > after) await check(key);
     }
-    return false;
+    return lost;
+  }
+
+  /**
+   * Repair when a checkpoint of everything this site wrote would be too
+   * large: queue every own cell that still wins to be written again, with its
+   * original stamp, in ordinary segments. Readers keep counting the lost
+   * files as vanished, since no checkpoint explains them, but lose no cells.
+   */
+  async #requeueOwn(lost: readonly string[]): Promise<void> {
+    const { db } = this.#options;
+    await db.transaction(async () => {
+      await db.run(
+        `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col)
+         SELECT o.tbl, o.pk, o.col FROM byob_own o
+         JOIN byob_cells c ON c.tbl = o.tbl AND c.pk = o.pk AND c.col = o.col
+         WHERE c.hlc = o.hlc AND c.site = o.site`,
+      );
+      for (const key of lost) await db.run("INSERT OR IGNORE INTO byob_republished (key) VALUES (?)", [key]);
+    });
   }
 
   /**

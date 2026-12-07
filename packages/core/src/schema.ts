@@ -143,6 +143,11 @@ CREATE TABLE IF NOT EXISTS byob_written (
 CREATE TABLE IF NOT EXISTS byob_vanished (
   key TEXT PRIMARY KEY
 ) WITHOUT ROWID;
+-- Own files storage lost whose cells were queued to be written again,
+-- because a checkpoint holding them all would be too large.
+CREATE TABLE IF NOT EXISTS byob_republished (
+  key TEXT PRIMARY KEY
+) WITHOUT ROWID;
 `;
 
 export const INCOMING_TABLE_SQL = `

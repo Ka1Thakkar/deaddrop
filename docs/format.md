@@ -275,6 +275,12 @@ failure. If only other devices saw such a file before storage lost it, its
 cells are not lost: they were still pending, and went out in a later
 segment. Readers keep counting it until the writer's next checkpoint.
 
+If that checkpoint would exceed the size limit, the writer instead queues
+every cell of its own that still wins to be written again, with its original
+stamp, in ordinary segments, and remembers the lost files as handled. No
+cells are lost, but no checkpoint explains the lost files, so readers keep
+counting them as vanished until chunked checkpoints exist.
+
 What a writer no longer holds cannot be republished: files of a site whose
 database was restored from an older backup, or that took a new site id.
 Readers that applied them keep their cells and keep counting them as
