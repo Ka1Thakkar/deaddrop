@@ -33,7 +33,7 @@ import {
   type Schema,
   type TestHooks,
 } from "./schema.ts";
-import { decodeSegment, encodeSegment, parseSegmentName, toHex, type Cell, type Segment } from "./segment.ts";
+import { decodeSegment, encodeSegment, parseSegmentName, toHex, type Cell, type FileKind, type Segment } from "./segment.ts";
 
 export interface SyncOptions {
   readonly db: SqlDriver;
@@ -187,7 +187,7 @@ export class SyncEngine {
       .filter((candidate): candidate is ParsedKey => candidate !== undefined && !applied.has(candidate.key))
       .sort((a, b) => (a.site < b.site ? -1 : a.site > b.site ? 1 : a.seq - b.seq));
     const counts = { applied: 0, unreadable: 0, tooNew: 0, rejected: 0 };
-    for (const checkpoint of candidates.filter((candidate) => candidate.checkpoint)) {
+    for (const checkpoint of candidates.filter((candidate) => candidate.kind === "ckpt")) {
       const segment = await this.#read(checkpoint, counts);
       if (!segment) continue;
       const covered = (segment.covers ?? []).map((name) => `${sitesPrefix}${checkpoint.site}/seg/${name}`);
@@ -195,7 +195,7 @@ export class SyncEngine {
       for (const key of covered) applied.add(key);
       counts.applied += 1;
     }
-    for (const candidate of candidates.filter((candidate) => !candidate.checkpoint && !applied.has(candidate.key))) {
+    for (const candidate of candidates.filter((candidate) => candidate.kind === "seg" && !applied.has(candidate.key))) {
       const segment = await this.#read(candidate, counts);
       if (!segment) continue;
       await this.#apply(segment, candidate.key);
@@ -336,7 +336,7 @@ export class SyncEngine {
     const written = (await db.all("SELECT key FROM byob_written ORDER BY key")).map((r) => String(r["key"]));
     const covers = written.filter((key) => key.startsWith(segPrefix)).map((key) => key.slice(segPrefix.length));
     const cells = (await db.all("SELECT tbl, pk, col, hlc, site, value FROM byob_own ORDER BY tbl, pk, col")).map(toCell);
-    const encoded = encodeSegment({ dataset, site, seq, cells, covers }, keyring ? { keyring, random } : undefined, true);
+    const encoded = encodeSegment({ dataset, site, seq, cells, covers }, keyring ? { keyring, random } : undefined, "ckpt");
     const key = `${this.#root}/sites/${site}/ckpt/${encoded.name}`;
     await store.put(key, encoded.bytes);
     await db.transaction(async () => {
@@ -401,7 +401,7 @@ export class SyncEngine {
     let highest = 0;
     for (const key of await store.list(`${this.#root}/sites/${siteId}/`)) {
       const parsed = parseKey(`${this.#root}/sites/`, key);
-      if (parsed && parsed.site === siteId && parsed.seq > highest) highest = parsed.seq;
+      if (parsed && parsed.site === siteId && parsed.kind !== "snap" && parsed.seq > highest) highest = parsed.seq;
     }
     if (highest <= Number(site["last_seq"])) return undefined;
     const fresh = newId(random);
@@ -482,7 +482,7 @@ interface ParsedKey {
   readonly site: string;
   readonly name: string;
   readonly seq: number;
-  readonly checkpoint: boolean;
+  readonly kind: FileKind;
 }
 
 /** `sites/<site>/seg/<name>.seg` or `sites/<site>/ckpt/<name>.ckpt`; anything else is ignored. */
@@ -491,8 +491,8 @@ function parseKey(sitesPrefix: string, key: string): ParsedKey | undefined {
   const parts = key.slice(sitesPrefix.length).split("/");
   if (parts.length !== 3 || !/^[0-9a-f]{32}$/.test(parts[0]!)) return undefined;
   const parsed = parseSegmentName(parts[2]!);
-  if (!parsed || parts[1] !== (parsed.checkpoint ? "ckpt" : "seg")) return undefined;
-  return { key, site: parts[0]!, name: parts[2]!, seq: parsed.seq, checkpoint: parsed.checkpoint };
+  if (!parsed || parts[1] !== parsed.kind) return undefined;
+  return { key, site: parts[0]!, name: parts[2]!, seq: parsed.seq, kind: parsed.kind };
 }
 
 function toCell(row: SqlRow): Cell {

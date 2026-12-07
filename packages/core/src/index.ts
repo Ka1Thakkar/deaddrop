@@ -16,6 +16,7 @@ export {
   type Cell,
   type EncodedSegment,
   type Segment,
+  type FileKind,
   type SegmentEncryption,
 } from "./segment.ts";
 export {

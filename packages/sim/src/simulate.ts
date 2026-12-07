@@ -353,7 +353,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       if (!key.startsWith(root)) continue;
       const [site, folder, name] = key.slice(root.length).split("/");
       const parsed = name ? parseSegmentName(name) : undefined;
-      if (!site || !parsed || folder !== (parsed.checkpoint ? "ckpt" : "seg") || forged.has(key)) continue;
+      if (!site || !parsed || parsed.kind === "snap" || folder !== parsed.kind || forged.has(key)) continue;
       try {
         cells.push(...decodeSegment(bytes, { dataset: DATASET, site, name: name! }, fullKeyring).cells);
         segments += 1;

@@ -103,12 +103,31 @@ describe("checkpoint files", () => {
   it("round-trip, and are not accepted under a segment name or the reverse", () => {
     const cells: Cell[] = [{ table: "t", pk: "p", column: "a", hlc: 5n, site, value: "v" }];
     const covers = ["000000000003-0123456789abcdef.seg"];
-    const checkpoint = encodeSegment({ dataset: "ds", site, seq: 9, cells, covers }, undefined, true);
+    const checkpoint = encodeSegment({ dataset: "ds", site, seq: 9, cells, covers }, undefined, "ckpt");
     expect(checkpoint.name).toMatch(/^000000000009-[0-9a-f]{16}\.ckpt$/);
-    expect(parseSegmentName(checkpoint.name)).toMatchObject({ seq: 9, checkpoint: true });
+    expect(parseSegmentName(checkpoint.name)).toMatchObject({ seq: 9, kind: "ckpt" });
     expect(decodeSegment(checkpoint.bytes, { dataset: "ds", site, name: checkpoint.name })).toMatchObject({ cells, covers });
     expect(() => decodeSegment(checkpoint.bytes, { dataset: "ds", site, name: checkpoint.name.replace(".ckpt", ".seg") })).toThrow(/kind/);
     const segment = encodeSegment({ dataset: "ds", site, seq: 9, cells });
     expect(() => decodeSegment(segment.bytes, { dataset: "ds", site, name: segment.name.replace(".seg", ".ckpt") })).toThrow(/kind/);
+  });
+});
+
+describe("snapshot files", () => {
+  const cells: Cell[] = [{ table: "t", pk: "p", column: "a", hlc: 5n, site, value: "v" }];
+  const frontier = [`${site}/seg/000000000003-0123456789abcdef.seg`, `${"f".repeat(32)}/ckpt/000000000007-0123456789abcdef.ckpt`];
+
+  it("round-trip with their frontier, and only under a .snap name", () => {
+    const snapshot = encodeSegment({ dataset: "ds", site, seq: 4, cells, frontier }, undefined, "snap");
+    expect(snapshot.name).toMatch(/^000000000004-[0-9a-f]{16}\.snap$/);
+    expect(parseSegmentName(snapshot.name)).toMatchObject({ seq: 4, kind: "snap" });
+    expect(decodeSegment(snapshot.bytes, { dataset: "ds", site, name: snapshot.name })).toMatchObject({ cells, frontier });
+    expect(() => decodeSegment(snapshot.bytes, { dataset: "ds", site, name: snapshot.name.replace(".snap", ".ckpt") })).toThrow(/kind/);
+  });
+
+  it("refuse a frontier entry that is not a site's segment or checkpoint", () => {
+    for (const bad of ["../x", `${site}/snap/000000000001-0123456789abcdef.snap`, `${site}/seg/1-ab.seg`, "nothex/seg/000000000001-0123456789abcdef.seg"]) {
+      expect(() => encodeSegment({ dataset: "ds", site, seq: 1, cells, frontier: [bad] }, undefined, "snap")).toThrow(/frontier is malformed/);
+    }
   });
 });
