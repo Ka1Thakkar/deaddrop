@@ -1,0 +1,9 @@
+# Planning notes stay local and are never committed.
+plans/
+*.plan.md
+PLAN*.md
+
+node_modules/
+target/
+dist/
+.DS_Store
