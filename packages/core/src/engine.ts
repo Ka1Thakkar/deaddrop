@@ -11,6 +11,7 @@
  * byob/v1/<dataset>/keys/<keyId>.cbor
  * byob/v1/<dataset>/sites/<siteId>/seg/<seq:012>-<hash16>.seg
  * byob/v1/<dataset>/sites/<siteId>/ckpt/<seq:012>-<hash16>.ckpt
+ * byob/v1/<dataset>/sites/<siteId>/snap/<seq:012>-<hash16>.snap
  * ```
  *
  * Each site writes only under its own `sites/<siteId>/`, never rewrites a
@@ -53,6 +54,11 @@ export interface SyncOptions {
   /** Write a checkpoint once this many of this site's segments are not yet covered by one (default 64). */
   readonly checkpointEvery?: number;
   /**
+   * Write a bootstrap snapshot once this many files have been applied since
+   * the last one (default 256). New devices start from a snapshot.
+   */
+  readonly snapshotEvery?: number;
+  /**
    * Wall clock for compaction. Without one, checkpoints are still written
    * but no segment is ever deleted.
    */
@@ -80,6 +86,8 @@ export interface PullResult {
    * hold, or failing authentication. Retried next time, in case a key arrives.
    */
   readonly rejected: number;
+  /** The snapshot this database started from, on its first pull. */
+  readonly snapshot?: string;
 }
 
 const REJECTED_CODES: ReadonlySet<ByobErrorCode> = new Set(["BYOB_PLAINTEXT", "BYOB_KEY_REQUIRED", "BYOB_KEY_UNKNOWN", "BYOB_DECRYPT"]);
@@ -91,13 +99,16 @@ export interface FlushResult {
   readonly newSiteId?: string;
   /** Key of the checkpoint written by this flush, if any. */
   readonly checkpoint?: string;
-  /** Files of this site deleted because a checkpoint old enough covers them. */
+  /** Key of the snapshot written by this flush, if any. */
+  readonly snapshot?: string;
+  /** Files of this site deleted because a checkpoint or snapshot old enough replaces them. */
   readonly deleted?: number;
 }
 
 const DATASET_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const DEFAULT_MAX_CELLS = 50_000;
 const DEFAULT_CHECKPOINT_EVERY = 64;
+const DEFAULT_SNAPSHOT_EVERY = 256;
 const DEFAULT_COMPACT_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 
 export function newId(random: Random): string {
@@ -186,8 +197,13 @@ export class SyncEngine {
       .map((key) => parseKey(sitesPrefix, key))
       .filter((candidate): candidate is ParsedKey => candidate !== undefined && !applied.has(candidate.key))
       .sort((a, b) => (a.site < b.site ? -1 : a.site > b.site ? 1 : a.seq - b.seq));
-    const counts = { applied: 0, unreadable: 0, tooNew: 0, rejected: 0 };
-    for (const checkpoint of candidates.filter((candidate) => candidate.kind === "ckpt")) {
+    const counts: { applied: number; unreadable: number; tooNew: number; rejected: number; snapshot?: string } =
+      { applied: 0, unreadable: 0, tooNew: 0, rejected: 0 };
+    if (applied.size === 0) {
+      const snapshot = await this.#bootstrap(candidates, applied, counts);
+      if (snapshot) counts.snapshot = snapshot;
+    }
+    for (const checkpoint of candidates.filter((candidate) => candidate.kind === "ckpt" && !applied.has(candidate.key))) {
       const segment = await this.#read(checkpoint, counts);
       if (!segment) continue;
       const covered = (segment.covers ?? []).map((name) => `${sitesPrefix}${checkpoint.site}/seg/${name}`);
@@ -202,6 +218,25 @@ export class SyncEngine {
       counts.applied += 1;
     }
     return counts;
+  }
+
+  /**
+   * A database that has applied nothing yet starts from the first readable
+   * snapshot, newest seq first, and records its frontier as applied.
+   */
+  async #bootstrap(candidates: readonly ParsedKey[], applied: Set<string>, counts: { applied: number; unreadable: number; tooNew: number; rejected: number }): Promise<string | undefined> {
+    const sitesPrefix = `${this.#root}/sites/`;
+    const snapshots = candidates.filter((candidate) => candidate.kind === "snap").sort((a, b) => b.seq - a.seq || (a.key < b.key ? -1 : 1));
+    for (const snapshot of snapshots) {
+      const segment = await this.#read(snapshot, counts);
+      if (!segment) continue;
+      const frontier = (segment.frontier ?? []).map((entry) => sitesPrefix + entry);
+      await this.#apply(segment, snapshot.key, frontier);
+      for (const key of [snapshot.key, ...frontier]) applied.add(key);
+      counts.applied += 1;
+      return snapshot.key;
+    }
+    return undefined;
   }
 
   /** Fetch and verify one file; on failure count why and return undefined. */
@@ -271,12 +306,14 @@ export class SyncEngine {
     let segment: string | undefined;
     if (cells.length > 0) segment = await this.#writeSegment(cells);
     const checkpoint = await this.#maybeCheckpoint();
+    const snapshot = await this.#maybeSnapshot();
     const deleted = await this.#compact();
     return {
       cells: cells.length,
       ...(segment ? { segment } : {}),
       ...(newSiteId ? { newSiteId } : {}),
       ...(checkpoint ? { checkpoint } : {}),
+      ...(snapshot ? { snapshot } : {}),
       ...(deleted > 0 ? { deleted } : {}),
     };
   }
@@ -350,32 +387,100 @@ export class SyncEngine {
   }
 
   /**
+   * Once `snapshotEvery` files have been applied since the last snapshot,
+   * and nothing local is pending, write every winning cell with the exact
+   * set of files those cells are the fold of.
+   */
+  async #maybeSnapshot(): Promise<string | undefined> {
+    const { db, store, dataset, keyring, random, clock } = this.#options;
+    const every = this.#options.snapshotEvery ?? DEFAULT_SNAPSHOT_EVERY;
+    const [due] = await db.all(
+      `SELECT (SELECT count(*) FROM byob_applied) - snap_applied AS fresh, (SELECT count(*) FROM byob_dirty) AS dirty FROM byob_site WHERE id = 1`,
+    );
+    if (Number(due!["fresh"]) < every || Number(due!["dirty"]) > 0) return undefined;
+    await this.#checkDataset();
+    const sitesPrefix = `${this.#root}/sites/`;
+    // One read transaction, so app writes cannot slip in between the cells
+    // and the frontier.
+    const taken = await db.transaction(async () => {
+      if (Number((await db.all("SELECT count(*) AS n FROM byob_dirty"))[0]!["n"]) > 0) return undefined;
+      const site = await this.#site();
+      const cells = (await db.all("SELECT tbl, pk, col, hlc, site, value FROM byob_cells ORDER BY tbl, pk, col")).map(toCell);
+      const appliedKeys = (await db.all("SELECT key FROM byob_applied ORDER BY key")).map((row) => String(row["key"]));
+      return { site: String(site["site_id"]), cells, appliedKeys };
+    });
+    if (!taken) return undefined;
+    let sources = taken.appliedKeys;
+    if (this.#options.testHooks?.snapshotClaimsListed) sources = [...sources, ...(await store.list(sitesPrefix))];
+    const frontier = [...new Set(sources)]
+      .filter((key) => { const kind = parseKey(sitesPrefix, key)?.kind; return kind === "seg" || kind === "ckpt"; })
+      .map((key) => key.slice(sitesPrefix.length))
+      .sort();
+    const [row] = await db.all("UPDATE byob_site SET snap_seq = snap_seq + 1 WHERE id = 1 RETURNING snap_seq");
+    const seq = Number(row!["snap_seq"]);
+    const encoded = encodeSegment({ dataset, site: taken.site, seq, cells: taken.cells, frontier }, keyring ? { keyring, random } : undefined, "snap");
+    const key = `${sitesPrefix}${taken.site}/snap/${encoded.name}`;
+    await store.put(key, encoded.bytes);
+    await db.transaction(async () => {
+      await db.run("INSERT OR REPLACE INTO byob_snaps (key, seq, at) VALUES (?, ?, ?)", [key, seq, clock ? clock.now() : null]);
+      await db.run("UPDATE byob_site SET snap_applied = ? WHERE id = 1", [taken.appliedKeys.length]);
+    });
+    return key;
+  }
+
+  /**
    * Delete the segments this database wrote that its newest checkpoint older
    * than the grace period covers, and its own older checkpoints. That
    * checkpoint is read back and verified first, so a write that never fully
    * landed covers nothing. Files other writers made are never touched.
    */
   async #compact(): Promise<number> {
-    const { db, store, dataset, keyring, clock } = this.#options;
+    const { clock } = this.#options;
     if (!clock) return 0;
-    const graceMs = this.#options.compactAfterMs ?? DEFAULT_COMPACT_AFTER_MS;
-    const [newest] = await db.all("SELECT seq, key FROM byob_ckpts WHERE at IS NOT NULL AND at <= ? ORDER BY seq DESC LIMIT 1", [clock.now() - graceMs]);
+    const cutoff = clock.now() - (this.#options.compactAfterMs ?? DEFAULT_COMPACT_AFTER_MS);
+    return (await this.#compactCheckpoints(cutoff)) + (await this.#compactSnapshots(cutoff));
+  }
+
+  /** Delete this site's older snapshots once its newest snapshot past the grace period reads back intact. */
+  async #compactSnapshots(cutoff: number): Promise<number> {
+    const { db, store } = this.#options;
+    const [newest] = await db.all("SELECT key, seq FROM byob_snaps WHERE at IS NOT NULL AND at <= ? ORDER BY seq DESC LIMIT 1", [cutoff]);
+    if (!newest) return 0;
+    const older = (await db.all("SELECT key FROM byob_snaps WHERE seq < ?", [newest["seq"] ?? 0])).map((r) => String(r["key"]));
+    if (older.length === 0 || !(await this.#readsBack(String(newest["key"])))) return 0;
+    for (const key of older) {
+      await store.delete(key);
+      await db.run("DELETE FROM byob_snaps WHERE key = ?", [key]);
+    }
+    return older.length;
+  }
+
+  /** Is this site's own file in storage, complete and readable? */
+  async #readsBack(key: string): Promise<boolean> {
+    const { store, dataset, keyring } = this.#options;
+    const parsed = parseKey(`${this.#root}/sites/`, key);
+    if (!parsed) return false;
+    try {
+      const bytes = await store.get(key);
+      if (!bytes) return false;
+      decodeSegment(bytes, { dataset, site: parsed.site, name: parsed.name }, keyring);
+      return true;
+    } catch (error) {
+      if (error instanceof ByobError) return false;
+      throw error;
+    }
+  }
+
+  async #compactCheckpoints(cutoff: number): Promise<number> {
+    const { db, store } = this.#options;
+    const [newest] = await db.all("SELECT seq, key FROM byob_ckpts WHERE at IS NOT NULL AND at <= ? ORDER BY seq DESC LIMIT 1", [cutoff]);
     if (!newest) return 0;
     const upto = Number(newest["seq"]);
     const uncovered = this.#options.testHooks?.compactUncovered ? " OR ckpt IS NULL" : "";
     const segments = (await db.all(`SELECT key FROM byob_written WHERE ckpt <= ?${uncovered}`, [upto])).map((r) => String(r["key"]));
     const checkpoints = (await db.all("SELECT key FROM byob_ckpts WHERE seq < ?", [upto])).map((r) => String(r["key"]));
     if (segments.length === 0 && checkpoints.length === 0) return 0;
-    const checkpointKey = String(newest["key"]);
-    const site = checkpointKey.slice(`${this.#root}/sites/`.length).split("/")[0]!;
-    try {
-      const bytes = await store.get(checkpointKey);
-      if (!bytes) return 0;
-      decodeSegment(bytes, { dataset, site, name: checkpointKey.slice(checkpointKey.lastIndexOf("/") + 1) }, keyring);
-    } catch (error) {
-      if (error instanceof ByobError) return 0;
-      throw error;
-    }
+    if (!(await this.#readsBack(String(newest["key"])))) return 0;
     for (const key of segments) {
       await store.delete(key);
       await db.run("DELETE FROM byob_written WHERE key = ?", [key]);
@@ -401,6 +506,7 @@ export class SyncEngine {
     let highest = 0;
     for (const key of await store.list(`${this.#root}/sites/${siteId}/`)) {
       const parsed = parseKey(`${this.#root}/sites/`, key);
+      // Snapshots number themselves separately, so they say nothing about last_seq.
       if (parsed && parsed.site === siteId && parsed.kind !== "snap" && parsed.seq > highest) highest = parsed.seq;
     }
     if (highest <= Number(site["last_seq"])) return undefined;
@@ -410,6 +516,7 @@ export class SyncEngine {
       await db.run("DELETE FROM byob_own");
       await db.run("DELETE FROM byob_ckpts");
       await db.run("DELETE FROM byob_written");
+      await db.run("DELETE FROM byob_snaps");
     });
     return fresh;
   }
@@ -485,7 +592,7 @@ interface ParsedKey {
   readonly kind: FileKind;
 }
 
-/** `sites/<site>/seg/<name>.seg` or `sites/<site>/ckpt/<name>.ckpt`; anything else is ignored. */
+/** `sites/<site>/<kind>/<name>.<kind>` for seg, ckpt or snap; anything else is ignored. */
 function parseKey(sitesPrefix: string, key: string): ParsedKey | undefined {
   if (!key.startsWith(sitesPrefix)) return undefined;
   const parts = key.slice(sitesPrefix.length).split("/");

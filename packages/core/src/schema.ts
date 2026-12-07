@@ -42,6 +42,7 @@ export interface TestHooks {
   readonly markUnreadableApplied?: boolean;
   readonly acceptPlaintext?: boolean;
   readonly compactUncovered?: boolean;
+  readonly snapshotClaimsListed?: boolean;
 }
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -84,7 +85,9 @@ CREATE TABLE IF NOT EXISTS byob_site (
   last_seq INTEGER NOT NULL DEFAULT 0,
   capture INTEGER NOT NULL DEFAULT 1,
   clock_ms INTEGER,
-  own_seq INTEGER NOT NULL DEFAULT 0
+  own_seq INTEGER NOT NULL DEFAULT 0,
+  snap_seq INTEGER NOT NULL DEFAULT 0,
+  snap_applied INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS byob_cells (
   tbl TEXT NOT NULL,
@@ -121,6 +124,12 @@ CREATE TABLE IF NOT EXISTS byob_ckpts (
   key TEXT NOT NULL,
   at INTEGER
 );
+-- Snapshots this site wrote, with the local clock time, for the grace period.
+CREATE TABLE IF NOT EXISTS byob_snaps (
+  key TEXT PRIMARY KEY,
+  seq INTEGER NOT NULL,
+  at INTEGER
+) WITHOUT ROWID;
 -- Segments this database wrote and recorded, and the first checkpoint that
 -- covers each. Compaction deletes only these, never another writer's files.
 CREATE TABLE IF NOT EXISTS byob_written (

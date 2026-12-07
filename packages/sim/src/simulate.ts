@@ -19,6 +19,9 @@
  * compaction that deletes anything a checkpoint does not cover shows up as
  * a device holding cells the oracle lacks, or as a lost edit.
  *
+ * Devices also join mid-run with an empty database and bootstrap from a
+ * snapshot when one is readable.
+ *
  * 6. Encrypted runs: segments that storage forges (plaintext, unknown key,
  *    or sealed under a guessed key) are refused by every device, never
  *    merged, and excluded from the oracle.
@@ -141,6 +144,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   // Checkpoint and compact far more eagerly than the defaults, so runs exercise it.
   const checkpointEvery = rng.int(1, 5);
   const compactAfterMs = rng.pick([0, 500, 5_000]);
+  const snapshotEvery = rng.int(2, 12);
   const open = async (name: string, database: DatabaseSync): Promise<SyncEngine> =>
     openSync({
       db: nodeSqliteDriver(database),
@@ -151,6 +155,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       ...(encrypted ? { keyring: keyringFor(name)! } : {}),
       maxCellsPerSegment: 8,
       checkpointEvery,
+      snapshotEvery,
       compactAfterMs,
       clock: { now: () => deviceClock(devices.find((device) => device.name === name)!) },
       testHooks: hooks,
@@ -158,22 +163,26 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
 
   const devices: Device[] = [];
   const deviceCount = options.devices ?? rng.int(2, 5);
-  for (let index = 0; index < deviceCount; index += 1) {
-    const name = `d${index}`;
+  const addDevice = async (): Promise<Device> => {
+    const name = `d${devices.length}`;
     currentKey.set(name, rng.chance(0.5) ? "k1" : "k2");
     const database = new DatabaseSync(":memory:");
     database.exec(TABLE_SQL);
-    devices.push({
+    const device: Device = {
       name, database, engine: await open(name, database), online: true,
       clockOffsetMs: rng.chance(0.5) ? 0 : rng.int(-300_000, 300_000), appliedCount: 0n, backups: [],
-    });
-  }
+    };
+    devices.push(device);
+    return device;
+  };
+  for (let index = 0; index < deviceCount; index += 1) await addDevice();
 
   const steps = options.steps ?? 120;
   try {
     for (let step = 0; step < steps; step += 1) {
       now += rng.int(0, 400);
       if (encrypted && rng.chance(0.03)) forge(step);
+      if (devices.length < 6 && rng.chance(0.02)) log(`${step} ${(await addDevice()).name} joins`);
       const device = rng.pick(devices);
       const roll = rng.float();
       if (roll < 0.45) {
