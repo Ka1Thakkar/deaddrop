@@ -1,8 +1,8 @@
 # byob-sync storage format, version 1 (draft)
 
 Status: draft, written from the implementation. Covers plaintext and
-end-to-end encrypted segments and key files. Checkpoints and compaction come
-later and will be added here before the format is frozen.
+end-to-end encrypted segments, key files, checkpoints and compaction.
+Bootstrap snapshots and tombstone garbage collection come later.
 
 ## Assumptions about storage
 
@@ -10,7 +10,8 @@ The store is "dumb". byob-sync assumes no compare-and-swap, no atomic rename,
 no read-after-write or list-after-write consistency, and that a reader may see
 a partly written, late, duplicated or missing object. Correctness never
 depends on any of these. Each device only ever **creates** files in its own
-namespace, and every file is immutable once named.
+namespace, and every file is immutable once named. The only deletions are a
+device removing files it wrote itself once a checkpoint covers them.
 
 ## Layout
 
@@ -18,6 +19,7 @@ namespace, and every file is immutable once named.
 byob/v1/<dataset>/dataset.cbor
 byob/v1/<dataset>/keys/<keyId>.cbor
 byob/v1/<dataset>/sites/<siteId>/seg/<seq:012>-<hash16>.seg
+byob/v1/<dataset>/sites/<siteId>/ckpt/<seq:012>-<hash16>.ckpt
 ```
 
 - `dataset` matches `[A-Za-z0-9_-]{1,64}`. Every device that shares data uses
@@ -48,7 +50,7 @@ byob/v1/<dataset>/sites/<siteId>/seg/<seq:012>-<hash16>.seg
 |---|---|
 | magic | `42 59 4f 42` |
 | formatVersion | `1` |
-| kind | `1` (plaintext segment) or `2` (sealed segment) |
+| kind | `1` plaintext segment, `2` sealed segment, `3` plaintext checkpoint, `4` sealed checkpoint |
 | bodyLength | length of `body` in bytes |
 | body | deterministic CBOR, below |
 | sha256 | SHA-256 of every preceding byte |
@@ -77,7 +79,8 @@ it as not yet readable and retries on a later pull:
 
 1. The total length is between 43 bytes and 64 MiB and equals
    `11 + bodyLength + 32`.
-2. The magic, version and kind are as above. A higher version is reported as
+2. The magic and version are as above, and the kind matches the file name:
+   1 or 2 for `.seg`, 3 or 4 for `.ckpt`. A higher version is reported as
    `BYOB_FORMAT_TOO_NEW` and left untouched until the app upgrades.
 3. The trailing SHA-256 matches, and its first 8 bytes match the file name.
 4. Encryption matches the reader's setting (see [Encryption](#encryption)),
@@ -178,12 +181,41 @@ missing cells arrive. A delete and a concurrent edit to another column do not
 conflict: the edit's column cell wins its own register, but the row stays
 deleted while the existence cell says `0`.
 
+## Checkpoints and compaction
+
+A checkpoint `sites/<siteId>/ckpt/<seq>-<hash16>.ckpt` has the segment body
+plus `"covers": [name, …]`, the names of the site's segments it folds in.
+Only checkpoints carry `covers`. Its cells are the fold (the winning cell per
+key) of every segment this database wrote and recorded, so applying it is
+the same as applying all of them. `seq` is the highest such segment's seq.
+
+- **Writing.** A device writes a checkpoint once `checkpointEvery` (default
+  64) of its recorded segments are not yet covered. `covers` lists every
+  recorded segment it has not yet deleted.
+- **Reading.** A reader applies every checkpoint it has not applied, records
+  each covered segment as applied by its exact name, and then applies the
+  remaining segments. It never skips a segment because of its seq alone. A
+  restored copy that cannot see its own files may reuse a seq, and its new
+  segment, having a new name, still reaches every reader.
+- **Compaction.** Once the device's newest checkpoint is older than
+  `compactAfterMs` (default 7 days) by its own clock, it reads that
+  checkpoint back and verifies it, then deletes the segments that checkpoint
+  or an earlier one covers, and its own older checkpoints. A device deletes
+  only files it recorded writing, never another writer's, and never without a
+  clock. The grace period lets slow sync clients deliver the checkpoint
+  before the deletions.
+- A segment that landed in storage while the device crashed before recording
+  it is never covered or deleted. Readers apply it like any other segment,
+  and its cells are re-sent in the next segment anyway.
+
 ## Restore and clone detection
 
-Before writing, a site lists its own namespace. If storage holds a segment from
-its site id with a higher seq than this database ever reserved, the database
-is a restored backup or a copy. It takes a fresh site id and keeps every local
-change. A site reserves a seq in a committed transaction **before** it writes
+Before writing, a site lists its own namespace. If storage holds a segment or
+checkpoint from its site id with a higher seq than this database ever
+reserved, the database is a restored backup or a copy. It takes a fresh site
+id, starts a fresh own-log (nothing to checkpoint or delete yet), and keeps
+every local change. Listings may miss files, so detection is best effort;
+correctness does not depend on it (see checkpoint reading above). A site reserves a seq in a committed transaction **before** it writes
 the segment, so a crash can never make it reuse a seq.
 
 ## Test vectors
