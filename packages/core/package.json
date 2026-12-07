@@ -8,6 +8,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@noble/hashes": "^1.8.1"
+    "@noble/ciphers": "^2.4.0",
+    "@noble/hashes": "^2.5.0"
   }
 }

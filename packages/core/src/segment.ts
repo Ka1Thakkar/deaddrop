@@ -5,19 +5,28 @@
  * "BYOB" | formatVersion u16 BE | kind u8 | bodyLength u32 BE | body (CBOR) | SHA-256 of everything before
  * ```
  *
+ * Kind 1 carries the body in the clear. Kind 2 (end-to-end encrypted)
+ * carries `{ct, keyId, nonce}` instead, where `ct` seals the same body (see
+ * `crypto.ts`). The outer hash still lets readers tell a partial file from a
+ * complete one without any key.
+ *
  * The file name is `<seq:012>-<first 16 hex chars of the hash>.seg` under
  * `sites/<siteId>/seg/`. Readers check the length, the hash, the name, and that
  * the header's dataset, site and seq match the path, so a truncated, swapped or
  * corrupted file is never applied.
  */
 
-import { sha256 } from "@noble/hashes/sha2";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { decodeCbor, encodeCbor, type CborValue } from "./cbor.ts";
+import { NONCE_LENGTH, open, seal, type Keyring } from "./crypto.ts";
 import { ByobError } from "./errors.ts";
-import type { SqlValue } from "./ports.ts";
+import type { Random, SqlValue } from "./ports.ts";
 
 export const FORMAT_VERSION = 1;
+/** A segment whose body is deterministic CBOR in the clear. */
 export const SEGMENT_KIND = 1;
+/** A segment whose body is a CBOR envelope `{ct, keyId, nonce}` sealing the plaintext body. */
+export const SEALED_SEGMENT_KIND = 2;
 const MAGIC = [0x42, 0x59, 0x4f, 0x42]; // "BYOB"
 const HEADER_LENGTH = 4 + 2 + 1 + 4;
 const HASH_LENGTH = 32;
@@ -59,18 +68,33 @@ export function parseSegmentName(name: string): { readonly seq: number; readonly
   return { seq: Number(match[1]), hashPrefix: match[2]! };
 }
 
-export function encodeSegment(segment: Segment): EncodedSegment {
-  const body = encodeCbor({
+export interface SegmentEncryption {
+  readonly keyring: Keyring;
+  readonly random: Random;
+}
+
+/** Encode a segment, sealing its body when `encryption` is given. */
+export function encodeSegment(segment: Segment, encryption?: SegmentEncryption): EncodedSegment {
+  let body = encodeCbor({
     dataset: segment.dataset,
     site: segment.site,
     seq: BigInt(segment.seq),
     cells: segment.cells.map((cell) => [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value]),
   });
+  let kind = SEGMENT_KIND;
+  if (encryption) {
+    kind = SEALED_SEGMENT_KIND;
+    const keyId = encryption.keyring.current;
+    const nonce = encryption.random.bytes(NONCE_LENGTH);
+    const context = { dataset: segment.dataset, site: segment.site, seq: segment.seq, kind, format: FORMAT_VERSION, keyId };
+    const ct = seal(encryption.keyring.keys[keyId]!, nonce, context, body);
+    body = encodeCbor({ ct, keyId, nonce });
+  }
   const bytes = new Uint8Array(HEADER_LENGTH + body.length + HASH_LENGTH);
   const view = new DataView(bytes.buffer);
   bytes.set(MAGIC, 0);
   view.setUint16(4, FORMAT_VERSION);
-  view.setUint8(6, SEGMENT_KIND);
+  view.setUint8(6, kind);
   view.setUint32(7, body.length);
   bytes.set(body, HEADER_LENGTH);
   const hash = sha256(bytes.subarray(0, HEADER_LENGTH + body.length));
@@ -83,10 +107,17 @@ export function encodeSegment(segment: Segment): EncodedSegment {
  * Throws `BYOB_FORMAT` for anything that is not a complete, intact segment
  * (including a file still being written) and `BYOB_FORMAT_TOO_NEW` for a newer
  * format this build must not guess at.
+ *
+ * With a `keyring`, only sealed segments are accepted: a plaintext one throws
+ * `BYOB_PLAINTEXT`, so storage cannot inject unauthenticated data. Without
+ * one, a sealed segment throws `BYOB_KEY_REQUIRED`. A sealed segment under an
+ * unknown key id throws `BYOB_KEY_UNKNOWN`; one that fails authentication
+ * throws `BYOB_DECRYPT`.
  */
 export function decodeSegment(
   bytes: Uint8Array,
   expected: { readonly dataset: string; readonly site: string; readonly name: string },
+  keyring?: Keyring,
 ): Segment {
   const parsedName = parseSegmentName(expected.name);
   if (!parsedName) throw new ByobError("BYOB_FORMAT", "Not a segment file name");
@@ -99,7 +130,8 @@ export function decodeSegment(
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = view.getUint16(4);
   if (version > FORMAT_VERSION) throw new ByobError("BYOB_FORMAT_TOO_NEW", `Segment format ${version} is newer than this build`);
-  if (version !== FORMAT_VERSION || view.getUint8(6) !== SEGMENT_KIND) {
+  const kind = view.getUint8(6);
+  if (version !== FORMAT_VERSION || (kind !== SEGMENT_KIND && kind !== SEALED_SEGMENT_KIND)) {
     throw new ByobError("BYOB_FORMAT", "Unsupported segment version or kind");
   }
   const bodyLength = view.getUint32(7);
@@ -113,8 +145,25 @@ export function decodeSegment(
   if (toHex(hash.subarray(0, 8)) !== parsedName.hashPrefix) {
     throw new ByobError("BYOB_FORMAT", "Segment hash does not match its name");
   }
-  const body = decodeCbor(bytes.subarray(HEADER_LENGTH, HEADER_LENGTH + bodyLength));
-  const segment = readBody(body);
+  let body = bytes.subarray(HEADER_LENGTH, HEADER_LENGTH + bodyLength);
+  if (kind === SEGMENT_KIND && keyring) {
+    throw new ByobError("BYOB_PLAINTEXT", "Plaintext segment in a dataset read with a key");
+  }
+  if (kind === SEALED_SEGMENT_KIND) {
+    if (!keyring) throw new ByobError("BYOB_KEY_REQUIRED", "Segment is encrypted and no key was given");
+    const envelope = decodeCbor(body);
+    if (!isRecord(envelope)) throw new ByobError("BYOB_FORMAT", "Sealed segment envelope is not a map");
+    const { ct, keyId, nonce } = envelope;
+    if (!(ct instanceof Uint8Array) || typeof keyId !== "string" || !(nonce instanceof Uint8Array) ||
+        nonce.length !== NONCE_LENGTH || Object.keys(envelope).length !== 3) {
+      throw new ByobError("BYOB_FORMAT", "Sealed segment envelope is malformed");
+    }
+    const key = Object.hasOwn(keyring.keys, keyId) ? keyring.keys[keyId] : undefined;
+    if (!key) throw new ByobError("BYOB_KEY_UNKNOWN", `Segment is sealed with key ${keyId}, which this device does not hold`);
+    const context = { dataset: expected.dataset, site: expected.site, seq: parsedName.seq, kind, format: version, keyId };
+    body = open(key, nonce, context, ct);
+  }
+  const segment = readBody(decodeCbor(body));
   if (segment.dataset !== expected.dataset || segment.site !== expected.site || segment.seq !== parsedName.seq) {
     throw new ByobError("BYOB_FORMAT", "Segment header does not match its location");
   }

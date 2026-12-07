@@ -1,9 +1,12 @@
 export type { BlobStore, Clock, Random, SqlDriver, SqlRow, SqlValue } from "./ports.ts";
 export { ByobError, type ByobErrorCode } from "./errors.ts";
 export { hlcFromParts, hlcNext, hlcNextSql, hlcObserve, hlcPhysical } from "./hlc.ts";
+export { KEY_LENGTH, padmeLength, validateKeyring, type Keyring } from "./crypto.ts";
 export { compareBytes, decodeCbor, encodeCbor, type CborValue } from "./cbor.ts";
 export {
   FORMAT_VERSION,
+  SEALED_SEGMENT_KIND,
+  SEGMENT_KIND,
   MAX_SEGMENT_BYTES,
   decodeSegment,
   encodeSegment,
@@ -13,6 +16,7 @@ export {
   type Cell,
   type EncodedSegment,
   type Segment,
+  type SegmentEncryption,
 } from "./segment.ts";
 export {
   EXISTS_COLUMN,
