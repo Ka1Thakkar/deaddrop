@@ -235,6 +235,10 @@ function readBody(body: CborValue, kind: FileKind): Segment {
   if (!isRecord(body)) throw new ByobError("BYOB_FORMAT", "Segment body is not a map");
   const { dataset, site, seq, cells, covers, frontier } = body;
   checkExtras(kind, covers, frontier, "BYOB_FORMAT");
+  // Exactly the keys v1 defines: anything new needs a new format version.
+  if (Object.keys(body).length !== 4 + (covers !== undefined ? 1 : 0) + (frontier !== undefined ? 1 : 0)) {
+    throw new ByobError("BYOB_FORMAT", "Segment body has a key format v1 does not define");
+  }
   if (typeof dataset !== "string" || typeof site !== "string" || typeof seq !== "bigint" || !Array.isArray(cells)) {
     throw new ByobError("BYOB_FORMAT", "Segment body is missing fields");
   }

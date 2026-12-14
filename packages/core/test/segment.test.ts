@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import vector from "../../../testdata/segment-v1-basic.json" with { type: "json" };
-import { ByobError, decodeSegment, encodeSegment, parseSegmentName, toHex, type Cell } from "@byob-sync/core";
+import { ByobError, decodeSegment, encodeCbor, encodeSegment, parseSegmentName, toHex, type Cell, type CborValue } from "@byob-sync/core";
 
 const site = "0123456789abcdef0123456789abcdef";
 const sqlValue = fc.oneof(
@@ -46,6 +46,19 @@ describe("segment format", () => {
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.subarray(0, bytes.length - 32)));
     expect(digest).toEqual(bytes.subarray(bytes.length - 32));
     expect(vector.name).toBe(`000000000001-${toHex(digest.subarray(0, 8))}.seg`);
+  });
+
+  it("rejects a body with a key format v1 does not define", async () => {
+    const body: Record<string, CborValue> = { cells: [], dataset: "ds", hint: "x", seq: 1n, site };
+    const encoded = encodeCbor(body);
+    const head = new Uint8Array(11);
+    head.set([0x42, 0x59, 0x4f, 0x42, 0, 1, 1]);
+    new DataView(head.buffer).setUint32(7, encoded.length);
+    const framed = new Uint8Array([...head, ...encoded]);
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", framed));
+    const bytes = new Uint8Array([...framed, ...digest]);
+    const name = `000000000001-${toHex(digest.subarray(0, 8))}.seg`;
+    expect(() => decodeSegment(bytes, { dataset: "ds", site, name })).toThrow(ByobError);
   });
 
   it("rejects every truncation, as a partially synced file would be", () => {
