@@ -21,7 +21,13 @@ export type ByobErrorCode =
   /** A keyring's key differs from the key storage knows under that id. */
   | "BYOB_KEY_MISMATCH"
   /** The dataset is encrypted and this device has no keyring, or the reverse. */
-  | "BYOB_ENCRYPTION_MISMATCH";
+  | "BYOB_ENCRYPTION_MISMATCH"
+  /** Storage refused the credentials, or they lack permission. */
+  | "BYOB_AUTH"
+  /** Storage could not be reached, or failed in a way worth retrying (network, 5xx, throttling). */
+  | "BYOB_UNREACHABLE"
+  /** Storage answered with an error that retrying will not fix, such as a missing bucket. */
+  | "BYOB_STORAGE";
 
 /** Failures carry a stable code; callers classify by code, never by message. */
 export class ByobError extends Error {
