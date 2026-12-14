@@ -132,4 +132,39 @@ describe("checkpoints and compaction", () => {
     await fresh.engine.pull();
     expect(fresh.bodies()).toEqual(expect.arrayContaining(["n1=v1", "twin=edit"]));
   });
+
+  it("compaction also deletes segments whose put landed but reported failure, and repairs nothing for ones that never landed", async () => {
+    const store = memoryStore();
+    let now = 1_000;
+    let failure: "after" | "before" | undefined;
+    const failing: BlobStore = {
+      ...store,
+      put: async (key, bytes) => {
+        if (failure === "before") { failure = undefined; throw new Error("connection refused"); }
+        await store.put(key, bytes);
+        if (failure === "after") { failure = undefined; throw new Error("connection reset"); }
+      },
+    };
+    const a = await device(failing, { checkpointEvery: 3, compactAfterMs: 0, clock: { now: () => now } });
+    a.database.exec("INSERT INTO notes VALUES ('n0', 'v0')");
+    await a.engine.flush();
+    a.database.exec("INSERT INTO notes VALUES ('n1', 'v1')");
+    failure = "after";
+    await expect(a.engine.flush()).rejects.toThrow("connection reset");
+    const orphan = [...store.files.keys()].find((key) => key.includes("/seg/000000000002-"));
+    expect(orphan).toBeDefined();
+    a.database.exec("INSERT INTO notes VALUES ('n2', 'v2')");
+    failure = "before";
+    await expect(a.engine.flush()).rejects.toThrow("connection refused");
+    // Not due yet: two segments recorded since the start, and nothing was lost.
+    expect((await a.engine.flush()).checkpoint).toBeUndefined();
+    now += 1;
+    a.database.exec("INSERT INTO notes VALUES ('n3', 'v3')");
+    const due = await a.engine.flush();
+    expect(due.checkpoint).toBeDefined();
+    expect(store.files.has(orphan!)).toBe(false);
+    const fresh = await device(store);
+    await fresh.engine.pull();
+    expect(fresh.bodies()).toEqual(["n0=v0", "n1=v1", "n2=v2", "n3=v3"]);
+  });
 });

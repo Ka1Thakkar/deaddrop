@@ -132,11 +132,14 @@ CREATE TABLE IF NOT EXISTS byob_snaps (
   seq INTEGER NOT NULL,
   at INTEGER
 ) WITHOUT ROWID;
--- Segments this database wrote and recorded, and the first checkpoint that
--- covers each. Compaction deletes only these, never another writer's files.
+-- Segments this database wrote, and the first checkpoint that covers each.
+-- Compaction deletes only these, never another writer's files. A key is
+-- recorded before its put, with landed = 0, so a put that lands but reports
+-- failure leaves no file compaction does not know about.
 CREATE TABLE IF NOT EXISTS byob_written (
   key TEXT PRIMARY KEY,
-  ckpt INTEGER
+  ckpt INTEGER,
+  landed INTEGER NOT NULL
 ) WITHOUT ROWID;
 -- Applied files storage no longer has and nothing explains: no newer
 -- checkpoint of their site is known. Kept so a pull does not fetch them again.

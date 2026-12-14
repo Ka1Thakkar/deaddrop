@@ -213,9 +213,12 @@ the same as applying all of them. `seq` is the highest such segment's seq.
   only files it recorded writing, never another writer's, and never without a
   clock. The grace period lets slow sync clients deliver the checkpoint
   before the deletions.
-- A segment that landed in storage while the device crashed before recording
-  it is never covered or deleted. Readers apply it like any other segment,
-  and its cells are re-sent in the next segment anyway.
+- **Failed writes.** A device records each segment's name before writing it.
+  If the write reports failure, the segment may or may not exist: readers
+  apply it like any other segment if it does, and its cells are re-sent in
+  the next segment anyway. The next checkpoint does not list it in `covers`,
+  but compaction deletes it with that checkpoint's covered segments.
+  Deleting a file that does not exist must succeed.
 
 ## Bootstrap snapshots
 

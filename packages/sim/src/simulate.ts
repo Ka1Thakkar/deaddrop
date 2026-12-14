@@ -273,7 +273,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     return devices.some((device) => {
       const row = device.database.prepare("SELECT site_id FROM byob_site WHERE id = 1").get() as { site_id: string } | undefined;
       return row?.site_id === site && device.database.prepare(
-        "SELECT 1 FROM byob_applied WHERE key = ? UNION SELECT 1 FROM byob_written WHERE key = ?").get(key, key) !== undefined;
+        "SELECT 1 FROM byob_applied WHERE key = ? UNION SELECT 1 FROM byob_written WHERE key = ? AND landed = 1").get(key, key) !== undefined;
     });
   }
 

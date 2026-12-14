@@ -42,6 +42,7 @@ export interface BlobStore {
   get(key: string): Promise<Uint8Array | undefined>;
   /** Every key under `prefix`, recursively, in any order. */
   list(prefix: string): Promise<string[]>;
+  /** Deleting an absent key succeeds: compaction deletes files whose put may never have landed. */
   delete(key: string): Promise<void>;
 }
 

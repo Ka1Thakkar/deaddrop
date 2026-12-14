@@ -433,6 +433,7 @@ export class SyncEngine {
       throw new ByobError("BYOB_INVARIANT", `Segment of ${encoded.bytes.length} bytes exceeds the limit despite packing`);
     }
     const key = `${this.#root}/sites/${site}/seg/${encoded.name}`;
+    await db.run("INSERT OR IGNORE INTO byob_written (key, landed) VALUES (?, 0)", [key]);
     await store.put(key, encoded.bytes);
     await db.transaction(async () => {
       await db.exec(FLUSHED_TABLE_SQL);
@@ -459,7 +460,7 @@ export class SyncEngine {
       );
       await db.run("UPDATE byob_site SET own_seq = max(own_seq, ?) WHERE id = 1", [seq]);
       await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [key]);
-      await db.run("INSERT OR IGNORE INTO byob_written (key) VALUES (?)", [key]);
+      await db.run("UPDATE byob_written SET landed = 1 WHERE key = ?", [key]);
     });
     return key;
   }
@@ -473,14 +474,17 @@ export class SyncEngine {
   async #maybeCheckpoint(repair: boolean): Promise<string | undefined> {
     const { db, store, dataset, keyring, random, clock } = this.#options;
     const every = this.#options.checkpointEvery ?? DEFAULT_CHECKPOINT_EVERY;
-    const [row] = await db.all("SELECT site_id, own_seq, (SELECT count(*) FROM byob_written WHERE ckpt IS NULL) AS pending FROM byob_site WHERE id = 1");
+    const [row] = await db.all("SELECT site_id, own_seq, (SELECT count(*) FROM byob_written WHERE ckpt IS NULL AND landed = 1) AS pending FROM byob_site WHERE id = 1");
     const pending = Number(row!["pending"]);
     if (!repair && (pending === 0 || pending < every)) return undefined;
     const site = String(row!["site_id"]);
     const seq = Number(row!["own_seq"]);
     await this.#checkDataset();
     const segPrefix = `${this.#root}/sites/${site}/seg/`;
-    const written = (await db.all("SELECT key FROM byob_written ORDER BY key")).map((r) => String(r["key"]));
+    // Covers names only recorded segments. One whose put failed may or may not
+    // exist; its cells stayed pending, so the checkpoint need not hold them,
+    // and compaction deletes it with the covered ones.
+    const written = (await db.all("SELECT key FROM byob_written WHERE landed = 1 ORDER BY key")).map((r) => String(r["key"]));
     const covers = written.filter((key) => key.startsWith(segPrefix)).map((key) => key.slice(segPrefix.length));
     const cells = (await db.all("SELECT tbl, pk, col, hlc, site, value FROM byob_own ORDER BY tbl, pk, col")).map(toCell);
     const encoded = encodeSegment({ dataset, site, seq, cells, covers }, keyring ? { keyring, random } : undefined, "ckpt");
@@ -494,6 +498,7 @@ export class SyncEngine {
       for (const name of covers) {
         await db.run("UPDATE byob_written SET ckpt = ? WHERE key = ? AND ckpt IS NULL", [seq, segPrefix + name]);
       }
+      await db.run("UPDATE byob_written SET ckpt = ? WHERE landed = 0 AND ckpt IS NULL", [seq]);
     });
     return key;
   }
@@ -662,7 +667,7 @@ export class SyncEngine {
     if (newest) await check(String(newest["key"]));
     const after = newest ? Number(newest["seq"]) : 0;
     const own = await db.all(
-      "SELECT key FROM byob_written UNION SELECT key FROM byob_applied WHERE key > ? AND key < ?",
+      "SELECT key FROM byob_written WHERE landed = 1 UNION SELECT key FROM byob_applied WHERE key > ? AND key < ?",
       [`${prefix}seg/`, `${prefix}seg0`],
     );
     for (const row of own) {
