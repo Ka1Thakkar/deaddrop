@@ -27,7 +27,9 @@ export type ByobErrorCode =
   /** Storage could not be reached, or failed in a way worth retrying (network, 5xx, throttling). */
   | "BYOB_UNREACHABLE"
   /** Storage answered with an error that retrying will not fix, such as a missing bucket. */
-  | "BYOB_STORAGE";
+  | "BYOB_STORAGE"
+  /** A connection URI is malformed, unsupported, or carries credentials. */
+  | "BYOB_TARGET";
 
 /** Failures carry a stable code; callers classify by code, never by message. */
 export class ByobError extends Error {

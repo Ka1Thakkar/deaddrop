@@ -60,3 +60,4 @@ export {
   type RotateKeyOptions,
 } from "./keys.ts";
 export { validateTarget, type TargetReport, type ValidateTargetOptions } from "./validate.ts";
+export { formatTarget, parseTarget, type Target } from "./target.ts";
