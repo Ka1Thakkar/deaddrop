@@ -225,8 +225,8 @@ the same as applying all of them. `seq` is the highest such segment's seq.
 A snapshot `sites/<siteId>/snap/<seq>-<hash16>.snap` has the segment body
 plus `"frontier": [entry, …]`, where each entry is `<siteId>/seg/<name>` or
 `<siteId>/ckpt/<name>`. Only snapshots carry `frontier`. Its cells are every
-winning cell the writer holds, and the frontier names exactly the files those
-cells are the fold of. Snapshot seqs are a separate per-site counter and say
+winning cell the writer holds, and the frontier names the files those cells
+are the fold of that storage still holds, as far as the writer knows. Snapshot seqs are a separate per-site counter and say
 nothing about segment seqs.
 
 - **Writing.** A device writes a snapshot once `snapshotEvery` (default 256)
@@ -240,8 +240,14 @@ nothing about segment seqs.
 - **Compaction.** Once a device's newest snapshot is past the grace period
   and reads back intact, the device deletes its own older snapshots.
 - Snapshots are an optimisation. Deleting every snapshot loses nothing.
-- The frontier grows with the number of files ever applied, including ones
-  since deleted. Pruning it is future work.
+- **Forgetting applied files.** After a pull, a device forgets an applied
+  file that storage no longer lists when a checkpoint of the same site with
+  an equal or higher seq is both applied and still listed. Compaction only
+  deletes files below such a checkpoint, so the file is gone for good. If it
+  ever reappears, through a listing that missed it or a storage rollback,
+  merging it again changes nothing. A frontier therefore lists about as many
+  files as storage holds, not every file ever applied. A file that a
+  bootstrapping device finds outside the frontier is simply applied again.
 
 ## Restore and clone detection
 

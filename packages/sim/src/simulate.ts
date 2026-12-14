@@ -12,8 +12,10 @@
  * 2. Durability: every local edit that was not undone by restoring a backup
  *    is in storage, or superseded by a winning stamp.
  * 3. No echo: the engine asserts this itself on every apply.
- * 4. Monotonic frontiers: a device's applied-segment set never shrinks,
- *    except when it is restored from a backup.
+ * 4. Frontiers only forget what is safe to forget: a device drops an applied
+ *    file only when a checkpoint of the same site that it also applied has
+ *    an equal or higher seq, or when the file is a snapshot. Restoring a
+ *    backup is the exception.
  * 5. Nothing is left pending: `byob_dirty` is empty everywhere.
  * The oracle folds every segment and checkpoint left in storage, so a
  * compaction that deletes anything a checkpoint does not cover shows up as
@@ -100,7 +102,7 @@ interface Device {
   engine: SyncEngine;
   online: boolean;
   clockOffsetMs: number;
-  appliedCount: bigint;
+  applied: ReadonlySet<string>;
   readonly backups: { readonly atStep: number; readonly snapshot: DatabaseSnapshot }[];
 }
 
@@ -180,7 +182,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     database.exec(TABLE_SQL);
     const device: Device = {
       name, database, engine: await open(name, database), online: true,
-      clockOffsetMs: rng.chance(0.5) ? 0 : rng.int(-300_000, 300_000), appliedCount: 0n, backups: [],
+      clockOffsetMs: rng.chance(0.5) ? 0 : rng.int(-300_000, 300_000), applied: new Set(), backups: [],
     };
     devices.push(device);
     return device;
@@ -214,7 +216,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
         device.database.close();
         device.database = restoreDatabase(backup.snapshot);
         device.engine = await open(device.name, device.database);
-        device.appliedCount = 0n;
+        device.applied = new Set();
         restores += 1;
         log(`${step} ${device.name} restore from step ${backup.atStep}`);
       } else if (roll < 0.96) {
@@ -394,12 +396,27 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   }
 
   function checkFrontier(device: Device): void {
-    const statement = device.database.prepare("SELECT count(*) AS n FROM byob_applied");
-    statement.setReadBigInts(true);
-    const count = (statement.get() as { n: bigint }).n;
-    if (count < device.appliedCount) throw new InvariantViolation(`${device.name} forgot applied segments`);
-    device.appliedCount = count;
+    const root = `${datasetRoot(DATASET)}/sites/`;
+    const applied = new Set(readAll(device.database, "SELECT key FROM byob_applied").map((row) => String(row["key"])));
+    const parse = (key: string) => {
+      const [site, , name] = key.slice(root.length).split("/");
+      const parsed = name ? parseSegmentName(name) : undefined;
+      return parsed && site ? { site, ...parsed } : undefined;
+    };
+    for (const key of device.applied) {
+      if (applied.has(key)) continue;
+      const dropped = parse(key);
+      if (!dropped) throw new InvariantViolation(`${device.name} forgot applied file ${key}`);
+      if (dropped.kind === "snap") continue;
+      const explained = [...applied].some((other) => {
+        const checkpoint = parse(other);
+        return other !== key && checkpoint?.kind === "ckpt" && checkpoint.site === dropped.site && checkpoint.seq >= dropped.seq;
+      });
+      if (!explained) throw new InvariantViolation(`${device.name} forgot applied file ${key}, which no applied checkpoint explains`);
+    }
+    device.applied = applied;
   }
+
 
   function randomValue(): SqlValue {
     const roll = rng.int(0, 7);

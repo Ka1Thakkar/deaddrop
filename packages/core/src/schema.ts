@@ -45,6 +45,8 @@ export interface TestHooks {
   readonly snapshotClaimsListed?: boolean;
   /** Never republish files storage lost. */
   readonly skipRepair?: boolean;
+  /** Drop every missing file from byob_applied, explained or not. */
+  readonly pruneUnexplained?: boolean;
 }
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -89,6 +91,9 @@ CREATE TABLE IF NOT EXISTS byob_site (
   clock_ms INTEGER,
   own_seq INTEGER NOT NULL DEFAULT 0,
   snap_seq INTEGER NOT NULL DEFAULT 0,
+  -- Files ever recorded as applied (byob_applied is pruned, this never
+  -- shrinks), and its value when the last snapshot was taken.
+  applied_total INTEGER NOT NULL DEFAULT 0,
   snap_applied INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS byob_cells (
@@ -106,9 +111,16 @@ CREATE TABLE IF NOT EXISTS byob_dirty (
   col TEXT NOT NULL,
   PRIMARY KEY (tbl, pk, col)
 ) WITHOUT ROWID;
+-- Files merged into this database. A pull drops those storage no longer has
+-- once a checkpoint it applied explains their deletion: if one reappears,
+-- merging it again changes nothing.
 CREATE TABLE IF NOT EXISTS byob_applied (
   key TEXT PRIMARY KEY
 ) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS byob_applied_total AFTER INSERT ON byob_applied
+BEGIN
+  UPDATE byob_site SET applied_total = applied_total + 1 WHERE id = 1;
+END;
 -- The fold of every segment this site has written, up to byob_site.own_seq:
 -- exactly what its next checkpoint must hold.
 CREATE TABLE IF NOT EXISTS byob_own (

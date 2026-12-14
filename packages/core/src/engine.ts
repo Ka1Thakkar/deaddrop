@@ -253,26 +253,29 @@ export class SyncEngine {
       if (!segment) return;
       const covered = (segment.covers ?? []).map((name) => `${sitesPrefix}${checkpoint.site}/seg/${name}`);
       await this.#apply(segment, checkpoint.key, covered);
-      for (const key of covered) applied.add(key);
+      for (const key of [checkpoint.key, ...covered]) applied.add(key);
       counts.applied += 1;
     });
     const segments = candidates.filter((candidate) => candidate.kind === "seg" && !applied.has(candidate.key));
     await inOrder(segments, FETCH_CONCURRENCY, (candidate) => this.#read(candidate, counts), async (candidate, segment) => {
       if (!segment) return;
       await this.#apply(segment, candidate.key);
+      applied.add(candidate.key);
       counts.applied += 1;
     });
-    counts.vanished = await this.#vanished(keys, applied);
+    counts.vanished = await this.#reconcileApplied(keys, applied);
     return { result: counts, keys };
   }
 
   /**
-   * Count applied files that are missing from `listed` and that no newer
-   * checkpoint of their site explains, since compaction only deletes files
-   * below a checkpoint. A listing can miss files that exist, so each one is
-   * confirmed with a read before it counts, and remembered once confirmed.
+   * Compare the applied files with `listed`. Missing files that a checkpoint
+   * this database applied explains (compaction only deletes files below a
+   * checkpoint) are dropped from byob_applied, so it stays as small as
+   * storage. Missing files nothing explains are vanished: counted, after a
+   * read confirms each (a listing can miss files that exist), and
+   * remembered once confirmed. Returns the vanished count.
    */
-  async #vanished(listed: readonly string[], applied: ReadonlySet<string>): Promise<number> {
+  async #reconcileApplied(listed: readonly string[], applied: ReadonlySet<string>): Promise<number> {
     const { db, store } = this.#options;
     const sitesPrefix = `${this.#root}/sites/`;
     const present = new Set(listed);
@@ -286,14 +289,26 @@ export class SyncEngine {
       newest.set(parsed.site, top.slice(0, 2));
     }
     const suspects: string[] = [];
+    const prunable: string[] = [];
     for (const key of applied) {
       if (present.has(key)) continue;
       const parsed = parseKey(sitesPrefix, key);
+      // A snapshot is only read by an empty database; one that is gone is done with.
+      if (parsed?.kind === "snap") prunable.push(key);
       if (!parsed || parsed.kind === "snap") continue;
       const other = (newest.get(parsed.site) ?? []).find((checkpoint) => checkpoint.key !== key);
       // A checkpoint takes the seq of the last segment it covers.
-      const explained = other !== undefined && other.seq >= parsed.seq;
-      if (!explained) suspects.push(key);
+      if (other === undefined || other.seq < parsed.seq) {
+        if (this.#options.testHooks?.pruneUnexplained) prunable.push(key);
+        else suspects.push(key);
+      } else if (applied.has(other.key) && present.has(other.key)) {
+        // Only an explanation that stays: a missing checkpoint may be dropped too.
+        prunable.push(key);
+      }
+    }
+    for (let offset = 0; offset < prunable.length; offset += 100) {
+      const chunk = prunable.slice(offset, offset + 100);
+      await db.run(`DELETE FROM byob_applied WHERE key IN (${chunk.map(() => "?").join(", ")})`, chunk);
     }
     const known = new Set((await db.all("SELECT key FROM byob_vanished")).map((row) => String(row["key"])));
     const gone = suspects.filter((key) => known.has(key));
@@ -512,7 +527,7 @@ export class SyncEngine {
     const { db, store, dataset, keyring, random, clock } = this.#options;
     const every = this.#options.snapshotEvery ?? DEFAULT_SNAPSHOT_EVERY;
     const [due] = await db.all(
-      `SELECT (SELECT count(*) FROM byob_applied) - snap_applied AS fresh, (SELECT count(*) FROM byob_dirty) AS dirty FROM byob_site WHERE id = 1`,
+      `SELECT applied_total - snap_applied AS fresh, (SELECT count(*) FROM byob_dirty) AS dirty FROM byob_site WHERE id = 1`,
     );
     if (Number(due!["fresh"]) < every || Number(due!["dirty"]) > 0) return undefined;
     await this.#checkDataset();
@@ -524,7 +539,7 @@ export class SyncEngine {
       const site = await this.#site();
       const cells = (await db.all("SELECT tbl, pk, col, hlc, site, value FROM byob_cells ORDER BY tbl, pk, col")).map(toCell);
       const appliedKeys = (await db.all("SELECT key FROM byob_applied ORDER BY key")).map((row) => String(row["key"]));
-      return { site: String(site["site_id"]), cells, appliedKeys };
+      return { site: String(site["site_id"]), cells, appliedKeys, appliedTotal: Number(site["applied_total"]) };
     });
     if (!taken) return undefined;
     let sources = taken.appliedKeys;
@@ -542,7 +557,7 @@ export class SyncEngine {
     await store.put(key, encoded.bytes);
     await db.transaction(async () => {
       await db.run("INSERT OR REPLACE INTO byob_snaps (key, seq, at) VALUES (?, ?, ?)", [key, seq, clock ? clock.now() : null]);
-      await db.run("UPDATE byob_site SET snap_applied = ? WHERE id = 1", [taken.appliedKeys.length]);
+      await db.run("UPDATE byob_site SET snap_applied = ? WHERE id = 1", [taken.appliedTotal]);
     });
     return key;
   }
@@ -772,7 +787,7 @@ export class SyncEngine {
   }
 
   async #site(): Promise<SqlRow> {
-    const [row] = await this.#options.db.all("SELECT site_id, last_seq, hlc FROM byob_site WHERE id = 1");
+    const [row] = await this.#options.db.all("SELECT site_id, last_seq, hlc, applied_total FROM byob_site WHERE id = 1");
     if (!row) throw new ByobError("BYOB_INVARIANT", "byob-sync is not installed in this database");
     return row;
   }

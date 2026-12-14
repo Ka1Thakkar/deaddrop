@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { lww, openSync, type BlobStore, type SyncOptions } from "@byob-sync/core";
+import { decodeSegment, lww, openSync, type BlobStore, type SyncOptions } from "@byob-sync/core";
 import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
 import { Prng } from "@byob-sync/sim";
 
@@ -91,5 +91,27 @@ describe("bootstrap snapshots", () => {
     a.database.exec("UPDATE notes SET body = '2' WHERE id = 'a'");
     expect((await a.engine.flush()).newSiteId).toBeUndefined();
     expect(await a.engine.siteId()).toBe(site);
+  });
+
+  it("a snapshot's frontier names only files still in storage, however long the history", async () => {
+    const { store, files } = countingStore();
+    let now = 1_000;
+    const a = await device(store, { checkpointEvery: 3, compactAfterMs: 0, clock: { now: () => now } });
+    const b = await device(store, { snapshotEvery: 40 });
+    for (let n = 0; n < 60; n += 1) {
+      a.database.exec(`INSERT OR REPLACE INTO notes VALUES ('n${n % 4}', 'v${n}')`);
+      now += 1;
+      await a.engine.flush();
+      await b.engine.pull();
+    }
+    const written = (await b.engine.flush()).snapshot;
+    expect(written).toBeDefined();
+    const site = written!.split("/").at(-3)!;
+    const snapshot = decodeSegment(files.get(written!)!, { dataset: "snap", site, name: written!.split("/").at(-1)! });
+    const prefix = "byob/v1/snap/sites/";
+    expect(snapshot.frontier!.filter((entry) => !files.has(prefix + entry))).toEqual([]);
+    const c = await device(store);
+    expect((await c.engine.pull()).snapshot).toBe(written);
+    expect(c.bodies()).toEqual(a.bodies());
   });
 });
