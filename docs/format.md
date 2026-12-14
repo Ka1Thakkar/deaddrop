@@ -1,8 +1,17 @@
-# byob-sync storage format, version 1 (draft)
+# byob-sync storage format, version 1
 
-Status: draft, written from the implementation. Covers plaintext and
-end-to-end encrypted segments, key files, checkpoints, compaction,
-bootstrap snapshots and lost-file repair. Tombstone garbage collection comes later.
+Status: **frozen** (14 December 2026). Covers plaintext and end-to-end
+encrypted segments, key files, checkpoints, compaction, bootstrap snapshots
+and lost-file repair.
+
+Frozen means the bytes are fixed: the layout, file names, headers, CBOR
+bodies, encryption, key files and `dataset.cbor` below, pinned by the test
+vectors at the end. Any change that alters bytes on disk, or that a v1 reader
+would misread, needs format version 2. Device behaviour that writes the same
+v1 files (when to checkpoint, compact or snapshot, how lost files are
+noticed) may still improve without a version change. Not covered yet, and
+each to come in a later version: tombstone garbage collection, and splitting
+checkpoints and snapshots that outgrow one file.
 
 ## Assumptions about storage
 
@@ -60,14 +69,19 @@ byob/v1/<dataset>/sites/<siteId>/snap/<seq:012>-<hash16>.snap
 Body: a CBOR map with text keys in deterministic order:
 
 ```text
-{ "cells": [cell, …], "dataset": text, "seq": uint, "site": text }
+{ "cells": [cell, …], "covers"?: [name, …], "dataset": text,
+  "frontier"?: [entry, …], "seq": uint, "site": text }
 cell = [table: text, pk: value, column: text, hlc: uint, site: text, value: value]
 value = null | int | float64 | text | bytes
 ```
 
-In a sealed segment (kind 2), `body` is instead the CBOR map
-`{ "ct": bytes, "keyId": text, "nonce": bytes(24) }`, and `ct` seals the body
-above (see [Encryption](#encryption)). The outer SHA-256 still covers the
+`covers` appears in checkpoints only, and `frontier` in snapshots only (see
+below). A body has exactly the keys its kind defines; a reader refuses any
+other key. `seq` is between 1 and 2^53 − 1, and `hlc` between 0 and 2^63 − 1.
+
+In a sealed file (kind 2, 4 or 6), `body` is instead the CBOR map
+`{ "ct": bytes, "keyId": text, "nonce": bytes(24) }`, with exactly those
+keys, and `ct` seals the body above (see [Encryption](#encryption)). The outer SHA-256 still covers the
 whole file, so a reader without any key can tell a partial file from a
 complete one.
 
@@ -97,7 +111,11 @@ it as not yet readable and retries on a later pull:
 5. The body decodes under strict deterministic CBOR (shortest-form integers,
    definite lengths, sorted unique map keys, no trailing bytes, depth ≤ 16).
 6. The body's `dataset`, `site` and `seq` match the path it was read from.
-7. Every existence cell (`column = "-"`) holds `0` or `1`.
+7. Every cell is a six-element array of the types above, with a non-empty
+   table and column, a non-null pk, a 32-hex-character site, and, for an
+   existence cell (`column = "-"`), the value `0` or `1`. Every `covers`
+   name is a segment name (`<seq:012>-<hash16>.seg`), and every `frontier`
+   entry is `<siteId>/seg/<name>.seg` or `<siteId>/ckpt/<name>.ckpt`.
 
 ### CBOR profile
 
@@ -119,7 +137,9 @@ Sealing a body `B` for the segment at `(dataset, site, seq)`:
    PADMÉ rounds a length `L ≥ 2` up so that its lowest `E − S` bits are zero,
    where `E = floor(log2 L)` and `S = floor(log2 E) + 1`.
 3. `AAD` = deterministic CBOR of
-   `{"dataset", "format": 1, "keyId", "kind": 2, "seq", "site"}`.
+   `{"dataset", "format": 1, "keyId", "kind", "seq", "site"}`, where `kind`
+   is the header's kind byte: 2 for a segment, 4 for a checkpoint, 6 for a
+   snapshot. A sealed body cannot be moved between kinds.
 4. `ct = XChaCha20-Poly1305(subkey, nonce, AAD).encrypt(P)` with a fresh
    random 24-byte nonce.
 
@@ -303,5 +323,12 @@ vanished; other devices never receive them.
 - `testdata/segment-v1-sealed.json`: a two-cell sealed segment with key bytes
   `00..1f` and nonce bytes `00..17` (cells listed in
   `packages/core/test/crypto.test.ts`).
+- `testdata/files-v1.json`: a plaintext checkpoint with `covers`, a
+  plaintext snapshot with `frontier` across two sites, and the same
+  checkpoint sealed (kind 4) with the key and nonce above. Also an encrypted
+  dataset's `dataset.cbor` and `keys/k1.cbor`, created with every random byte
+  taken from a counter `00, 01, 02, …` and Argon2id m = 8, t = 1, p = 1, with
+  its passphrase, recovery code and key (inputs in
+  `packages/core/test/vectors.test.ts`).
 
 An independent implementation should produce the same bytes.
