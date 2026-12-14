@@ -59,3 +59,4 @@ export {
   type KdfParams,
   type RotateKeyOptions,
 } from "./keys.ts";
+export { validateTarget, type TargetReport, type ValidateTargetOptions } from "./validate.ts";
