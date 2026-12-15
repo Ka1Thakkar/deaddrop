@@ -5,6 +5,19 @@ backend: Postgres, Convex, S3, WebDAV, or a plain shared folder.
 
 Status: early exploration.
 
+## Storage adapters
+
+| Package | Target | Tested against |
+| --- | --- | --- |
+| `@byob-sync/store-folder` | a local or synced folder | the real file system |
+| `@byob-sync/store-s3` | S3-compatible object storage | an in-process fake S3 that checks SigV4 signatures |
+| `@byob-sync/store-webdav` | WebDAV servers | an in-process fake mimicking Nextcloud and Apache quirks |
+
+Every adapter must pass the shared [conformance suite](packages/conformance/src/index.ts).
+The S3 and WebDAV adapters have not yet been run against real servers such as
+AWS S3, Cloudflare R2, MinIO or Nextcloud. Postgres and Convex adapters are not
+written yet.
+
 ## Research foundations
 
 - Shapiro et al., [A Comprehensive Study of Convergent and Commutative Replicated Data Types (2011)](https://www.lip6.fr/Marc.Shapiro/papers/2011/Comprehensive-CRDTs-RR7506-2011-01.pdf)
