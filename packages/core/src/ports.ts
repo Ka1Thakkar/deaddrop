@@ -55,3 +55,8 @@ export interface Random {
   /** `length` cryptographically random bytes (the simulator uses a seeded PRNG). */
   bytes(length: number): Uint8Array;
 }
+
+export interface Timer {
+  /** Run `fn` once after `ms` milliseconds. Returns a function that cancels it. */
+  set(ms: number, fn: () => void): () => void;
+}

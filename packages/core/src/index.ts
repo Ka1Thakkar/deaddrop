@@ -1,4 +1,4 @@
-export type { BlobStore, Clock, Random, SqlDriver, SqlRow, SqlValue } from "./ports.ts";
+export type { BlobStore, Clock, Random, SqlDriver, SqlRow, SqlValue, Timer } from "./ports.ts";
 export { ByobError, type ByobErrorCode } from "./errors.ts";
 export { hlcFromParts, hlcNext, hlcNextSql, hlcObserve, hlcPhysical } from "./hlc.ts";
 export { KEY_LENGTH, padmeLength, validateKeyring, type Keyring } from "./crypto.ts";
@@ -61,3 +61,4 @@ export {
 } from "./keys.ts";
 export { validateTarget, type TargetReport, type ValidateTargetOptions } from "./validate.ts";
 export { formatTarget, parseTarget, type Target } from "./target.ts";
+export { startSyncLoop, type SyncLoop, type SyncLoopOptions } from "./loop.ts";
