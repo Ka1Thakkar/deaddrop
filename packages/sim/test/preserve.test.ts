@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { lww, type Schema } from "@byob-sync/core";
+import { restoreDatabase, snapshotDatabase } from "@byob-sync/sim";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const SCHEMA: Schema = { notes: { pk: "id", columns: { title: lww(), body: lww({ preserve: true }) } } };
@@ -192,5 +193,32 @@ describe("lww({ preserve: true })", () => {
     await a.engine.flush();
     await settle(c, a, b);
     for (const device of [a, b, c]) expect(await values(device)).toEqual(["from c"]);
+  });
+
+  it("a restored copy keeps unseen text when it inserts the deleted row again before taking its new site id", async () => {
+    const { store, a, b } = await pair();
+    a.at(10, "UPDATE notes SET body = 'still writing'");
+    b.at(5, "DELETE FROM notes");
+    await settle(a, b);
+    const backup = snapshotDatabase(a.database);
+    a.at(20, "INSERT INTO notes VALUES ('other', 't', 'x')");
+    await a.engine.flush();
+    const restored = await openDevice(store, SCHEMA, "", {}, restoreDatabase(backup));
+    restored.at(30, "INSERT INTO notes VALUES ('n', 't', 'fresh start')");
+    await settle(restored, a, b);
+    for (const device of [restored, a, b]) expect(await values(device)).toEqual(["still writing"]);
+  });
+
+  it("a restored copy that edits its own text further makes no conflict", async () => {
+    const { store, a, b } = await pair();
+    a.at(10, "UPDATE notes SET body = 'draft'");
+    await settle(a, b);
+    const backup = snapshotDatabase(a.database);
+    a.at(20, "INSERT INTO notes VALUES ('other', 't', 'x')");
+    await a.engine.flush();
+    const restored = await openDevice(store, SCHEMA, "", {}, restoreDatabase(backup));
+    restored.at(30, "UPDATE notes SET body = 'draft, continued' WHERE id = 'n'");
+    await settle(restored, a, b);
+    for (const device of [restored, a, b]) expect(await values(device)).toEqual([]);
   });
 });

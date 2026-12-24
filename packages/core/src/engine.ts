@@ -758,6 +758,7 @@ export class SyncEngine {
     }
     if (highest <= Number(site["last_seq"])) return undefined;
     const fresh = newId(random);
+    const prefix = `${this.#root}/sites/${siteId}`;
     await db.transaction(async () => {
       await db.run("UPDATE byob_site SET site_id = ?, last_seq = 0, own_seq = 0 WHERE id = 1 AND site_id = ?", [fresh, siteId]);
       await this.#adoptPending(siteId, fresh);
@@ -766,6 +767,9 @@ export class SyncEngine {
       await db.run("DELETE FROM byob_written");
       await db.run("DELETE FROM byob_snaps");
       await db.run("DELETE FROM byob_republished");
+      // This copy may have merged files it never recorded writing. What it
+      // just moved to the new id undid that, so read the old id's files again.
+      await db.run("DELETE FROM byob_applied WHERE key >= ? AND key < ?", [`${prefix}/`, `${prefix}0`]);
     });
     return fresh;
   }
@@ -801,10 +805,12 @@ export class SyncEngine {
         } else if (tracksVersions(policy)) {
           const replaced = `FROM byob_cells JOIN byob_own w ON w.tbl = byob_cells.tbl AND w.pk = byob_cells.pk AND w.col = byob_cells.col AND w.site = '${old}' AND w.hlc < byob_cells.hlc
             JOIN byob_own r ON ${runOf("r", "w", column)}
+            JOIN byob_cells n ON n.tbl = w.tbl AND n.pk = w.pk AND n.col = r.col AND n.value = r.value
             WHERE ${from} AND byob_cells.col = ${quoteText(column)} AND ${pending(quoteText(column))}`;
           const name = versionColumn(column, "r.value", "w.site");
           statements.push(
-            // The new site's value replaced the last one the old site published, knowingly.
+            // A value that continues the run published last replaced it knowingly. When
+            // a new run was started, the triggers already recorded what became of the old one.
             `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${replaced};`,
             `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value) SELECT w.tbl, w.pk, ${name}, ${tickAfter("w.hlc")}, w.site, NULL ${replaced}
               ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, value = NULL WHERE excluded.hlc > byob_cells.hlc;`,
