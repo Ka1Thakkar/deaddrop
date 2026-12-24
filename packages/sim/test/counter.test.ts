@@ -55,4 +55,29 @@ describe("counter()", () => {
     await settle(restored, a);
     for (const device of [a, restored]) expect(device.rows("SELECT likes FROM posts")).toEqual([[8]]);
   });
+
+  it("a restored copy agrees with files it had merged but never recorded writing", async () => {
+    const store = memoryStore();
+    let fail = false;
+    const flaky = { ...store, put: async (key: string, bytes: Uint8Array) => {
+      await store.put(key, bytes);
+      if (fail) throw new Error("connection reset");
+    } };
+    const a = await openDevice(flaky, SCHEMA, DDL, { maxCellsPerSegment: 3 });
+    a.at(1, "INSERT INTO posts VALUES ('p', 't', 3)");
+    await a.engine.sync();
+    a.at(2, "UPDATE posts SET likes = likes + 4");
+    fail = true;
+    await expect(a.engine.flush()).rejects.toThrow("connection reset");
+    fail = false;
+    await a.engine.pull();
+    const backup = snapshotDatabase(a.database);
+    // Sorts first and fills the segment, so 'p' is not written again.
+    a.at(3, "INSERT INTO posts VALUES ('a', 't', 1)");
+    await a.engine.flush();
+    const restored = await openDevice(store, SCHEMA, "", {}, restoreDatabase(backup) as DatabaseSync);
+    const reader = await openDevice(store, SCHEMA, DDL);
+    await settle(restored, reader);
+    expect(restored.rows("SELECT * FROM posts ORDER BY id")).toEqual(reader.rows("SELECT * FROM posts ORDER BY id"));
+  });
 });

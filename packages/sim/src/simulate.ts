@@ -146,6 +146,8 @@ interface Device {
   schema: Schema;
   clockOffsetMs: number;
   applied: ReadonlySet<string>;
+  /** Its site id when `applied` was read. */
+  site: string;
   readonly backups: { readonly atStep: number; readonly snapshot: DatabaseSnapshot }[];
 }
 
@@ -242,7 +244,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     const schema = rng.chance(0.4) ? SIM_SCHEMA : SIM_SCHEMA_NEXT;
     const device: Device = {
       name, database, engine: await open(name, database, schema), online: true, schema,
-      clockOffsetMs: rng.chance(0.5) ? 0 : rng.int(-300_000, 300_000), applied: new Set(), backups: [],
+      clockOffsetMs: rng.chance(0.5) ? 0 : rng.int(-300_000, 300_000), applied: new Set(), site: "", backups: [],
     };
     devices.push(device);
     return device;
@@ -550,6 +552,8 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       const dropped = parse(key);
       if (!dropped) throw new InvariantViolation(`${device.name} forgot applied file ${key}`);
       if (dropped.kind === "snap") continue;
+      // A copy that took a new site id reads the files of its old one again.
+      if (device.site !== siteOf(device) && dropped.site === device.site) continue;
       const explained = [...applied].some((other) => {
         const checkpoint = parse(other);
         return other !== key && checkpoint?.kind === "ckpt" && checkpoint.site === dropped.site && checkpoint.seq >= dropped.seq;
@@ -557,6 +561,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       if (!explained) throw new InvariantViolation(`${device.name} forgot applied file ${key}, which no applied checkpoint explains`);
     }
     device.applied = applied;
+    device.site = siteOf(device);
   }
 
 
