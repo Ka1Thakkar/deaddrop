@@ -150,4 +150,52 @@ describe("startSyncLoop", () => {
     expect(clock.next()).toBeGreaterThan(0);
     await loop.stop();
   });
+
+  /** A storage watch the test triggers by hand. */
+  function manualWatch() {
+    let listener: (() => void) | undefined;
+    return { watch: (onChange: () => void) => { listener = onChange; return () => { listener = undefined; }; }, change: () => listener?.(), active: () => listener !== undefined };
+  }
+
+  it("syncs as soon as the storage reports a change, and stops watching when stopped", async () => {
+    const clock = manualTimer();
+    const scripted = scriptedEngine([]);
+    const storage = manualWatch();
+    const loop = startSyncLoop({ engine: scripted.engine, timer: clock.timer, random: fixed(0), watch: storage.watch });
+    await settle();
+    storage.change();
+    await settle();
+    expect(scripted.calls).toBe(2);
+    expect(clock.next()).toBe(30_000);
+    await loop.stop();
+    expect(storage.active()).toBe(false);
+  });
+
+  it("folds changes reported during a sync into one more sync", async () => {
+    const clock = manualTimer();
+    const storage = manualWatch();
+    let calls = 0;
+    const engine = { async sync() { calls += 1; if (calls === 1) for (let index = 0; index < 5; index += 1) storage.change(); } };
+    const loop = startSyncLoop({ engine, timer: clock.timer, random: fixed(0), watch: storage.watch });
+    await settle();
+    expect(calls).toBe(2);
+    await loop.stop();
+  });
+
+  it("keeps to the backoff when a failing sync's own writes are reported as changes", async () => {
+    const clock = manualTimer();
+    const storage = manualWatch();
+    let calls = 0;
+    const engine = { async sync() { calls += 1; storage.change(); throw new ByobError("BYOB_STORAGE", "wrote, then failed"); } };
+    const loop = startSyncLoop({ engine, timer: clock.timer, random: fixed(255), minBackoffMs: 1_000, watch: storage.watch });
+    await settle();
+    storage.change();
+    await settle();
+    expect(calls).toBe(1);
+    expect(clock.next()).toBe(1_000);
+    loop.syncNow();
+    await settle();
+    expect(calls).toBe(2);
+    await loop.stop();
+  });
 });

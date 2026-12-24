@@ -30,18 +30,35 @@ describe("connection URIs", () => {
     expect(parseTarget("byob+webdav+http://192.168.1.5:8080/")).toEqual({ kind: "webdav", url: "http://192.168.1.5:8080/" });
   });
 
+  it("parses Postgres, with TLS unless it is switched off", () => {
+    expect(parseTarget("byob+postgres://db.example.com/notes")).toEqual({ kind: "postgres", host: "db.example.com", port: 5432, database: "notes", tls: true });
+    expect(parseTarget("byob+postgres://db.example.com:6543/my%20db?sslmode=require")).toEqual({ kind: "postgres", host: "db.example.com", port: 6543, database: "my db", tls: true });
+    expect(parseTarget("byob+postgres://[::1]:5433/x?sslmode=disable")).toEqual({ kind: "postgres", host: "::1", port: 5433, database: "x", tls: false });
+  });
+
+  it("parses Convex: a cloud deployment by name, or a self-hosted one by URL", () => {
+    expect(parseTarget("byob+convex://happy-otter-123")).toEqual({ kind: "convex", url: "https://happy-otter-123.convex.cloud" });
+    expect(parseTarget("byob+convex://happy-otter-123.eu-west-1")).toEqual({ kind: "convex", url: "https://happy-otter-123.eu-west-1.convex.cloud" });
+    expect(parseTarget("byob+convex+http://127.0.0.1:3210")).toEqual({ kind: "convex", url: "http://127.0.0.1:3210" });
+    expect(parseTarget("byob+convex+https://convex.example.com/")).toEqual({ kind: "convex", url: "https://convex.example.com" });
+  });
+
   it("refuses credentials in the URI, so they never end up in config files or logs", () => {
     expect(code(() => parseTarget("byob+webdav+https://me:hunter2@cloud.example.com/dav/"))).toBe("BYOB_TARGET");
     expect(code(() => parseTarget("byob+s3://b?secretAccessKey=x"))).toBe("BYOB_TARGET");
     expect(code(() => parseTarget("byob+s3://b?token=x"))).toBe("BYOB_TARGET");
     expect(code(() => parseTarget("byob+s3://key:secret@b"))).toBe("BYOB_TARGET");
+    expect(code(() => parseTarget("byob+postgres://me:hunter2@db/x"))).toBe("BYOB_TARGET");
+    expect(code(() => parseTarget("byob+postgres://db/x?password=x"))).toBe("BYOB_TARGET");
+    expect(code(() => parseTarget("byob+convex+https://me:x@convex.example.com"))).toBe("BYOB_TARGET");
   });
 
-  it("refuses unknown, malformed and not-yet-supported URIs with BYOB_TARGET", () => {
+  it("refuses unknown and malformed URIs with BYOB_TARGET", () => {
     for (const uri of [
       "https://example.com", "byob+ftp://x", "byob+folder://host/path", "byob+folder:relative/path", "byob+s3://",
-      "byob+s3://b?endpoint=not-a-url", "byob+s3://b?unknown=1", "byob+webdav+ftp://x/", "byob+postgres://db/x",
-      "byob+convex://happy-otter-123", "not a uri",
+      "byob+s3://b?endpoint=not-a-url", "byob+s3://b?unknown=1", "byob+webdav+ftp://x/", "byob+postgres://db", "byob+postgres:///x",
+      "byob+postgres://db/a/b", "byob+postgres://db:0/x", "byob+postgres://db:99999/x", "byob+postgres://db/x?sslmode=prefer", "byob+postgres://db/x?unknown=1",
+      "byob+convex://", "byob+convex://evil.example.com/x", "byob+convex://a?b=1", "byob+convex+https://host/path", "not a uri",
     ]) {
       expect(code(() => parseTarget(uri)), uri).toBe("BYOB_TARGET");
     }
@@ -60,6 +77,12 @@ describe("connection URIs", () => {
       fc.array(segment, { maxLength: 3 }).map((parts): Target => ({
         kind: "webdav", url: new URL(`${parts.map(encodeURIComponent).join("/")}/`, "https://cloud.example.com/dav/").href,
       })),
+      fc.record({
+        host: fc.constantFrom("db.example.com", "127.0.0.1", "::1"), port: fc.integer({ min: 1, max: 65535 }),
+        database: fc.string({ minLength: 1, maxLength: 8 }), tls: fc.boolean(),
+      }).map((fields): Target => ({ kind: "postgres", ...fields })),
+      fc.constantFrom("https://happy-otter-123.convex.cloud", "https://happy-otter-123.eu-west-1.convex.cloud", "http://127.0.0.1:3210", "https://convex.example.com")
+        .map((url): Target => ({ kind: "convex", url })),
     );
     fc.assert(fc.property(target, (value) => {
       expect(parseTarget(formatTarget(value))).toEqual(value);

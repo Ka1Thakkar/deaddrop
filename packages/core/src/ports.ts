@@ -46,6 +46,13 @@ export interface BlobStore {
   delete(key: string): Promise<void>;
 }
 
+/**
+ * Call `onChange` whenever another device may have written to storage, until
+ * the returned function is called. A hint only: it may fire without a change,
+ * for this device's own writes, or miss one. Reconnecting is the store's job.
+ */
+export type Watch = (onChange: () => void) => () => void;
+
 export interface Clock {
   /** Physical wall-clock time in milliseconds since the Unix epoch. */
   now(): number;

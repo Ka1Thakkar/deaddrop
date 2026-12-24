@@ -1,4 +1,4 @@
-export type { BlobStore, Clock, Random, SqlDriver, SqlRow, SqlValue, Timer } from "./ports.ts";
+export type { BlobStore, Clock, Random, SqlDriver, SqlRow, SqlValue, Timer, Watch } from "./ports.ts";
 export { ByobError, type ByobErrorCode } from "./errors.ts";
 export { hlcFromParts, hlcNext, hlcNextSql, hlcObserve, hlcPhysical } from "./hlc.ts";
 export { KEY_LENGTH, padmeLength, validateKeyring, type Keyring } from "./crypto.ts";

@@ -7,6 +7,9 @@ import { ByobError } from "./errors.ts";
  *     byob+folder:///Users/me/Dropbox/notes
  *     byob+s3://bucket/optional/prefix?endpoint=https%3A%2F%2F…&region=auto
  *     byob+webdav+https://cloud.example.com/remote.php/dav/files/me/byob/
+ *     byob+postgres://db.example.com:5432/database?sslmode=disable
+ *     byob+convex://happy-otter-123
+ *     byob+convex+https://convex.example.com
  *
  * Credentials never go in the URI, so it is safe to keep in config files
  * and logs: a URI with a user name, password or secret-looking parameter
@@ -15,11 +18,16 @@ import { ByobError } from "./errors.ts";
 export type Target =
   | { readonly kind: "folder"; readonly path: string }
   | { readonly kind: "s3"; readonly bucket: string; readonly prefix: string; readonly region: string; readonly endpoint: string }
-  | { readonly kind: "webdav"; readonly url: string };
+  | { readonly kind: "webdav"; readonly url: string }
+  | { readonly kind: "postgres"; readonly host: string; readonly port: number; readonly database: string; readonly tls: boolean }
+  | { readonly kind: "convex"; readonly url: string };
 
 const S3_PARAMS = new Set(["endpoint", "region"]);
 const SECRET_PARAM = /key|secret|token|password|passwd|credential|auth|signature/i;
 const DEFAULT_REGION = "us-east-1";
+const DEFAULT_POSTGRES_PORT = 5432;
+/** A Convex cloud deployment name, with its region if it has one. */
+const CONVEX_DEPLOYMENT = /^[a-z0-9-]+(\.[a-z0-9-]+)?$/;
 
 export function parseTarget(uri: string): Target {
   // Parsed by hand rather than with URL, which React Native implements only in part.
@@ -63,11 +71,37 @@ export function parseTarget(uri: string): Target {
       if (authority.includes("@")) throw invalid(uri, "credentials go separately, never in the URI");
       return { kind: "webdav", url: uri.slice("byob+webdav+".length) };
     }
-    case "byob+postgres":
-    case "byob+convex":
-      throw invalid(uri, `${scheme.slice(5)} targets are not supported yet`);
+    case "byob+postgres": {
+      if (/^\/\/[^/]*@/.test(rest)) throw invalid(uri, "credentials go separately, never in the URI");
+      const match = /^\/\/(?:\[([0-9a-f:.]+)\]|([^/:[\]\s]+))(?::(\d{1,5}))?\/([^/]+)$/i.exec(rest);
+      if (!match) throw invalid(uri, "a Postgres target is byob+postgres://host:port/database");
+      const port = match[3] === undefined ? DEFAULT_POSTGRES_PORT : Number(match[3]);
+      if (port < 1 || port > 65_535) throw invalid(uri, "its port is not valid");
+      for (const name of params.keys()) {
+        if (name !== "sslmode") throw invalid(uri, `unknown parameter ${name}`);
+      }
+      // Every mode but disable means TLS with a verified certificate. `prefer`
+      // and `allow` are refused, since they fall back to plaintext silently.
+      const sslmode = params.get("sslmode") ?? "verify-full";
+      if (!["disable", "require", "verify-ca", "verify-full"].includes(sslmode)) throw invalid(uri, "sslmode must be disable, require, verify-ca or verify-full");
+      return { kind: "postgres", host: match[1] ?? match[2]!, port, database: decodeSegments(match[4]!, uri), tls: sslmode !== "disable" };
+    }
+    case "byob+convex": {
+      const deployment = rest.replace(/^\/\//, "").replace(/\/$/, "");
+      if (!rest.startsWith("//") || params.size > 0 || !CONVEX_DEPLOYMENT.test(deployment)) {
+        throw invalid(uri, "a Convex target is byob+convex://deployment-name, or byob+convex+https://host when self-hosted");
+      }
+      return { kind: "convex", url: `https://${deployment}.convex.cloud` };
+    }
+    case "byob+convex+https":
+    case "byob+convex+http": {
+      const authority = /^\/\/([^/\s]+)\/?$/.exec(rest)?.[1];
+      if (!authority || params.size > 0) throw invalid(uri, "a self-hosted Convex target is byob+convex+https://host");
+      if (authority.includes("@")) throw invalid(uri, "credentials go separately, never in the URI");
+      return { kind: "convex", url: `${scheme.slice("byob+convex+".length)}://${authority}` };
+    }
     default:
-      throw invalid(uri, "its scheme is not byob+folder, byob+s3 or byob+webdav+http(s)");
+      throw invalid(uri, "its scheme is not byob+folder, byob+s3, byob+webdav+http(s), byob+postgres or byob+convex");
   }
 }
 
@@ -87,6 +121,15 @@ export function formatTarget(target: Target): string {
     }
     case "webdav":
       return `byob+webdav+${target.url}`;
+    case "postgres": {
+      const host = target.host.includes(":") ? `[${target.host}]` : target.host;
+      const port = target.port === DEFAULT_POSTGRES_PORT ? "" : `:${target.port}`;
+      return `byob+postgres://${host}${port}/${encodeURIComponent(target.database)}${target.tls ? "" : "?sslmode=disable"}`;
+    }
+    case "convex": {
+      const deployment = /^https:\/\/(.+)\.convex\.cloud$/.exec(target.url)?.[1];
+      return deployment !== undefined && CONVEX_DEPLOYMENT.test(deployment) ? `byob+convex://${deployment}` : `byob+convex+${target.url}`;
+    }
   }
 }
 

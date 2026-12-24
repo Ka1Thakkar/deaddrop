@@ -1,4 +1,4 @@
-import type { Random, Timer } from "./ports.ts";
+import type { Random, Timer, Watch } from "./ports.ts";
 
 export interface SyncLoopOptions<R> {
   readonly engine: { sync(): Promise<R> };
@@ -11,6 +11,11 @@ export interface SyncLoopOptions<R> {
   readonly minBackoffMs?: number;
   /** Largest backoff cap. Default 5 min. */
   readonly maxBackoffMs?: number;
+  /**
+   * Storage that can say when it changed, so a sync starts at once instead of
+   * at the next interval. Polling goes on regardless: a notification can be lost.
+   */
+  readonly watch?: Watch;
   readonly onSync?: (result: R) => void;
   /** Called after each failed sync, with the wait before the retry. */
   readonly onError?: (error: unknown, retryInMs: number) => void;
@@ -35,6 +40,9 @@ export function startSyncLoop<R>(options: SyncLoopOptions<R>): SyncLoop {
   let failures = 0;
   let stopped = false;
   let again = false;
+  let changed = false;
+  /** Set before the first sync call, so a request made from inside it is seen as in flight. */
+  let running = false;
   let inFlight: Promise<void> | undefined;
   let cancel: (() => void) | undefined;
   /** The wait after the latest failure: the same value onError was told. */
@@ -64,27 +72,40 @@ export function startSyncLoop<R>(options: SyncLoopOptions<R>): SyncLoop {
 
   function run(): void {
     if (stopped) return;
-    if (inFlight) {
+    if (running) {
       again = true;
       return;
     }
+    running = true;
     cancel?.();
     cancel = undefined;
     inFlight = (async () => {
       do {
         again = false;
+        changed = false;
         await once();
-      } while (again && !stopped);
+      } while ((again || (changed && failures === 0)) && !stopped);
+      running = false;
       inFlight = undefined;
       if (!stopped) schedule(failures === 0 ? intervalMs : retryInMs);
     })();
   }
 
+  // A reported change never cuts a backoff short: it may be this device's own
+  // write, from a sync that then failed, and would retry in a tight loop.
+  const onChange = () => {
+    if (running) changed = true;
+    else if (failures === 0) run();
+  };
+
+  // Watch first: a change during the first sync must not be missed.
+  const unwatch = options.watch?.(onChange);
   run();
   return {
     syncNow: run,
     async stop() {
       stopped = true;
+      unwatch?.();
       cancel?.();
       cancel = undefined;
       await inFlight;
