@@ -21,18 +21,24 @@ export {
 } from "./segment.ts";
 export {
   EXISTS_COLUMN,
+  counter,
+  custom,
   lww,
-  mergeSql,
-  mergeStatements,
   quoteIdentifier,
   triggersSql,
   validateSchema,
+  type Candidate,
   type ColumnPolicy,
+  type CounterPolicy,
+  type CustomPolicy,
   type LwwPolicy,
+  type Resolver,
   type Schema,
   type TableSpec,
   type TestHooks,
 } from "./schema.ts";
+export { mergeSql, mergeStatements } from "./merge.ts";
+export type { Conflict } from "./conflicts.ts";
 export {
   SyncEngine,
   newId,

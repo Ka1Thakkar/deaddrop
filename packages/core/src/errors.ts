@@ -3,6 +3,8 @@ export type ByobErrorCode =
   | "BYOB_FORMAT"
   | "BYOB_FORMAT_TOO_NEW"
   | "BYOB_INVARIANT"
+  /** A custom column's resolver returned something other than one of its arguments. */
+  | "BYOB_RESOLVER"
   | "BYOB_DATASET"
   /** A keyring is malformed. */
   | "BYOB_KEY"

@@ -197,7 +197,30 @@ any site.
 Each synced row is a set of cells keyed by `(table, pk, column)`:
 
 - `column = "-"` is the row-existence register: `1` live, `0` deleted.
-- every registered column is a last-writer-wins register.
+- every other column is a last-writer-wins register.
+
+Some [merge policies](merge-policies.md) keep more than one cell for a column
+`c`, under names that cannot be SQL identifiers here. To a reader that does not
+know the policy, and to every file, they are cells like any other:
+
+| Column | Policy | Value |
+|---|---|---|
+| `c^` | preserve, custom | the run the cell `c` belongs to, an integer; same stamp as `c` |
+| `c!<run>.<site>` | preserve, custom | the newest value of that run that lost to another run, with the stamp it was written with; or null |
+| `c+<site>` | counter | the total that site has added, an integer. A counter has no cell `c` |
+
+A **run** is a series of values one site wrote, each replacing its own previous
+one, and is named by the `hlc` of its first. A row inserted again starts a new
+run. A device that replaces a value of another site, deletes a row, or resolves
+a conflict writes null to that value's `c!…` cell, stamped `hlc + 1` with the
+**value's** site. So the mark outranks the value it settles, and a later value
+of the same run outranks the mark or, at an equal stamp, its null.
+
+Every reader derives `c!…` cells itself when it sees one run lose to another.
+The site that published the losing value also writes the cell, because its next
+value replaces the old one in its own checkpoints. A `c!…` cell that is not
+null is a conflict, unless it names the run `c` belongs to. A custom column
+shows the resolver's choice among `c` and those cells, oldest first.
 
 A cell's stamp is `(hlc, site)`. `hlc` packs `(physicalMs << 16) | counter`.
 The winner for a key is the cell with the greatest stamp, compared by `hlc`,
@@ -206,9 +229,16 @@ buggy or hostile writer), the greater value in SQLite's ordering. The order is
 total, so every replica picks the same winner from any set of segments in any
 order, any number of times.
 
-A row appears in the app table when its existence cell is `1` and every
-registered column has a cell. Otherwise it is held in `byob_cells` until the
-missing cells arrive. A delete and a concurrent edit to another column do not
+A row appears in the app table when its existence cell is `1` and the row it
+belongs to, if its table declares a parent, has an existence cell. Whoever
+writes an existence cell of `1` writes every column it knows in the same
+segment, so a registered column without a cell was unknown to that writer: the
+row shows the column's default.
+
+A reader does not know the policy of a table or column it does not register, so
+it must not merge those cells. It keeps the greatest per
+`(table, pk, column, site)`, and merges them once an upgrade registers them.
+A delete and a concurrent edit to another column do not
 conflict: the edit's column cell wins its own register, but the row stays
 deleted while the existence cell says `0`.
 
@@ -238,8 +268,9 @@ the same as applying all of them. `seq` is the highest such segment's seq.
 - **Failed writes.** A device records each segment's name before writing it.
   If the write reports failure, the segment may or may not exist: readers
   apply it like any other segment if it does, and its cells are re-sent in
-  the next segment anyway. The next checkpoint does not list it in `covers`,
-  but compaction deletes it with that checkpoint's covered segments.
+  later segments anyway. Checkpoints do not list it in `covers`, but
+  compaction deletes it with the segments of the first checkpoint written while
+  nothing is pending, which holds all its cells.
   Deleting a file that does not exist must succeed.
 
 ## Bootstrap snapshots
@@ -247,7 +278,8 @@ the same as applying all of them. `seq` is the highest such segment's seq.
 A snapshot `sites/<siteId>/snap/<seq>-<hash16>.snap` has the segment body
 plus `"frontier": [entry, …]`, where each entry is `<siteId>/seg/<name>` or
 `<siteId>/ckpt/<name>`. Only snapshots carry `frontier`. Its cells are every
-winning cell the writer holds, and the frontier names the files those cells
+winning cell the writer holds, and the greatest per site of those it does not
+know how to merge, so a key can appear more than once. And the frontier names the files those cells
 are the fold of that storage still holds, as far as the writer knows. Snapshot seqs are a separate per-site counter and say
 nothing about segment seqs.
 
@@ -278,7 +310,11 @@ checkpoint (not a snapshot) from its site id with a higher seq than this databas
 reserved, the database is a restored backup or a copy. It takes a fresh site
 id, starts a fresh own-log (nothing to checkpoint or delete yet), and keeps
 every local change. Listings may miss files, so detection is best effort;
-correctness does not depend on it (see checkpoint reading above). A site reserves a seq in a committed transaction **before** it writes
+last-writer-wins columns do not depend on it (see checkpoint reading above), but
+counters and conflicts tell writers apart by site, and do (see the limits in
+[merge policies](merge-policies.md)). It runs before a pull merges anything, and
+moves the counter changes and values the copy had not published yet to the new
+site id. A site reserves a seq in a committed transaction **before** it writes
 the segment, so a crash can never make it reuse a seq.
 
 ## Lost files

@@ -68,6 +68,8 @@ export class SimStore {
   readonly #objects = new Map<string, StoredObject>();
   /** Keys whose put landed but reported failure to the writer. */
   readonly landedButFailed = new Set<string>();
+  /** The names of every segment that ever landed, by site and seq. A site that writes alone never uses a seq twice. */
+  readonly segmentNames = new Map<string, Set<string>>();
   readonly #rng: Prng;
   readonly #now: () => number;
   faults: FaultRates = DEFAULT_FAULTS;
@@ -96,6 +98,8 @@ export class SimStore {
     return {
       put: async (key, bytes) => {
         guard("put");
+        const [, slot] = /^(.*\/seg\/\d+)-[^/]*\.seg$/.exec(key) ?? [];
+        if (slot) this.segmentNames.set(slot, (this.segmentNames.get(slot) ?? new Set()).add(key));
         this.#write(key, bytes.slice(), observer);
         if (this.#rng.chance(this.faults.strayFileChance)) {
           // A stray file sits beside the real one and never replaces it.

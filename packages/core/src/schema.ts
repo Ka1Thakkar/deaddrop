@@ -1,33 +1,97 @@
 /**
- * Table registration and everything generated from it: byob-owned tables,
- * capture triggers, and the merge/projection SQL that applies incoming cells.
+ * Table registration, the byob-owned tables, and the capture triggers. The
+ * merge that applies incoming cells is in `merge.ts`.
  *
  * The CRDT state lives in `byob_cells`, one row per (table, pk, column) holding
  * the winning value and the (hlc, site) stamp that wrote it. Column `-` is the
  * row-existence register (1 = alive, 0 = deleted). App tables are projections
- * of that state: a row is written to the app table only when it is alive and
- * every registered column has a value, so cells that arrive before their row
- * wait in `byob_cells` instead of being lost.
+ * of that state.
+ *
+ * Policies other than plain LWW keep extra cells beside a column `c`, under
+ * names that are not identifiers, so they cannot collide with a column:
+ *
+ * - `c^` (preserve, custom): the *run* the value in `c` belongs to, with the
+ *   same stamp. A run is a series of values one site wrote, each replacing its
+ *   own previous one. Its id is the HLC of its first value.
+ * - `c!<run>.<site>` (preserve, custom): the newest value of a run that lost to
+ *   another run. NULL, stamped one tick after a value, means that a device
+ *   which had seen that value replaced, deleted or resolved it. So a value is
+ *   a live conflict exactly while its cell is not NULL.
+ * - `c+<site>` (counter): what one site has added in total. The column itself
+ *   has no cell.
+ *
+ * To every other device, and to the storage format, these are ordinary LWW cells.
  */
 
 import { ByobError } from "./errors.ts";
 import { hlcNextSql } from "./hlc.ts";
+import type { SqlValue } from "./ports.ts";
 
 export interface LwwPolicy {
   readonly kind: "lww";
+  readonly preserve?: boolean;
 }
 
-/** Last-writer-wins register per column, ordered by (hlc, site). */
-export function lww(): LwwPolicy {
-  return { kind: "lww" };
+/**
+ * Last-writer-wins register per column, ordered by (hlc, site). With
+ * `preserve`, a value that loses to a concurrent write, or whose row is deleted
+ * concurrently, is kept for review: see `SyncEngine.conflicts`.
+ */
+export function lww(options: { readonly preserve?: boolean } = {}): LwwPolicy {
+  return options.preserve ? { kind: "lww", preserve: true } : { kind: "lww" };
 }
 
-export type ColumnPolicy = LwwPolicy;
+export interface CounterPolicy {
+  readonly kind: "counter";
+}
+
+/**
+ * An integer that concurrent changes add up in. Change it with ordinary SQL:
+ * `likes = likes + 1` counts as +1, and `likes = 0` as minus whatever it was.
+ * The column must be declared `DEFAULT 0`.
+ */
+export function counter(): CounterPolicy {
+  return { kind: "counter" };
+}
+
+/** One of several concurrent values of a `custom` column. */
+export interface Candidate {
+  /** Never NULL: a NULL gives way to any other concurrent value. */
+  readonly value: SqlValue;
+  /** When it was written, in ms, by its writer's hybrid clock. */
+  readonly writtenAt: number;
+  readonly site: string;
+}
+
+/**
+ * Picks the winner of two concurrent values by returning one of them. It must
+ * be pure: every device runs it, on the same values in the same order, and
+ * must reach the same answer. Every version of the app must ship the same one.
+ */
+export type Resolver = (a: Candidate, b: Candidate) => Candidate;
+
+export interface CustomPolicy {
+  readonly kind: "custom";
+  readonly resolve: Resolver;
+}
+
+/** Concurrent values are settled by `resolve`. A write by a device that saw the result replaces it. */
+export function custom(resolve: Resolver): CustomPolicy {
+  return { kind: "custom", resolve };
+}
+
+export type ColumnPolicy = LwwPolicy | CounterPolicy | CustomPolicy;
 
 export interface TableSpec {
   /** A single TEXT or BLOB primary key column holding globally unique ids (UUIDv7 recommended). */
   readonly pk: string;
   readonly columns: Readonly<Record<string, ColumnPolicy>>;
+  /**
+   * The `lww` column holding the id of a row in another registered table. A row
+   * that arrives before the row it points to waits until that one arrives.
+   * Deleting the parent does not touch its children.
+   */
+  readonly parent?: { readonly table: string; readonly column: string };
 }
 
 export type Schema = Readonly<Record<string, TableSpec>>;
@@ -47,6 +111,10 @@ export interface TestHooks {
   readonly skipRepair?: boolean;
   /** Drop every missing file from byob_applied, explained or not. */
   readonly pruneUnexplained?: boolean;
+  /** Drop cells of unknown tables and columns instead of parking them. */
+  readonly dropParked?: boolean;
+  /** Never publish a losing value this site wrote before its next value replaces it. */
+  readonly skipConflictPublish?: boolean;
 }
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -63,9 +131,62 @@ export function validateSchema(schema: Schema): void {
     for (const column of columns) {
       assertIdentifier(column, "column");
       if (column === spec.pk) throw new ByobError("BYOB_SCHEMA", `Primary key ${table}.${column} is not a synced column`);
-      if (spec.columns[column]?.kind !== "lww") throw new ByobError("BYOB_SCHEMA", `Unsupported policy for ${table}.${column}`);
+      const policy = spec.columns[column];
+      if (!policy || !["lww", "counter", "custom"].includes(policy.kind) || (policy.kind === "custom" && typeof policy.resolve !== "function")) {
+        throw new ByobError("BYOB_SCHEMA", `Unsupported policy for ${table}.${column}`);
+      }
+    }
+    if (spec.parent && (!Object.hasOwn(schema, spec.parent.table) || !Object.hasOwn(spec.columns, spec.parent.column) || policyName(spec.columns[spec.parent.column]!) !== "lww")) {
+      throw new ByobError("BYOB_SCHEMA", `The parent of ${table} must name a registered table and a plain lww column of ${table}`);
     }
   }
+}
+
+export type PolicyName = "lww" | "preserve" | "counter" | "custom";
+
+export function policyName(policy: ColumnPolicy): PolicyName {
+  return policy.kind === "lww" && policy.preserve ? "preserve" : policy.kind;
+}
+
+/** Columns whose losing values are tracked, in `c^` and `c!…` cells. */
+export function tracksVersions(policy: ColumnPolicy): boolean {
+  return policyName(policy) === "preserve" || policy.kind === "custom";
+}
+
+export const runColumn = (column: string): string => `${column}^`;
+
+/** SQL: `expr` is one of `column`'s version cells, `c!…`. A range, so that it can use an index. */
+export function isVersionOf(expr: string, column: string): string {
+  return `(${expr} > ${quoteText(`${column}!`)} AND ${expr} < ${quoteText(`${column}"`)})`;
+}
+
+/** SQL: `expr` is one of `column`'s contribution cells, `c+…`. */
+export function isContributionTo(expr: string, column: string): string {
+  return `(${expr} > ${quoteText(`${column}+`)} AND ${expr} < ${quoteText(`${column},`)})`;
+}
+
+/** SQL: the name of the version cell for a run. */
+export function versionColumn(column: string, runExpr: string, siteExpr: string): string {
+  return `${quoteText(`${column}!`)} || ${runExpr} || '.' || ${siteExpr}`;
+}
+
+/** SQL: the stamp just after `hlcExpr`, capped so that it stays an integer. */
+export function tickAfter(hlcExpr: string): string {
+  return `min(${hlcExpr}, 9223372036854775806) + 1`;
+}
+
+/** SQL condition: `run` is the run cell written together with `version`. */
+export function runOf(run: string, version: string, column: string): string {
+  return `${run}.tbl = ${version}.tbl AND ${run}.pk = ${version}.pk AND ${run}.col = ${quoteText(runColumn(column))} AND ${run}.hlc = ${version}.hlc AND ${run}.site = ${version}.site`;
+}
+
+/** The largest contribution counted: far from where integer sums would overflow. */
+const MAX_CONTRIBUTION = 2 ** 53;
+
+/** SQL: a counter's value, from `byob_cells`. */
+export function counterSum(table: string, pkExpr: string, column: string): string {
+  return `(SELECT coalesce(sum(CASE WHEN typeof(k.value) = 'integer' AND k.value BETWEEN -${MAX_CONTRIBUTION} AND ${MAX_CONTRIBUTION} THEN k.value ELSE 0 END), 0)
+    FROM byob_cells k WHERE k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND ${isContributionTo("k.col", column)})`;
 }
 
 function assertIdentifier(name: string, what: string): void {
@@ -163,6 +284,36 @@ CREATE TABLE IF NOT EXISTS byob_vanished (
 CREATE TABLE IF NOT EXISTS byob_republished (
   key TEXT PRIMARY KEY
 ) WITHOUT ROWID;
+-- Cells of tables and columns this app version does not register. How they
+-- merge is unknown here, so the latest from every site is kept. Merged once an
+-- upgrade registers them.
+CREATE TABLE IF NOT EXISTS byob_parked (
+  tbl TEXT NOT NULL,
+  pk NOT NULL,
+  col TEXT NOT NULL,
+  site TEXT NOT NULL,
+  hlc INTEGER NOT NULL,
+  value,
+  PRIMARY KEY (tbl, pk, col, site)
+) WITHOUT ROWID;
+-- Live rows not in the app table because the row they belong to has not arrived.
+CREATE TABLE IF NOT EXISTS byob_waiting (
+  tbl TEXT NOT NULL,
+  pk NOT NULL,
+  parent_tbl TEXT NOT NULL,
+  parent_pk NOT NULL,
+  PRIMARY KEY (tbl, pk)
+) WITHOUT ROWID;
+-- Every column ever registered, to notice upgrades and refuse policy changes.
+CREATE TABLE IF NOT EXISTS byob_columns (
+  tbl TEXT NOT NULL,
+  col TEXT NOT NULL,
+  policy TEXT NOT NULL,
+  active INTEGER NOT NULL,
+  PRIMARY KEY (tbl, col)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS byob_versions_idx ON byob_cells (tbl, pk, col) WHERE instr(col, '!') > 0 AND value IS NOT NULL;
+CREATE INDEX IF NOT EXISTS byob_deleted_idx ON byob_cells (tbl, pk) WHERE col = '-' AND value = 0;
 `;
 
 export const INCOMING_TABLE_SQL = `
@@ -174,6 +325,7 @@ CREATE TEMP TABLE IF NOT EXISTS byob_incoming (
   site TEXT NOT NULL,
   value
 );
+CREATE INDEX IF NOT EXISTS temp.byob_incoming_idx ON byob_incoming (tbl, pk, col);
 DELETE FROM temp.byob_incoming;
 `;
 
@@ -181,8 +333,8 @@ DELETE FROM temp.byob_incoming;
  * Trigger time source: SQLite's own clock, unless `byob_site.clock_ms` is set.
  * Only tests and the simulator set it.
  */
-const NOW_MS_SQL = "coalesce(clock_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER))";
-const STAMP_SQL = `UPDATE byob_site SET hlc = ${hlcNextSql("hlc", NOW_MS_SQL)} WHERE id = 1;`;
+export const NOW_MS_SQL = "coalesce(clock_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER))";
+export const STAMP_SQL = `UPDATE byob_site SET hlc = ${hlcNextSql("hlc", NOW_MS_SQL)} WHERE id = 1;`;
 const CAPTURE_ON = "(SELECT capture FROM byob_site WHERE id = 1) = 1";
 
 function upsertCell(table: string, pkExpr: string, column: string, valueExpr: string, condition = ""): string {
@@ -195,6 +347,97 @@ function upsertCell(table: string, pkExpr: string, column: string, valueExpr: st
 function markDirty(table: string, pkExpr: string, column: string, condition = ""): string {
   return `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col)
     SELECT ${quoteText(table)}, ${pkExpr}, ${quoteText(column)}${condition ? ` WHERE ${condition}` : ""};`;
+}
+
+const ME = "(SELECT site_id FROM byob_site WHERE id = 1)";
+
+/**
+ * Mark the current value of a version-tracking column as seen and dealt with,
+ * so that no device calls it a conflict. The mark is stamped one tick after
+ * the value, under the value's own site: whoever writes it writes the same
+ * cell, and a newer value of the same run still outranks it. A NULL value needs
+ * the mark too: some device may know only an older text of its run.
+ */
+function supersede(table: string, pkExpr: string, column: string, condition: string): string {
+  const from = `FROM byob_cells w JOIN byob_cells r ON ${runOf("r", "w", column)}
+    WHERE w.tbl = ${quoteText(table)} AND w.pk = ${pkExpr} AND w.col = ${quoteText(column)} AND ${condition}`;
+  const name = versionColumn(column, "r.value", "w.site");
+  return `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
+    SELECT w.tbl, w.pk, ${name}, ${tickAfter("w.hlc")}, w.site, NULL ${from}
+    ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = NULL WHERE excluded.hlc > byob_cells.hlc;
+  INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${from};`;
+}
+
+/** Settle the live conflicts of one column that `condition`, over `byob_cells`, picks. */
+export function settleVersions(table: string, pkExpr: string, column: string, condition: string): string[] {
+  const where = `WHERE tbl = ${quoteText(table)} AND pk = ${pkExpr} AND ${isVersionOf("col", column)} AND value IS NOT NULL AND ${condition}`;
+  return [
+    `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT tbl, pk, col FROM byob_cells ${where};`,
+    `UPDATE byob_cells SET hlc = ${tickAfter("hlc")}, value = NULL ${where};`,
+  ];
+}
+
+/**
+ * A row inserted again may still have a value nobody here saw: it was deleted
+ * while another device was writing. Keep that value as a conflict.
+ */
+function keepUnseen(table: string, pkExpr: string, column: string, condition: string): string[] {
+  const name = versionColumn(column, "r.value", "w.site");
+  const from = `FROM byob_cells w JOIN byob_cells r ON ${runOf("r", "w", column)}
+    WHERE w.tbl = ${quoteText(table)} AND w.pk = ${pkExpr} AND w.col = ${quoteText(column)} AND ${condition}`;
+  return [
+    `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
+      SELECT w.tbl, w.pk, ${name}, w.hlc, w.site, w.value ${from}
+      ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = excluded.value WHERE excluded.hlc > byob_cells.hlc;`,
+    `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${from}
+      AND EXISTS (SELECT 1 FROM byob_cells k WHERE k.tbl = w.tbl AND k.pk = w.pk AND k.col = ${name} AND k.hlc = w.hlc);`,
+  ];
+}
+
+/** Capture one column's new value; `condition` says whether it changed. */
+function captureColumn(table: string, pkExpr: string, column: string, policy: ColumnPolicy, statement: "insert" | "update"): string[] {
+  const condition = statement === "update" ? changed(column) : "1";
+  const name = quoteIdentifier(column);
+  if (policy.kind === "counter") {
+    const own = `${quoteText(`${column}+`)} || site_id`;
+    // A row inserted again after a deletion starts from the value inserted, not on top of the old count.
+    const delta = statement === "update" ? `NEW.${name} - OLD.${name}` : `NEW.${name} - ${counterSum(table, pkExpr, column)}`;
+    return [
+      `SELECT RAISE(ABORT, 'byob-sync: a counter column must hold an integer') WHERE typeof(NEW.${name}) <> 'integer';`,
+      `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
+        SELECT ${quoteText(table)}, ${pkExpr}, ${own}, hlc, site_id, ${delta} FROM byob_site WHERE id = 1 AND ${condition}
+        ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = byob_cells.value + excluded.value;`,
+      `SELECT RAISE(ABORT, 'byob-sync: counter out of range') FROM byob_site s JOIN byob_cells k ON k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND k.col = ${quoteText(`${column}+`)} || s.site_id
+        WHERE s.id = 1 AND (typeof(k.value) <> 'integer' OR k.value NOT BETWEEN -${MAX_CONTRIBUTION} AND ${MAX_CONTRIBUTION});`,
+      `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT ${quoteText(table)}, ${pkExpr}, ${own} FROM byob_site WHERE id = 1 AND ${condition};`,
+    ];
+  }
+  const write = [
+    upsertCell(table, pkExpr, column, `NEW.${name}`, condition),
+    markDirty(table, pkExpr, column, condition),
+  ];
+  if (!tracksVersions(policy)) return write;
+  // The writer saw the current value: with preserve, also every conflict with
+  // the same text; with custom, everything the resolver chose between.
+  const current = `(SELECT w.value FROM byob_cells w WHERE w.tbl = ${quoteText(table)} AND w.pk = ${pkExpr} AND w.col = ${quoteText(column)})`;
+  const run = quoteText(runColumn(column));
+  // An insert starts a new run. INSERT OR REPLACE fires only the insert
+  // trigger, so a row that was in the app table was seen and replaced.
+  const visible = `(EXISTS (SELECT 1 FROM byob_cells v WHERE v.tbl = ${quoteText(table)} AND v.pk = ${pkExpr} AND v.col = '${EXISTS_COLUMN}' AND v.value = 1)
+    AND NOT EXISTS (SELECT 1 FROM byob_waiting v WHERE v.tbl = ${quoteText(table)} AND v.pk = ${pkExpr}))`;
+  const seen = statement === "update" ? condition : policy.kind === "custom" ? "1" : visible;
+  const continues = statement === "update" ? "byob_cells.site = excluded.site" : "0";
+  return [
+    ...(statement === "insert" && policy.kind !== "custom" ? keepUnseen(table, pkExpr, column, `NOT ${visible}`) : []),
+    supersede(table, pkExpr, column, statement === "update" ? `w.site <> ${ME} AND ${seen}` : seen),
+    ...settleVersions(table, pkExpr, column, policy.kind === "custom" ? seen : `value IS ${current} AND ${seen}`),
+    `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
+      SELECT ${quoteText(table)}, ${pkExpr}, ${run}, hlc, site_id, hlc FROM byob_site WHERE id = 1 AND ${condition}
+      ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site,
+        value = CASE WHEN ${continues} THEN byob_cells.value ELSE excluded.value END;`,
+    markDirty(table, pkExpr, runColumn(column), condition),
+    ...write,
+  ];
 }
 
 function changed(column: string): string {
@@ -210,30 +453,26 @@ function triggerNames(table: string): readonly string[] {
 export function triggersSql(table: string, spec: TableSpec): string {
   const t = quoteIdentifier(table);
   const pk = quoteIdentifier(spec.pk);
-  const columns = Object.keys(spec.columns);
+  const columns = Object.entries(spec.columns);
   const [insertName, updateName, deleteName] = triggerNames(table);
   const newPk = `NEW.${pk}`;
   const insertBody = [
     STAMP_SQL,
+    ...columns.flatMap(([column, policy]) => captureColumn(table, newPk, column, policy, "insert")),
+    // Last: the columns above look at whether the row existed before.
     upsertCell(table, newPk, EXISTS_COLUMN, "1"),
     markDirty(table, newPk, EXISTS_COLUMN),
-    ...columns.flatMap((column) => [
-      upsertCell(table, newPk, column, `NEW.${quoteIdentifier(column)}`),
-      markDirty(table, newPk, column),
-    ]),
   ];
   const updateBody = [
     `SELECT RAISE(ABORT, 'byob-sync: the primary key of a synced row cannot change') WHERE OLD.${pk} IS NOT NEW.${pk};`,
     STAMP_SQL,
-    ...columns.flatMap((column) => [
-      upsertCell(table, newPk, column, `NEW.${quoteIdentifier(column)}`, changed(column)),
-      markDirty(table, newPk, column, changed(column)),
-    ]),
+    ...columns.flatMap(([column, policy]) => captureColumn(table, newPk, column, policy, "update")),
   ];
   const deleteBody = [
     STAMP_SQL,
     upsertCell(table, `OLD.${pk}`, EXISTS_COLUMN, "0"),
     markDirty(table, `OLD.${pk}`, EXISTS_COLUMN),
+    ...columns.filter(([, policy]) => tracksVersions(policy)).map(([column]) => supersede(table, `OLD.${pk}`, column, "1")),
   ];
   return [
     ...triggerNames(table).map((name) => `DROP TRIGGER IF EXISTS ${name};`),
@@ -243,105 +482,78 @@ export function triggersSql(table: string, spec: TableSpec): string {
   ].join("\n");
 }
 
+/** What projection and backfill need to know about a registered column of the app's table. */
+export interface ColumnShape {
+  /** The column's literal default as SQL text, `NULL` when it has none that is literal. */
+  readonly default: string;
+  /** NOT NULL without a literal default: a row without a cell for it cannot be shown. */
+  readonly required: boolean;
+}
+
+export type TableShapes = Readonly<Record<string, Readonly<Record<string, ColumnShape>>>>;
+
+/** The cells that give `column` its present value in the app table, stamped with the site's clock `s`. */
+function initialCells(table: string, column: string, policy: ColumnPolicy): { col: string; value: string; condition?: string }[] {
+  const value = `${quoteIdentifier(table)}.${quoteIdentifier(column)}`;
+  if (policy.kind === "counter") return [{ col: `${quoteText(`${column}+`)} || s.site_id`, value, condition: `typeof(${value}) = 'integer' AND ${value} <> 0` }];
+  const own = { col: quoteText(column), value };
+  return tracksVersions(policy) ? [{ col: quoteText(runColumn(column)), value: "s.hlc" }, own] : [own];
+}
+
+function stampInitial(table: string, spec: TableSpec, cells: readonly { col: string; value: string; condition?: string }[], missing: string): string[] {
+  const t = quoteIdentifier(table);
+  const pk = quoteIdentifier(spec.pk);
+  return cells.flatMap(({ col, value, condition = "1" }) => [
+    `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col)
+      SELECT ${quoteText(table)}, ${t}.${pk}, ${col} FROM ${t}, byob_site s WHERE s.id = 1 AND ${missing} AND ${condition};`,
+    `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
+      SELECT ${quoteText(table)}, ${t}.${pk}, ${col}, s.hlc, s.site_id, ${value}
+      FROM ${t}, byob_site s WHERE s.id = 1 AND ${missing} AND ${condition}
+      ON CONFLICT (tbl, pk, col) DO NOTHING;`,
+  ]);
+}
+
+// Only advance the clock when there is something to stamp, so opening an
+// empty or already-synced table never reads the wall clock.
+function stampIfAny(table: string, missing: string): string {
+  return `UPDATE byob_site SET hlc = ${hlcNextSql("hlc", NOW_MS_SQL)} WHERE id = 1 AND EXISTS (SELECT 1 FROM ${quoteIdentifier(table)} WHERE ${missing});`;
+}
+
+function noCell(table: string, spec: TableSpec, column: string): string {
+  const pk = `${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)}`;
+  return ["byob_cells", "byob_parked"]
+    .map((source) => `NOT EXISTS (SELECT 1 FROM ${source} c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${pk} AND c.col = ${quoteText(column)})`)
+    .join(" AND ");
+}
+
 /**
  * Stamp rows that existed before the table was registered, so they sync too.
  * Rows that already have an existence cell are left alone.
  */
 export function backfillSql(table: string, spec: TableSpec): string {
-  const t = quoteIdentifier(table);
-  const pk = quoteIdentifier(spec.pk);
-  const missing = `NOT EXISTS (SELECT 1 FROM byob_cells c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${t}.${pk} AND c.col = '${EXISTS_COLUMN}')`;
-  const columns: [string, string][] = [
-    [EXISTS_COLUMN, "1"],
-    ...Object.keys(spec.columns).map((column): [string, string] => [column, `${t}.${quoteIdentifier(column)}`]),
-  ];
-  // The existence cell is written last because the others test for its absence.
-  const ordered = [...columns.slice(1), columns[0]!];
+  const missing = noCell(table, spec, EXISTS_COLUMN);
   return [
-    // Only advance the clock when there is something to stamp, so opening an
-    // empty or already-synced table never reads the wall clock.
-    `UPDATE byob_site SET hlc = ${hlcNextSql("hlc", NOW_MS_SQL)} WHERE id = 1 AND EXISTS (SELECT 1 FROM ${t} WHERE ${missing});`,
-    ...ordered.flatMap(([column, valueExpr]) => [
-      `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col)
-        SELECT ${quoteText(table)}, ${t}.${pk}, ${quoteText(column)} FROM ${t} WHERE ${missing};`,
-      `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
-        SELECT ${quoteText(table)}, ${t}.${pk}, ${quoteText(column)}, s.hlc, s.site_id, ${valueExpr}
-        FROM ${t}, byob_site s WHERE s.id = 1 AND ${missing}
-        ON CONFLICT (tbl, pk, col) DO NOTHING;`,
-    ]),
+    stampIfAny(table, missing),
+    // The existence cell is written last because the others test for its absence.
+    ...stampInitial(table, spec, [
+      ...Object.entries(spec.columns).flatMap(([column, policy]) => initialCells(table, column, policy)),
+      { col: quoteText(EXISTS_COLUMN), value: "1" },
+    ], missing),
   ].join("\n");
 }
 
 /**
- * Is the incoming stamp strictly greater than the stored one? Ordered by
- * (hlc, site, value), with values in SQLite's order and, among equal numbers,
- * REAL above INTEGER. A total order, so every replica picks the same winner.
+ * Stamp what a migration put into a column just added to a synced table.
+ * Rows holding the default need no cell, and rows another device already wrote
+ * the column of take that value instead.
  */
-function incomingWins(hooks: TestHooks): string {
-  if (hooks.ignoreSiteTiebreak) return "excluded.hlc > byob_cells.hlc";
-  return `(excluded.hlc > byob_cells.hlc
-    OR (excluded.hlc = byob_cells.hlc AND excluded.site > byob_cells.site)
-    OR (excluded.hlc = byob_cells.hlc AND excluded.site = byob_cells.site
-        AND ((byob_cells.value IS NULL AND excluded.value IS NOT NULL)
-          OR excluded.value > byob_cells.value
-          OR (excluded.value = byob_cells.value AND typeof(excluded.value) = 'real' AND typeof(byob_cells.value) = 'integer'))))`;
-}
-
-/**
- * Merge everything in `temp.byob_incoming` into `byob_cells`, then project the
- * touched rows into the app tables.
- *
- * The script turns capture off at its start and on again at its end, and
- * asserts that it recorded no local change (a CHECK constraint fails
- * otherwise). It must run as one `exec`: the app shares this connection, and
- * an app write landing while capture is off would never sync.
- */
-export function mergeSql(schema: Schema, hooks: TestHooks = {}): string {
-  return mergeStatements(schema, hooks).join("\n");
-}
-
-/** The statements of `mergeSql`, one per entry, for inspection (query plans) in tests. */
-export function mergeStatements(schema: Schema, hooks: TestHooks = {}): string[] {
-  const statements: string[] = [
-    `UPDATE byob_site SET capture = 0 WHERE id = 1;`,
-    `CREATE TEMP TABLE IF NOT EXISTS byob_dirty_before (n INTEGER NOT NULL);`,
-    `DELETE FROM temp.byob_dirty_before;`,
-    `INSERT INTO temp.byob_dirty_before SELECT count(*) FROM byob_dirty;`,
-  ];
-  if (!hooks.skipHlcObserve) {
-    statements.push(`UPDATE byob_site SET hlc = max(hlc, (SELECT coalesce(max(hlc), 0) FROM temp.byob_incoming)) WHERE id = 1;`);
-  }
-  statements.push(`INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
-    SELECT tbl, pk, col, hlc, site, value FROM temp.byob_incoming WHERE true
-    ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = excluded.value
-    WHERE ${incomingWins(hooks)};`);
-  for (const [table, spec] of Object.entries(schema)) {
-    const t = quoteIdentifier(table);
-    const pk = quoteIdentifier(spec.pk);
-    const tableText = quoteText(table);
-    const touched = `SELECT DISTINCT pk FROM temp.byob_incoming WHERE tbl = ${tableText}`;
-    statements.push(`DELETE FROM ${t} WHERE ${pk} IN (
-      SELECT e.pk FROM byob_cells e
-      WHERE e.tbl = ${tableText} AND e.col = '${EXISTS_COLUMN}' AND e.value = 0 AND e.pk IN (${touched}));`);
-    const columns = Object.keys(spec.columns);
-    // CROSS JOIN fixes the join order in SQLite: touched keys first, then one
-    // primary-key lookup per cell. Left to itself the planner may start from
-    // every cell of the table, making a one-cell pull cost the table's size.
-    const joins = columns.map((column, index) =>
-      `CROSS JOIN byob_cells c${index} ON c${index}.tbl = ${tableText} AND c${index}.pk = r.pk AND c${index}.col = ${quoteText(column)}`);
-    statements.push(`INSERT INTO ${t} (${[pk, ...columns.map(quoteIdentifier)].join(", ")})
-      SELECT r.pk, ${columns.map((_, index) => `c${index}.value`).join(", ")}
-      FROM (${touched}) r
-      CROSS JOIN byob_cells e ON e.tbl = ${tableText} AND e.pk = r.pk AND e.col = '${EXISTS_COLUMN}' AND e.value = 1
-      ${joins.join("\n      ")}
-      WHERE true
-      ON CONFLICT (${pk}) DO UPDATE SET ${columns.map((column) => `${quoteIdentifier(column)} = excluded.${quoteIdentifier(column)}`).join(", ")};`);
-  }
-  statements.push(
-    `UPDATE byob_site SET capture = 1 WHERE id = 1;`,
-    `CREATE TEMP TABLE IF NOT EXISTS byob_no_echo (ok INTEGER NOT NULL CONSTRAINT byob_no_echo CHECK (ok = 1));`,
-    `INSERT INTO temp.byob_no_echo SELECT (SELECT count(*) FROM byob_dirty) = (SELECT n FROM temp.byob_dirty_before);`,
-    `DELETE FROM temp.byob_no_echo;`,
-  );
-  return statements;
+export function backfillColumnSql(table: string, spec: TableSpec, column: string, shape: ColumnShape): string {
+  const policy = spec.columns[column]!;
+  const value = `${quoteIdentifier(table)}.${quoteIdentifier(column)}`;
+  // A counter has no cell of its own name, so look for any contribution.
+  const absent = policy.kind === "counter"
+    ? ["byob_cells", "byob_parked"].map((source) => `NOT EXISTS (SELECT 1 FROM ${source} c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)} AND ${isContributionTo("c.col", column)})`).join(" AND ")
+    : noCell(table, spec, column);
+  const missing = `${absent}${shape.required ? "" : ` AND ${value} IS NOT (${shape.default})`}`;
+  return [stampIfAny(table, missing), ...stampInitial(table, spec, initialCells(table, column, policy), missing)].join("\n");
 }
