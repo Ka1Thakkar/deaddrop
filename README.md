@@ -5,6 +5,12 @@ backend: Postgres, Convex, S3, WebDAV, or a plain shared folder.
 
 Status: early exploration.
 
+## Merging
+
+Each column has a [merge policy](docs/merge-policies.md): the newest value wins,
+the losing text is kept for review, changes add up, or your own function decides.
+Devices may run different versions of the app's schema.
+
 ## Storage adapters
 
 | Package | Target | Tested against |
@@ -27,7 +33,7 @@ it starts a sync as soon as another device writes. The other adapters poll.
 
 - Shapiro et al., [A Comprehensive Study of Convergent and Commutative Replicated Data Types (2011)](https://www.lip6.fr/Marc.Shapiro/papers/2011/Comprehensive-CRDTs-RR7506-2011-01.pdf)
   provides the CRDT foundations for deterministic merges. The current
-  [merge implementation](packages/core/src/schema.ts) uses a last-writer-wins
+  [merge implementation](packages/core/src/merge.ts) uses a last-writer-wins
   register per column, ordered primarily by `(hlc, site)`, plus a separate
   row-existence register. Taking the maximum register state makes repeated and
   reordered delivery converge when replicas receive the same updates.

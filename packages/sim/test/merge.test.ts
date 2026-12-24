@@ -70,7 +70,7 @@ describe("generated merge SQL", () => {
       await writeSegments(store, cells, chunk);
       const { database, engine } = await replica(store, 1);
       await engine.pull();
-      expect(dump(database)).toEqual(projectRows(SIM_SCHEMA, foldCells(cells)));
+      expect(dump(database)).toEqual(projectRows(SIM_SCHEMA, cells));
     }), { numRuns: 300 });
   });
 

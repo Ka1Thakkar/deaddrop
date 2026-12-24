@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import { hlcFromParts, hlcNext, hlcNextSql } from "@byob-sync/core";
 
-const physical = fc.integer({ min: 0, max: 2 ** 47 - 1 });
+const physical = fc.integer({ min: 0, max: 2 ** 47 - 2 }); // One below the last millisecond: the very last stamp has no successor in 64 bits.
 const stamp = fc.tuple(physical, fc.integer({ min: 0, max: 0xffff })).map(([ms, counter]) => hlcFromParts(ms, counter));
 
 describe("HLC in SQL", () => {

@@ -37,6 +37,21 @@
  *    or sealed under a guessed key) are refused by every device, never
  *    merged, and excluded from the oracle.
  *
+ * 8. Mixed app versions: some devices start on an older schema that lacks a
+ *    table and several columns, sync for a while, and upgrade mid-run or only
+ *    at the end. Every device must match the oracle under the schema it has,
+ *    and all of them under the newer one once upgraded.
+ * 9. Nothing written is silently lost: every text put in a `preserve` column is
+ *    the current value, or listed as a conflict on every device, or was
+ *    replaced, deleted or resolved by a device that was showing it.
+ * 10. Counters: the contributions add up to every change made, in runs without
+ *    a restored backup.
+ *
+ * A restored backup whose own files storage does not list yet keeps its site
+ * id, and then two databases write as one site. LWW columns still converge,
+ * but counters and version tracking tell writers apart by site, so in those
+ * runs only plain columns are compared, and 9 and 10 are not checked.
+ *
  * About half the seeds run end-to-end encrypted with two keys, each device
  * sealing under one of them, as during a key rotation.
  */
@@ -49,6 +64,8 @@ import {
   rotateKey,
   decodeSegment,
   encodeSegment,
+  counter,
+  custom,
   lww,
   openSync,
   parseSegmentName,
@@ -61,7 +78,7 @@ import {
   type TestHooks,
 } from "@byob-sync/core";
 import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
-import { canonicalRow, canonicalValue, cellKey, compareStamps, foldCells, projectRows } from "./oracle.ts";
+import { canonicalRow, canonicalValue, cellKey, compareStamps, expectedConflicts, foldCells, foldVersions, isRegistered, projectRows } from "./oracle.ts";
 import { Prng } from "./prng.ts";
 import { DEFAULT_FAULTS, NO_FAULTS, SimFault, SimStore, type FaultRates } from "./sim-store.ts";
 import { restoreDatabase, snapshotDatabase, type DatabaseSnapshot } from "./snapshot.ts";
@@ -71,9 +88,34 @@ export const SIM_SCHEMA: Schema = {
   tags: { pk: "id", columns: { name: lww() } },
 };
 
+/** What a newer version of the app registers. */
+export const SIM_SCHEMA_NEXT: Schema = {
+  items: {
+    pk: "id",
+    columns: {
+      ...SIM_SCHEMA["items"]!.columns,
+      d: lww(),
+      body: lww({ preserve: true }),
+      likes: counter(),
+      // The earliest wins, except that a REAL loses to anything: not associative, on purpose.
+      pick: custom((a, b) => (typeof a.value === "number" ? b : a)),
+    },
+  },
+  tags: SIM_SCHEMA["tags"]!,
+  notes: { pk: "id", columns: { item: lww(), text: lww({ preserve: true }) }, parent: { table: "items", column: "item" } },
+};
+const DEFAULTS = { "items.d": "dflt" };
+
 const TABLE_SQL = `
 CREATE TABLE items (id TEXT PRIMARY KEY, a, b, c, local_note TEXT);
 CREATE TABLE tags (id TEXT PRIMARY KEY, name);
+`;
+const MIGRATION_SQL = `
+ALTER TABLE items ADD COLUMN d DEFAULT 'dflt';
+ALTER TABLE items ADD COLUMN body;
+ALTER TABLE items ADD COLUMN likes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE items ADD COLUMN pick;
+CREATE TABLE notes (id TEXT PRIMARY KEY, item, text);
 `;
 const DATASET = "sim";
 const KEYS = ["k0", "k1", "k2", "k3", "k4"];
@@ -101,8 +143,11 @@ interface Device {
   database: DatabaseSync;
   engine: SyncEngine;
   online: boolean;
+  schema: Schema;
   clockOffsetMs: number;
   applied: ReadonlySet<string>;
+  /** Its site id when `applied` was read. */
+  site: string;
   readonly backups: { readonly atStep: number; readonly snapshot: DatabaseSnapshot }[];
 }
 
@@ -110,6 +155,14 @@ interface Witness {
   readonly device: string;
   readonly step: number;
   readonly cell: Cell;
+  lost: boolean;
+}
+
+/** A text an app put in a `preserve` column. Every text is unique. */
+interface Written {
+  readonly device: string;
+  readonly step: number;
+  readonly value: string;
   lost: boolean;
 }
 
@@ -126,6 +179,11 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   const hooks = options.hooks ?? {};
   const trace: string[] = [];
   const witnesses: Witness[] = [];
+  const written: Written[] = [];
+  /** Texts replaced, deleted or resolved by a device that was showing them. */
+  const acknowledged = new Set<string>();
+  /** Every change made to a counter, by item. */
+  const counted = new Map<string, bigint>();
   let faults = 0;
   let restores = 0;
   let rolledBack = false;
@@ -157,11 +215,13 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   const checkpointEvery = rng.int(1, 5);
   const compactAfterMs = rng.pick([0, 500, 5_000]);
   const snapshotEvery = rng.int(2, 12);
-  const open = async (name: string, database: DatabaseSync): Promise<SyncEngine> =>
-    openSync({
+  const open = async (name: string, database: DatabaseSync, schema: Schema): Promise<SyncEngine> => {
+    // A backup from before the upgrade is migrated again.
+    if (schema === SIM_SCHEMA_NEXT && !database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'notes'").get()) database.exec(MIGRATION_SQL);
+    return openSync({
       db: nodeSqliteDriver(database),
       store: store.view(name, () => devices.find((device) => device.name === name)?.online ?? true),
-      schema: SIM_SCHEMA,
+      schema,
       dataset: DATASET,
       random: rng,
       ...(encrypted ? { keyring: keyringFor(name)! } : {}),
@@ -172,6 +232,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       clock: { now: () => deviceClock(devices.find((device) => device.name === name)!) },
       testHooks: hooks,
     });
+  };
 
   const devices: Device[] = [];
   const deviceCount = options.devices ?? rng.int(2, 5);
@@ -180,9 +241,10 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     currentKey.set(name, rng.chance(0.5) ? "k1" : "k2");
     const database = new DatabaseSync(":memory:");
     database.exec(TABLE_SQL);
+    const schema = rng.chance(0.4) ? SIM_SCHEMA : SIM_SCHEMA_NEXT;
     const device: Device = {
-      name, database, engine: await open(name, database), online: true,
-      clockOffsetMs: rng.chance(0.5) ? 0 : rng.int(-300_000, 300_000), applied: new Set(), backups: [],
+      name, database, engine: await open(name, database, schema), online: true, schema,
+      clockOffsetMs: rng.chance(0.5) ? 0 : rng.int(-300_000, 300_000), applied: new Set(), site: "", backups: [],
     };
     devices.push(device);
     return device;
@@ -199,12 +261,14 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       const device = rng.pick(devices);
       const roll = rng.float();
       if (roll < 0.45) {
-        editRandomly(device, step);
+        if (rng.chance(0.08)) await resolveRandomly(device, step);
+        else editRandomly(device, step);
       } else if (roll < 0.8) {
         await runEngine(device, rng.pick(["pull", "flush", "sync"] as const), step);
       } else if (roll < 0.85) {
-        device.engine = await open(device.name, device.database);
-        log(`${step} ${device.name} restart`);
+        if (rng.chance(0.4)) device.schema = SIM_SCHEMA_NEXT;
+        device.engine = await open(device.name, device.database, device.schema);
+        log(`${step} ${device.name} restart${device.schema === SIM_SCHEMA_NEXT ? "" : " (old schema)"}`);
       } else if (roll < 0.89) {
         device.backups.push({ atStep: step, snapshot: snapshotDatabase(device.database) });
         log(`${step} ${device.name} backup`);
@@ -213,9 +277,12 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
         for (const witness of witnesses) {
           if (witness.device === device.name && witness.step >= backup.atStep) witness.lost = true;
         }
+        for (const text of written) {
+          if (text.device === device.name && text.step >= backup.atStep) text.lost = true;
+        }
         device.database.close();
         device.database = restoreDatabase(backup.snapshot);
-        device.engine = await open(device.name, device.database);
+        device.engine = await open(device.name, device.database, device.schema);
         device.applied = new Set();
         restores += 1;
         log(`${step} ${device.name} restore from step ${backup.atStep}`);
@@ -231,8 +298,41 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     // Heal everything, then sync to a fixpoint.
     store.faults = NO_FAULTS;
     for (const device of devices) device.online = true;
+    await syncToFixpoint();
+    for (const device of devices) {
+      // A put that landed but reported failure leaves a file its writer never
+      // recorded. If the writer never saw it either and storage then loses it,
+      // readers that saw it are right to keep reporting it until the writer's
+      // next checkpoint covers its seq.
+      await device.engine.pull();
+      const keys = readAll(device.database, "SELECT key FROM byob_vanished")
+        .map((row) => String(row["key"])).filter((key) => !store.landedButFailed.has(key) || writerKnows(key));
+      if (keys.length > 0) {
+        throw new InvariantViolation(`${device.name} still reports ${keys.length} vanished files after healing: ${keys.join(", ")}`);
+      }
+    }
+    let segments = await checkFinalState();
+    if (devices.some((device) => device.schema !== SIM_SCHEMA_NEXT)) {
+      // The last devices upgrade; what they had parked must now show.
+      for (const device of devices) {
+        device.schema = SIM_SCHEMA_NEXT;
+        device.engine = await open(device.name, device.database, device.schema);
+      }
+      await syncToFixpoint();
+      segments = await checkFinalState();
+    }
+    if (!siteShared()) checkNothingSilentlyLost(await Promise.all(devices.map(async (device) => ({ name: device.name, shown: await shownTexts(device) }))));
+    return { seed: options.seed, ok: true, trace, stats: { segments, faults, restores } };
+  } catch (error) {
+    const failure = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    return { seed: options.seed, ok: false, failure, trace, stats: { segments: 0, faults, restores } };
+  } finally {
+    for (const device of devices) device.database.close();
+  }
+
+  async function syncToFixpoint(): Promise<void> {
     let settled = false;
-    for (let round = 0; round < 12 && !settled; round += 1) {
+    for (let round = 0; round < 60 && !settled; round += 1) {
       now += settleMs;
       settled = round > 0;
       for (const device of devices) {
@@ -248,25 +348,37 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       }
     }
     if (!settled) throw new InvariantViolation("devices did not reach a fixpoint");
-    for (const device of devices) {
-      // A put that landed but reported failure leaves a file its writer never
-      // recorded. If the writer never saw it either and storage then loses it,
-      // readers that saw it are right to keep reporting it until the writer's
-      // next checkpoint covers its seq.
-      await device.engine.pull();
-      const keys = readAll(device.database, "SELECT key FROM byob_vanished")
-        .map((row) => String(row["key"])).filter((key) => !store.landedButFailed.has(key) || writerKnows(key));
-      if (keys.length > 0) {
-        throw new InvariantViolation(`${device.name} still reports ${keys.length} vanished files after healing: ${keys.join(", ")}`);
+  }
+
+  /** Every text in a `preserve` column this device shows its user, as a value or as a conflict. */
+  async function shownTexts(device: Device): Promise<Set<SqlValue>> {
+    const current = readAll(device.database, "SELECT body AS v FROM items UNION ALL SELECT text FROM notes").map((row) => row["v"]!);
+    return new Set([...current, ...(await device.engine.conflicts()).map((conflict) => conflict.value)]);
+  }
+
+  function checkNothingSilentlyLost(shown: readonly { name: string; shown: ReadonlySet<SqlValue> }[]): void {
+    for (const { device, step, value, lost } of written) {
+      if (lost || acknowledged.has(value)) continue;
+      for (const reader of shown) {
+        if (!reader.shown.has(value)) throw new InvariantViolation(`${reader.name} lost text ${value}, written by ${device} at step ${step}, without a trace`);
       }
     }
-    const segments = checkFinalState();
-    return { seed: options.seed, ok: true, trace, stats: { segments, faults, restores } };
-  } catch (error) {
-    const failure = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-    return { seed: options.seed, ok: false, failure, trace, stats: { segments: 0, faults, restores } };
-  } finally {
-    for (const device of devices) device.database.close();
+    if (restores > 0) return;
+    for (const device of devices) {
+      for (const row of readAll(device.database, "SELECT id, likes FROM items")) {
+        const expected = counted.get(String(row["id"])) ?? 0n;
+        if (row["likes"] !== expected) throw new InvariantViolation(`${device.name} counts ${String(row["likes"])} likes for ${String(row["id"])}, not ${expected}`);
+      }
+    }
+  }
+
+  async function resolveRandomly(device: Device, step: number): Promise<void> {
+    const conflicts = await device.engine.conflicts();
+    if (conflicts.length === 0) return;
+    const conflict = rng.pick(conflicts);
+    await device.engine.resolveConflict(conflict);
+    acknowledged.add(String(conflict.value));
+    log(`${step} ${device.name} resolves ${conflict.table}/${String(conflict.pk)}.${conflict.column} ${String(conflict.value)}`);
   }
 
   /** Whether the device that wrote `key` recorded it or applied it. */
@@ -334,16 +446,41 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   function editRandomly(device: Device, step: number): void {
     const { database } = device;
     database.prepare("UPDATE byob_site SET clock_ms = ? WHERE id = 1").run(deviceClock(device));
-    const table = rng.chance(0.7) ? "items" : "tags";
-    const columns = Object.keys(SIM_SCHEMA[table]!.columns);
+    const { schema } = device;
+    const roll = rng.float();
+    const table = roll < 0.6 ? "items" : roll < 0.8 || !schema["notes"] ? "tags" : "notes";
+    const spec = schema[table]!;
+    const columns = Object.keys(spec.columns);
     const pk = rng.pick(KEYS);
-    const exists = database.prepare(`SELECT 1 FROM ${table} WHERE id = ?`).get(pk) !== undefined;
+    const [before] = readAll(database, `SELECT * FROM ${table} WHERE id = '${pk}'`);
+    const exists = before !== undefined;
+    const texts = columns.filter((column) => { const policy = spec.columns[column]!; return policy.kind === "lww" && policy.preserve; });
+    /** What the user of this device was looking at, and replaced or deleted. */
+    const replaces = (chosen: readonly string[]) => {
+      for (const column of texts) if (before && chosen.includes(column)) acknowledged.add(String(before[column]));
+    };
+    const valueFor = (column: string): SqlValue => {
+      if (texts.includes(column)) {
+        if (rng.chance(0.1)) return null;
+        const value = `text-${written.length}`;
+        written.push({ device: device.name, step, value, lost: false });
+        return value;
+      }
+      if (column === "likes") return ((before?.["likes"] as bigint | undefined) ?? 0n) + BigInt(rng.int(-3, 5));
+      if (column === "item") {
+        const items = readAll(database, "SELECT id FROM items ORDER BY id");
+        return items.length > 0 && rng.chance(0.8) ? rng.pick(items)["id"]! : null;
+      }
+      return randomValue();
+    };
+    const values = (chosen: readonly string[]) => { replaces(chosen); return chosen.map(valueFor); };
+    const insert = (verb: string) => ({
+      sql: `${verb} INTO ${table} (id, ${columns.join(", ")}) VALUES (?, ${columns.map(() => "?").join(", ")})`,
+      params: [pk, ...values(columns)],
+    });
     const statements: { sql: string; params: SqlValue[] }[] = [];
     if (!exists) {
-      statements.push({
-        sql: `INSERT INTO ${table} (id, ${columns.join(", ")}) VALUES (?, ${columns.map(() => "?").join(", ")})`,
-        params: [pk, ...columns.map(() => randomValue())],
-      });
+      statements.push(insert("INSERT"));
     } else {
       const roll = rng.float();
       if (roll < 0.6) {
@@ -351,20 +488,27 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
         if (chosen.length === 0) chosen.push(rng.pick(columns));
         statements.push({
           sql: `UPDATE ${table} SET ${chosen.map((column) => `${column} = ?`).join(", ")} WHERE id = ?`,
-          params: [...chosen.map(() => randomValue()), pk],
+          params: [...values(chosen), pk],
         });
+      } else if (roll < 0.65) {
+        statements.push(insert("INSERT OR REPLACE"));
       } else if (roll < 0.85) {
+        replaces(texts);
         statements.push({ sql: `DELETE FROM ${table} WHERE id = ?`, params: [pk] });
       } else {
         statements.push({ sql: `DELETE FROM ${table} WHERE id = ?`, params: [pk] });
-        statements.push({
-          sql: `INSERT INTO ${table} (id, ${columns.join(", ")}) VALUES (?, ${columns.map(() => "?").join(", ")})`,
-          params: [pk, ...columns.map(() => randomValue())],
-        });
+        statements.push(insert("INSERT"));
       }
     }
     for (const statement of statements) {
+      const contribution = () => (columns.includes("likes")
+        ? readAll(database, `SELECT coalesce(sum(value), 0) AS n FROM byob_cells WHERE tbl = 'items' AND pk = '${pk}' AND col LIKE 'likes+%'`)[0]!["n"] as bigint : 0n);
+      const start = contribution();
       database.prepare(statement.sql).run(...statement.params);
+      const [after] = columns.includes("likes") ? readAll(database, `SELECT likes FROM items WHERE id = '${pk}'`) : [];
+      // What the app sees must equal what will be synced, whatever the statement did.
+      if (after && after["likes"] !== contribution()) throw new InvariantViolation(`${device.name} shows ${String(after["likes"])} likes for ${pk}, but recorded ${contribution()}`);
+      counted.set(pk, (counted.get(pk) ?? 0n) + contribution() - start);
       recordWitnesses(device, table, pk, step);
     }
     log(`${step} ${device.name} edit ${statements.map((statement) => statement.sql.split(" ")[0]).join("+")} ${table}/${pk}`);
@@ -408,6 +552,8 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       const dropped = parse(key);
       if (!dropped) throw new InvariantViolation(`${device.name} forgot applied file ${key}`);
       if (dropped.kind === "snap") continue;
+      // A copy that took a new site id reads the files of its old one again.
+      if (device.site !== siteOf(device) && dropped.site === device.site) continue;
       const explained = [...applied].some((other) => {
         const checkpoint = parse(other);
         return other !== key && checkpoint?.kind === "ckpt" && checkpoint.site === dropped.site && checkpoint.seq >= dropped.seq;
@@ -415,6 +561,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       if (!explained) throw new InvariantViolation(`${device.name} forgot applied file ${key}, which no applied checkpoint explains`);
     }
     device.applied = applied;
+    device.site = siteOf(device);
   }
 
 
@@ -431,7 +578,23 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     }
   }
 
-  function checkFinalState(): number {
+  function siteOf(device: Device): string {
+    return String((device.database.prepare("SELECT site_id FROM byob_site WHERE id = 1").get() as { site_id: string }).site_id);
+  }
+
+  /** Whether two databases wrote as one site: it then used some segment seq twice. */
+  function siteShared(): boolean {
+    return [...store.segmentNames.values()].some((names) => names.size > 1);
+  }
+
+  /** The columns of a schema that promise to converge even when two databases share a site id. */
+  function comparable(schema: Schema): Schema {
+    if (!siteShared()) return schema;
+    return Object.fromEntries(Object.entries(schema).map(([table, spec]) =>
+      [table, { ...spec, columns: Object.fromEntries(Object.entries(spec.columns).filter(([, policy]) => policy.kind !== "custom")) }]));
+  }
+
+  async function checkFinalState(): Promise<number> {
     const root = `${datasetRoot(DATASET)}/sites/`;
     const cells: Cell[] = [];
     let segments = 0;
@@ -449,11 +612,11 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       }
     }
     const winners = foldCells(cells);
-    const expectedRows = projectRows(SIM_SCHEMA, winners);
-    const expectedCells = [...winners.values()].map(canonicalCell).sort();
 
     for (const witness of witnesses) {
       if (witness.lost) continue;
+      // A restored copy moves counter changes it had not published to its new site id.
+      if (witness.cell.column.includes("+") && !devices.some((device) => siteOf(device) === witness.cell.site)) continue;
       const winner = winners.get(cellKey(witness.cell));
       if (!winner || compareStamps(winner, witness.cell) < 0) {
         throw new InvariantViolation(
@@ -461,17 +624,37 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       }
     }
 
+    const losers = (schema: Schema, from: readonly Cell[]) => foldVersions(schema, from)
+      .flatMap((entry) => entry.losers.map((cell) => `${cellKey(entry)}\u0000${cell.hlc}\u0000${cell.site}\u0000${canonicalValue(cell.value)}`)).sort();
+    const expected = new Map([...new Set(devices.map((device) => device.schema))].map((schema) => [schema, {
+      rows: projectRows(comparable(schema), cells, DEFAULTS),
+      // Lost versions are compared below: a device may also hold ones that no longer matter.
+      cells: [...winners.values()].filter((cell) => isRegistered(schema, cell) && !cell.column.includes("!")).map(canonicalCell).sort(),
+      losers: losers(schema, cells),
+      conflicts: expectedConflicts(schema, cells),
+    }]));
+
     for (const device of devices) {
+      const { rows: expectedRows, cells: expectedCells, losers: expectedLosers, conflicts: expectedList } = expected.get(device.schema)!;
       const dirty = device.database.prepare("SELECT count(*) AS n FROM byob_dirty").get() as { n: number };
       if (dirty.n !== 0) throw new InvariantViolation(`${device.name} still has ${dirty.n} pending cells`);
-      const actualCells = (readAll(device.database, "SELECT tbl, pk, col, hlc, site, value FROM byob_cells"))
-        .map((row) => canonicalCell(toCell(row))).sort();
+      const held = readAll(device.database, "SELECT tbl, pk, col, hlc, site, value FROM byob_cells").map(toCell);
+      const actualCells = held.filter((cell) => !cell.column.includes("!")).map(canonicalCell).sort();
+      const heldLosers = losers(device.schema, held);
+      if (!siteShared() && heldLosers.join("\n") !== expectedLosers.join("\n")) {
+        throw new InvariantViolation(`${device.name} holds other losing values than the oracle:\n  got      ${heldLosers.join(" ; ")}\n  expected ${expectedLosers.join(" ; ")}`);
+      }
+      const listed = (await device.engine.conflicts()).map((conflict) =>
+        [conflict.table, canonicalValue(conflict.pk), conflict.column, canonicalValue(conflict.value)].join("/")).sort();
+      if (!siteShared() && listed.join("\n") !== expectedList.join("\n")) {
+        throw new InvariantViolation(`${device.name} lists other conflicts than the oracle:\n  got      ${listed.join(" ; ")}\n  expected ${expectedList.join(" ; ")}`);
+      }
       if (actualCells.join("\n") !== expectedCells.join("\n")) {
         const extra = actualCells.filter((cell) => !expectedCells.includes(cell)).slice(0, 3);
         const missing = expectedCells.filter((cell) => !actualCells.includes(cell)).slice(0, 3);
         throw new InvariantViolation(`${device.name} byob_cells differ from the oracle (${actualCells.length} vs ${expectedCells.length} cells)\n  device has ${extra.join(" ; ")}\n  oracle has ${missing.join(" ; ")}`);
       }
-      for (const [table, spec] of Object.entries(SIM_SCHEMA)) {
+      for (const [table, spec] of Object.entries(comparable(device.schema))) {
         const columns = [spec.pk, ...Object.keys(spec.columns)].map(quoteIdentifier).join(", ");
         const actual = readAll(device.database, `SELECT ${columns} FROM ${quoteIdentifier(table)}`)
           .map((row) => canonicalRow(Object.values(row))).sort();

@@ -27,13 +27,26 @@ import {
   BYOB_TABLES_SQL,
   EXISTS_COLUMN,
   INCOMING_TABLE_SQL,
+  STAMP_SQL,
+  backfillColumnSql,
   backfillSql,
-  mergeSql,
+  isContributionTo,
+  policyName,
+  quoteText,
+  runColumn,
+  runOf,
+  tickAfter,
+  tracksVersions,
   triggersSql,
   validateSchema,
+  versionColumn,
+  type ColumnShape,
   type Schema,
+  type TableSpec,
   type TestHooks,
 } from "./schema.ts";
+import { listConflicts, settleConflict, type Conflict } from "./conflicts.ts";
+import { foldSql, mergeIncoming, mergePlan, parentsArrived, releaseWaiting, type MergePlan } from "./merge.ts";
 import { encodeCbor } from "./cbor.ts";
 import { MAX_SEGMENT_BYTES, decodeSegment, encodeSegment, parseSegmentName, toHex, type Cell, type FileKind, type Segment } from "./segment.ts";
 
@@ -103,6 +116,8 @@ export interface PullResult {
    * new files late, it can briefly count files compaction deleted.
    */
   readonly vanished: number;
+  /** Set when this database was found to be a restored or cloned copy and took a new site id. */
+  readonly newSiteId?: string;
 }
 
 const REJECTED_CODES: ReadonlySet<ByobErrorCode> = new Set(["BYOB_PLAINTEXT", "BYOB_KEY_REQUIRED", "BYOB_KEY_UNKNOWN", "BYOB_DECRYPT"]);
@@ -157,6 +172,7 @@ export async function openSync(options: SyncOptions): Promise<SyncEngine> {
   }
   if (!DATASET_ID.test(options.dataset)) throw new ByobError("BYOB_DATASET", "Dataset id is invalid");
   const { db, schema } = options;
+  let plan: MergePlan | undefined;
   await db.transaction(async () => {
     await db.exec(BYOB_TABLES_SQL);
     const [site] = await db.all("SELECT dataset FROM byob_site WHERE id = 1");
@@ -166,16 +182,64 @@ export async function openSync(options: SyncOptions): Promise<SyncEngine> {
     if (!site) {
       await db.run("INSERT INTO byob_site (id, dataset, site_id) VALUES (1, ?, ?)", [options.dataset, newId(options.random)]);
     }
+    const shapes: Record<string, Readonly<Record<string, ColumnShape>>> = {};
+    for (const [table, spec] of Object.entries(schema)) shapes[table] = await readTableShape(db, table, spec);
+    plan = mergePlan(schema, options.testHooks, shapes);
+    const added = await registerColumns(db, schema);
+    await db.exec(INCOMING_TABLE_SQL);
     for (const [table, spec] of Object.entries(schema)) {
-      await assertTableShape(db, table, spec.pk, Object.keys(spec.columns));
       await db.exec(triggersSql(table, spec));
       await db.exec(backfillSql(table, spec));
+      for (const column of added.get(table) ?? []) await db.exec(backfillColumnSql(table, spec, column, shapes[table]![column]!));
     }
+    if (added.size > 0) await mergeParked(db, plan, added);
   });
-  return new SyncEngine(options);
+  return new SyncEngine(options, plan!);
 }
 
-async function assertTableShape(db: SqlDriver, table: string, pk: string, columns: readonly string[]): Promise<void> {
+/**
+ * Record what this app version registers. Returns, per table, the columns that
+ * were not registered before.
+ */
+async function registerColumns(db: SqlDriver, schema: Schema): Promise<Map<string, string[]>> {
+  const known = new Map((await db.all("SELECT tbl, col, policy, active FROM byob_columns"))
+    .map((row) => [`${String(row["tbl"])}.${String(row["col"])}`, { policy: row["policy"], active: row["active"] === 1n }]));
+  const added = new Map<string, string[]>();
+  await db.run("UPDATE byob_columns SET active = 0 WHERE active = 1");
+  for (const [table, spec] of Object.entries(schema)) {
+    for (const [column, policy] of Object.entries(spec.columns)) {
+      const before = known.get(`${table}.${column}`);
+      const name = policyName(policy);
+      if (before && before.policy !== name) {
+        throw new ByobError("BYOB_SCHEMA", `${table}.${column} already syncs as ${String(before.policy)}, not ${name}. Add a new column and copy the values over`);
+      }
+      if (!before?.active) added.set(table, [...(added.get(table) ?? []), column]);
+      await db.run("INSERT OR REPLACE INTO byob_columns (tbl, col, policy, active) VALUES (?, ?, ?, 1)", [table, column, name]);
+    }
+  }
+  return added;
+}
+
+/** After an upgrade: merge what was parked, and show cells of columns that were registered once before. */
+async function mergeParked(db: SqlDriver, plan: MergePlan, added: ReadonlyMap<string, readonly string[]>): Promise<void> {
+  await db.exec(`INSERT INTO temp.byob_incoming (tbl, pk, col, hlc, site, value) SELECT tbl, pk, col, hlc, site, value FROM byob_parked;
+    DELETE FROM byob_parked;`);
+  for (const [table, columns] of added) {
+    for (const column of columns) {
+      await db.exec(`INSERT INTO temp.byob_incoming (tbl, pk, col, hlc, site, value) SELECT tbl, pk, col, hlc, site, value FROM byob_cells
+        WHERE tbl = ${quoteText(table)} AND (col IN (${quoteText(column)}, ${quoteText(runColumn(column))}) OR ${isContributionTo("col", column)});`);
+    }
+  }
+  const [staged] = await db.all("SELECT count(*) AS n FROM temp.byob_incoming");
+  if (staged!["n"] !== 0n) await mergeIncoming(db, plan);
+}
+
+/** The largest literals SQLite allows as a column default. Anything else, like CURRENT_TIMESTAMP, may differ per device. */
+const LITERAL_DEFAULT = /^(NULL|TRUE|FALSE|[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?|x?'([^']|'')*')$/i;
+
+async function readTableShape(db: SqlDriver, table: string, spec: TableSpec): Promise<Readonly<Record<string, ColumnShape>>> {
+  const { pk } = spec;
+  const columns = Object.keys(spec.columns);
   const info = await db.all(`SELECT name, type, pk, "notnull" AS not_null, dflt_value FROM pragma_table_info(?)`, [table]);
   if (info.length === 0) throw new ByobError("BYOB_SCHEMA", `Table ${table} does not exist`);
   const keyColumns = info.filter((row) => row["pk"] !== 0n);
@@ -193,20 +257,30 @@ async function assertTableShape(db: SqlDriver, table: string, pk: string, column
       throw new ByobError("BYOB_SCHEMA", `Unsynced column ${table}.${name} must be nullable or have a default`);
     }
   }
+  return Object.fromEntries(columns.map((column) => {
+    const row = info.find((candidate) => candidate["name"] === column)!;
+    const text = String(row["dflt_value"] ?? "NULL").trim();
+    const literal = LITERAL_DEFAULT.test(text);
+    if (spec.columns[column]!.kind === "counter" && !/^[+-]?0$/.test(text)) {
+      throw new ByobError("BYOB_SCHEMA", `Counter column ${table}.${column} must be declared DEFAULT 0`);
+    }
+    return [column, { default: literal ? text : "NULL", required: row["not_null"] !== 0n && (!literal || /^null$/i.test(text)) }];
+  }));
 }
 
 export class SyncEngine {
   readonly #options: SyncOptions;
   readonly #root: string;
-  readonly #mergeSql: string;
+  readonly #plan: MergePlan;
   readonly #maxBytes: number;
   /** The current key id (or "" for plaintext) whose dataset check passed. */
   #checkedFor: string | undefined;
 
-  constructor(options: SyncOptions) {
+  /** Use `openSync`, which prepares the database first. */
+  constructor(options: SyncOptions, plan: MergePlan) {
     this.#options = options;
     this.#root = datasetRoot(options.dataset);
-    this.#mergeSql = mergeSql(options.schema, options.testHooks);
+    this.#plan = plan;
     this.#maxBytes = options.maxSegmentBytes ?? MAX_SEGMENT_BYTES;
   }
 
@@ -222,6 +296,29 @@ export class SyncEngine {
   }
 
   /**
+   * Values that `lww({ preserve: true })` columns kept for review, because
+   * they lost to a concurrent edit or their row was deleted concurrently.
+   */
+  async conflicts(): Promise<Conflict[]> {
+    return listConflicts(this.#options.db, this.#options.schema);
+  }
+
+  /**
+   * Mark a conflict from `conflicts()` as dealt with, on every device. The
+   * row is not changed: to use the losing value, write it to the row first.
+   * Returns false if the conflict was no longer open.
+   */
+  async resolveConflict(conflict: Pick<Conflict, "table" | "pk" | "column" | "value">): Promise<boolean> {
+    const { db, schema } = this.#options;
+    const spec = Object.hasOwn(schema, conflict.table) ? schema[conflict.table] : undefined;
+    const policy = spec && Object.hasOwn(spec.columns, conflict.column) ? spec.columns[conflict.column] : undefined;
+    if (!policy || policyName(policy) !== "preserve") {
+      throw new ByobError("BYOB_SCHEMA", `${conflict.table}.${conflict.column} does not preserve conflicts`);
+    }
+    return db.transaction(() => settleConflict(db, conflict));
+  }
+
+  /**
    * Read everything this database has not merged yet: checkpoints first,
    * marking the segments each one covers as applied, then the remaining
    * segments.
@@ -234,6 +331,9 @@ export class SyncEngine {
     const { db, store } = this.#options;
     const sitesPrefix = `${this.#root}/sites/`;
     const keys = await store.list(sitesPrefix);
+    // Before merging: what a copy wrote under the old site id must not meet
+    // what the original wrote under it since.
+    const newSiteId = await this.#rotateIfCopied(keys);
     const applied = new Set((await db.all("SELECT key FROM byob_applied")).map((row) => String(row["key"])));
     const candidates = keys
       .map((key) => parseKey(sitesPrefix, key))
@@ -263,8 +363,14 @@ export class SyncEngine {
       applied.add(candidate.key);
       counts.applied += 1;
     });
+    if (await parentsArrived(db)) {
+      await db.transaction(async () => {
+        await db.exec(INCOMING_TABLE_SQL);
+        await releaseWaiting(db, this.#plan);
+      });
+    }
     counts.vanished = await this.#reconcileApplied(keys, applied);
-    return { result: counts, keys };
+    return { result: newSiteId ? { ...counts, newSiteId } : counts, keys };
   }
 
   /**
@@ -394,14 +500,7 @@ export class SyncEngine {
           chunk.flatMap((cell) => [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value]),
         );
       }
-      try {
-        await db.exec(this.#mergeSql);
-      } catch (error) {
-        if (error instanceof Error && error.message.includes("byob_no_echo")) {
-          throw new ByobError("BYOB_INVARIANT", "Applying incoming changes recorded new local changes");
-        }
-        throw error;
-      }
+      await mergeIncoming(db, this.#plan);
       await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [key]);
       for (const coveredKey of covered) await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [coveredKey]);
     });
@@ -472,11 +571,7 @@ export class SyncEngine {
       // byob_own stays the fold of this site's written segments. A segment
       // that landed without this transaction committing is dominated by the
       // next one, which re-sends every cell still dirty.
-      await db.run(
-        `INSERT INTO byob_own (tbl, pk, col, hlc, site, value) SELECT tbl, pk, col, hlc, site, value FROM temp.byob_flushed WHERE true
-         ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = excluded.value
-         WHERE excluded.hlc > byob_own.hlc OR (excluded.hlc = byob_own.hlc AND excluded.site > byob_own.site)`,
-      );
+      await db.exec(foldSql("byob_own", "temp.byob_flushed"));
       await db.run("UPDATE byob_site SET own_seq = max(own_seq, ?) WHERE id = 1", [seq]);
       await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [key]);
       await db.run("UPDATE byob_written SET landed = 1 WHERE key = ?", [key]);
@@ -501,8 +596,7 @@ export class SyncEngine {
     await this.#checkDataset();
     const segPrefix = `${this.#root}/sites/${site}/seg/`;
     // Covers names only recorded segments. One whose put failed may or may not
-    // exist; its cells stayed pending, so the checkpoint need not hold them,
-    // and compaction deletes it with the covered ones.
+    // exist; its cells stayed pending, so the checkpoint need not hold them.
     const written = (await db.all("SELECT key FROM byob_written WHERE landed = 1 ORDER BY key")).map((r) => String(r["key"]));
     const covers = written.filter((key) => key.startsWith(segPrefix)).map((key) => key.slice(segPrefix.length));
     const cells = (await db.all("SELECT tbl, pk, col, hlc, site, value FROM byob_own ORDER BY tbl, pk, col")).map(toCell);
@@ -517,15 +611,17 @@ export class SyncEngine {
       for (const name of covers) {
         await db.run("UPDATE byob_written SET ckpt = ? WHERE key = ? AND ckpt IS NULL", [seq, segPrefix + name]);
       }
-      await db.run("UPDATE byob_written SET ckpt = ? WHERE landed = 0 AND ckpt IS NULL", [seq]);
+      // Readers may have merged a segment whose put failed. Its cells stayed
+      // pending, so once nothing is, they are all in this checkpoint.
+      await db.run("UPDATE byob_written SET ckpt = ? WHERE landed = 0 AND ckpt IS NULL AND NOT EXISTS (SELECT 1 FROM byob_dirty)", [seq]);
     });
     return key;
   }
 
   /**
    * Once `snapshotEvery` files have been applied since the last snapshot,
-   * and nothing local is pending, write every winning cell with the exact
-   * set of files those cells are the fold of.
+   * and nothing local is pending, write every winning cell, and every parked
+   * one, with the exact set of files those cells are the fold of.
    */
   async #maybeSnapshot(): Promise<string | undefined> {
     const { db, store, dataset, keyring, random, clock } = this.#options;
@@ -541,7 +637,8 @@ export class SyncEngine {
     const taken = await db.transaction(async () => {
       if (Number((await db.all("SELECT count(*) AS n FROM byob_dirty"))[0]!["n"]) > 0) return undefined;
       const site = await this.#site();
-      const cells = (await db.all("SELECT tbl, pk, col, hlc, site, value FROM byob_cells ORDER BY tbl, pk, col")).map(toCell);
+      const cells = (await db.all(`SELECT tbl, pk, col, hlc, site, value FROM byob_cells
+        UNION SELECT tbl, pk, col, hlc, site, value FROM byob_parked ORDER BY tbl, pk, col, site`)).map(toCell);
       const appliedKeys = (await db.all("SELECT key FROM byob_applied ORDER BY key")).map((row) => String(row["key"]));
       return { site: String(site["site_id"]), cells, appliedKeys, appliedTotal: Number(site["applied_total"]) };
     });
@@ -631,40 +728,100 @@ export class SyncEngine {
   }
 
   /**
+   * Restore detection, and whether storage lost files this site wrote:
+   * `lost` means the next checkpoint must be written now, since it holds
+   * the fold of everything this site ever wrote.
+   */
+  async #detectRestore(listing?: readonly string[]): Promise<{ newSiteId?: string; lost: readonly string[] }> {
+    const prefix = `${this.#root}/sites/${await this.siteId()}/`;
+    const keys = listing ? listing.filter((key) => key.startsWith(prefix)) : await this.#options.store.list(prefix);
+    const newSiteId = await this.#rotateIfCopied(keys);
+    return newSiteId ? { newSiteId, lost: [] } : { lost: await this.#ownFilesLost(prefix, keys) };
+  }
+
+  /**
    * If storage holds a segment or checkpoint from this site with a higher
    * seq than this database ever reserved, this database is a restored backup
    * or a clone. Writing on as the same site would reuse seqs and stamps, so
    * take a new site id, and start a fresh own-log. Everything local is kept
    * and the old site's files are pulled like any other site's.
    */
-  /**
-   * Restore detection, and whether storage lost files this site wrote:
-   * `lost` means the next checkpoint must be written now, since it holds
-   * the fold of everything this site ever wrote.
-   */
-  async #detectRestore(listing?: readonly string[]): Promise<{ newSiteId?: string; lost: readonly string[] }> {
-    const { db, store, random } = this.#options;
+  async #rotateIfCopied(keys: readonly string[]): Promise<string | undefined> {
+    const { db, random } = this.#options;
     const site = await this.#site();
     const siteId = String(site["site_id"]);
-    const prefix = `${this.#root}/sites/${siteId}/`;
-    const keys = listing ? listing.filter((key) => key.startsWith(prefix)) : await store.list(prefix);
     let highest = 0;
     for (const key of keys) {
       const parsed = parseKey(`${this.#root}/sites/`, key);
       // Snapshots number themselves separately, so they say nothing about last_seq.
       if (parsed && parsed.site === siteId && parsed.kind !== "snap" && parsed.seq > highest) highest = parsed.seq;
     }
-    if (highest <= Number(site["last_seq"])) return { lost: await this.#ownFilesLost(prefix, keys) };
+    if (highest <= Number(site["last_seq"])) return undefined;
     const fresh = newId(random);
+    const prefix = `${this.#root}/sites/${siteId}`;
     await db.transaction(async () => {
       await db.run("UPDATE byob_site SET site_id = ?, last_seq = 0, own_seq = 0 WHERE id = 1 AND site_id = ?", [fresh, siteId]);
+      await this.#adoptPending(siteId, fresh);
       await db.run("DELETE FROM byob_own");
       await db.run("DELETE FROM byob_ckpts");
       await db.run("DELETE FROM byob_written");
       await db.run("DELETE FROM byob_snaps");
       await db.run("DELETE FROM byob_republished");
+      // This copy may have merged files it never recorded writing. What it
+      // just moved to the new id undid that, so read the old id's files again.
+      await db.run("DELETE FROM byob_applied WHERE key >= ? AND key < ?", [`${prefix}/`, `${prefix}0`]);
     });
-    return { newSiteId: fresh, lost: [] };
+    return fresh;
+  }
+
+  /**
+   * A copy took a new site id. Counters and version tracking name the site
+   * that wrote a value, and the original kept writing under the old id, so
+   * move what this copy has not published yet to the new one. What was pending
+   * when the backup was made may also have been published by the original: a
+   * counter then counts it twice, which nothing here can tell apart.
+   */
+  async #adoptPending(old: string, fresh: string): Promise<void> {
+    const { db, schema } = this.#options;
+    const pending = (column: string) => `EXISTS (SELECT 1 FROM byob_dirty d WHERE d.tbl = byob_cells.tbl AND d.pk = byob_cells.pk AND d.col = ${column})`;
+    const statements: string[] = [];
+    for (const [table, spec] of Object.entries(schema)) {
+      for (const [column, policy] of Object.entries(spec.columns)) {
+        const from = `byob_cells.tbl = ${quoteText(table)} AND byob_cells.site = '${old}'`;
+        if (policy.kind === "counter") {
+          const before = quoteText(`${column}+${old}`);
+          const after = quoteText(`${column}+${fresh}`);
+          const own = "o.tbl = byob_cells.tbl AND o.pk = byob_cells.pk AND o.col = byob_cells.col";
+          const mine = `${from} AND byob_cells.col = ${before} AND ${pending(before)}`;
+          statements.push(
+            // The part not published yet, then the published part as it was.
+            `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
+              SELECT tbl, pk, ${after}, (SELECT hlc FROM byob_site WHERE id = 1), '${fresh}', value - coalesce((SELECT o.value FROM byob_own o WHERE ${own}), 0) FROM byob_cells WHERE ${mine};`,
+            `INSERT INTO byob_dirty (tbl, pk, col) SELECT tbl, pk, ${after} FROM byob_cells WHERE ${mine};`,
+            `UPDATE byob_cells SET (hlc, value) = (SELECT o.hlc, o.value FROM byob_own o WHERE ${own}) WHERE ${mine} AND EXISTS (SELECT 1 FROM byob_own o WHERE ${own});`,
+            `DELETE FROM byob_cells WHERE ${mine} AND NOT EXISTS (SELECT 1 FROM byob_own o WHERE ${own});`,
+            `DELETE FROM byob_dirty WHERE tbl = ${quoteText(table)} AND col = ${before};`,
+          );
+        } else if (tracksVersions(policy)) {
+          const replaced = `FROM byob_cells JOIN byob_own w ON w.tbl = byob_cells.tbl AND w.pk = byob_cells.pk AND w.col = byob_cells.col AND w.site = '${old}' AND w.hlc < byob_cells.hlc
+            JOIN byob_own r ON ${runOf("r", "w", column)}
+            JOIN byob_cells n ON n.tbl = w.tbl AND n.pk = w.pk AND n.col = r.col AND n.value = r.value
+            WHERE ${from} AND byob_cells.col = ${quoteText(column)} AND ${pending(quoteText(column))}`;
+          const name = versionColumn(column, "r.value", "w.site");
+          statements.push(
+            // A value that continues the run published last replaced it knowingly. When
+            // a new run was started, the triggers already recorded what became of the old one.
+            `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${replaced};`,
+            `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value) SELECT w.tbl, w.pk, ${name}, ${tickAfter("w.hlc")}, w.site, NULL ${replaced}
+              ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, value = NULL WHERE excluded.hlc > byob_cells.hlc;`,
+            `UPDATE byob_cells SET value = CASE WHEN col = ${quoteText(column)} THEN value ELSE (SELECT hlc FROM byob_site WHERE id = 1) END,
+                hlc = (SELECT hlc FROM byob_site WHERE id = 1), site = '${fresh}'
+              WHERE ${from} AND byob_cells.col IN (${quoteText(column)}, ${quoteText(runColumn(column))}) AND ${pending(quoteText(column))};`,
+          );
+        }
+      }
+    }
+    if (statements.length > 0) await db.exec([STAMP_SQL, ...statements].join("\n"));
   }
 
   /**
