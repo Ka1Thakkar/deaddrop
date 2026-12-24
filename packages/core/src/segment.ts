@@ -253,18 +253,22 @@ function readBody(body: CborValue, kind: FileKind): Segment {
   };
 }
 
+/** The largest integer SQLite holds. */
+const MAX_INTEGER = (1n << 63n) - 1n;
+
 function readCell(raw: CborValue): Cell {
   if (!Array.isArray(raw) || raw.length !== 6) throw new ByobError("BYOB_FORMAT", "Segment cell is malformed");
   const [table, pk, column, hlc, site, value] = raw as readonly CborValue[];
   if (typeof table !== "string" || typeof column !== "string" || typeof hlc !== "bigint" || typeof site !== "string" ||
-      hlc < 0n || !isSqlValue(pk) || !isSqlValue(value)) {
+      hlc < 0n || hlc > MAX_INTEGER || !isSqlValue(pk) || !isSqlValue(value)) {
     throw new ByobError("BYOB_FORMAT", "Segment cell is malformed");
   }
   return { table, pk: pk as SqlValue, column, hlc, site, value: value as SqlValue };
 }
 
 function isSqlValue(value: CborValue | undefined): boolean {
-  return value === null || typeof value === "bigint" || typeof value === "number" || typeof value === "string" ||
+  if (typeof value === "bigint") return value >= -MAX_INTEGER - 1n && value <= MAX_INTEGER;
+  return value === null || typeof value === "number" || typeof value === "string" ||
     value instanceof Uint8Array;
 }
 

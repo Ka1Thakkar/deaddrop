@@ -56,7 +56,7 @@ describe("connection URIs", () => {
   it("refuses unknown and malformed URIs with BYOB_TARGET", () => {
     for (const uri of [
       "https://example.com", "byob+ftp://x", "byob+folder://host/path", "byob+folder:relative/path", "byob+s3://",
-      "byob+s3://b?endpoint=not-a-url", "byob+s3://b?unknown=1", "byob+webdav+ftp://x/", "byob+postgres://db", "byob+postgres:///x",
+      "byob+s3://b?endpoint=not-a-url", "byob+s3://b?unknown=1", "byob+s3://bucket/a/../b", "byob+s3://bucket/%2e%2e/b", "byob+webdav+ftp://x/", "byob+postgres://db", "byob+postgres:///x",
       "byob+postgres://db/a/b", "byob+postgres://db:0/x", "byob+postgres://db:99999/x", "byob+postgres://db/x?sslmode=prefer", "byob+postgres://db/x?unknown=1",
       "byob+convex://", "byob+convex://evil.example.com/x", "byob+convex://a?b=1", "byob+convex+https://host/path", "not a uri",
     ]) {
@@ -67,7 +67,10 @@ describe("connection URIs", () => {
   it("formats every target back to a URI that parses to the same target", () => {
     const segment = fc.string({ minLength: 1, maxLength: 8 }).filter((text) => !/[/\\]/.test(text) && text !== "." && text !== "..");
     const target: fc.Arbitrary<Target> = fc.oneof(
-      fc.array(segment, { minLength: 1, maxLength: 4 }).map((parts): Target => ({ kind: "folder", path: `/${parts.join("/")}` })),
+      fc.array(segment, { minLength: 1, maxLength: 4 })
+        // A POSIX folder named like a Windows drive shares its URI with that drive.
+        .filter((parts) => !/^[A-Za-z]:$/.test(parts[0]!))
+        .map((parts): Target => ({ kind: "folder", path: `/${parts.join("/")}` })),
       fc.record({
         bucket: fc.stringMatching(/^[a-z0-9][a-z0-9.-]{1,20}[a-z0-9]$/),
         prefix: fc.array(segment, { maxLength: 3 }).map((parts) => (parts.length ? `${parts.join("/")}/` : "")),

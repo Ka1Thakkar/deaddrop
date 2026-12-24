@@ -78,6 +78,8 @@ value = null | int | float64 | text | bytes
 `covers` appears in checkpoints only, and `frontier` in snapshots only (see
 below). A body has exactly the keys its kind defines; a reader refuses any
 other key. `seq` is between 1 and 2^53 − 1, and `hlc` between 0 and 2^63 − 1.
+Integers in `pk` and `value` are 64-bit signed, as in SQLite. Text is kept
+exactly, including a leading U+FEFF, which some UTF-8 decoders drop.
 
 In a sealed file (kind 2, 4 or 6), `body` is instead the CBOR map
 `{ "ct": bytes, "keyId": text, "nonce": bytes(24) }`, with exactly those

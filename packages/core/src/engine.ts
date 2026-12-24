@@ -346,11 +346,15 @@ export class SyncEngine {
     return undefined;
   }
 
-  /** Fetch and verify one file; on failure count why and return undefined. */
+  /**
+   * Fetch and verify one file. Count one that is absent or fails verification,
+   * and return undefined. A failed fetch is thrown: storage refused or broke,
+   * so the sync must fail, not pass as one with a file missing.
+   */
   async #read(candidate: ParsedKey, counts: { unreadable: number; tooNew: number; rejected: number }): Promise<Segment | undefined> {
     const { db, store, dataset } = this.#options;
+    const bytes = await store.get(candidate.key);
     try {
-      const bytes = await store.get(candidate.key);
       if (!bytes) throw new ByobError("BYOB_FORMAT", "File is not visible yet");
       const expected = { dataset, site: candidate.site, name: candidate.name };
       let segment: Segment;
@@ -844,7 +848,12 @@ async function inOrder<T, R>(items: readonly T[], limit: number, fetch: (item: T
   const pending: Promise<R>[] = [];
   let next = 0;
   const fill = () => {
-    while (next < items.length && pending.length < limit) pending.push(fetch(items[next++]!));
+    while (next < items.length && pending.length < limit) {
+      const started = fetch(items[next++]!);
+      // Awaited below, in order. Until then a failure would count as unhandled, which ends a Node process.
+      started.catch(() => {});
+      pending.push(started);
+    }
   };
   try {
     fill();

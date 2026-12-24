@@ -31,10 +31,11 @@ const MAX_U64 = (1n << 64n) - 1n;
 // construction. These two pure encoding APIs exist on every target runtime.
 const encoding = globalThis as unknown as {
   TextEncoder: new () => { encode(input: string): Uint8Array };
-  TextDecoder: new (label: string, options: { fatal: boolean }) => { decode(input: Uint8Array): string };
+  TextDecoder: new (label: string, options: { fatal: boolean; ignoreBOM: boolean }) => { decode(input: Uint8Array): string };
 };
 const textEncoder = new encoding.TextEncoder();
-const textDecoder = new encoding.TextDecoder("utf-8", { fatal: true });
+// "Ignore" means keep: by default a leading U+FEFF is dropped, which would change the text.
+const textDecoder = new encoding.TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 class Writer {
   #buffer = new Uint8Array(256);

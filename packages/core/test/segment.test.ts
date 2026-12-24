@@ -61,6 +61,19 @@ describe("segment format", () => {
     expect(() => decodeSegment(bytes, { dataset: "ds", site, name })).toThrow(ByobError);
   });
 
+  it("rejects integers SQLite cannot hold, wherever a cell has one", () => {
+    const good: Cell = { table: "t", pk: "p", column: "a", hlc: 5n, site, value: 1n };
+    const decode = (change: Partial<Cell>) => {
+      const encoded = encodeSegment({ dataset: "ds", site, seq: 1, cells: [{ ...good, ...change }] });
+      return decodeSegment(encoded.bytes, { dataset: "ds", site, name: encoded.name });
+    };
+    const [min, max] = [-(2n ** 63n), 2n ** 63n - 1n];
+    for (const edge of [{ hlc: max }, { pk: min }, { pk: max }, { value: min }, { value: max }]) expect(() => decode(edge)).not.toThrow();
+    for (const beyond of [{ hlc: max + 1n }, { pk: min - 1n }, { pk: max + 1n }, { value: min - 1n }, { value: max + 1n }]) {
+      expect(() => decode(beyond)).toThrow(expect.objectContaining({ code: "BYOB_FORMAT" }) as Error);
+    }
+  });
+
   it("rejects every truncation, as a partially synced file would be", () => {
     const encoded = encodeSegment({ dataset: "ds", site, seq: 3, cells: [{ table: "t", pk: "p", column: "a", hlc: 5n, site, value: "v" }] });
     for (let length = 0; length < encoded.bytes.length; length += 1) {

@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { lww, openSync, type BlobStore, type SyncOptions } from "@byob-sync/core";
+import { ByobError, lww, openSync, type BlobStore, type SyncOptions } from "@byob-sync/core";
 import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
 import { Prng } from "@byob-sync/sim";
 
@@ -19,7 +19,7 @@ function slowStore() {
     inFlight -= 1;
     return fn();
   };
-  const store: BlobStore = {
+  const store: { -readonly [Name in keyof BlobStore]: BlobStore[Name] } = {
     put: (key, bytes) => slow(() => { files.set(key, bytes); }),
     get: (key) => { calls.get += 1; return slow(() => files.get(key)); },
     list: (prefix) => { calls.list += 1; return slow(() => [...files.keys()].filter((key) => key.startsWith(prefix))); },
@@ -74,5 +74,50 @@ describe("storage round trips", () => {
     }
     expect(slow.calls.delete).toBe(20);
     expect(slow.peak()).toBeGreaterThan(1);
+  });
+
+  it("carries text that starts with a byte order mark, in keys and values", async () => {
+    const slow = slowStore();
+    const [a, b] = [await device(slow.store), await device(slow.store)];
+    a.database.exec("INSERT INTO notes VALUES (char(0xFEFF) || 'k', char(0xFEFF) || 'marked'), ('k', 'plain')");
+    await a.engine.sync();
+    await b.engine.sync();
+    expect(b.bodies()).toHaveLength(2);
+    expect(b.bodies()).toEqual(a.bodies());
+  });
+
+  it("fails the pull when a file cannot be fetched, instead of counting it as unreadable", async () => {
+    for (const code of ["BYOB_AUTH", "BYOB_UNREACHABLE", "BYOB_STORAGE"] as const) {
+      const slow = slowStore();
+      const [a, b] = [await device(slow.store), await device(slow.store)];
+      a.database.exec("INSERT INTO notes VALUES ('x', '1')");
+      await a.engine.flush();
+      const get = slow.store.get;
+      slow.store.get = async () => { throw new ByobError(code, "refused"); };
+      await expect(b.engine.sync()).rejects.toMatchObject({ code });
+      slow.store.get = get;
+      expect((await b.engine.sync()).pull).toMatchObject({ applied: 1, unreadable: 0 });
+    }
+  });
+
+  it("handles a later read failing before an earlier one", async () => {
+    // An unhandled rejection ends a Node process, and fails this test run.
+    const slow = slowStore();
+    const [a, b] = [await device(slow.store), await device(slow.store)];
+    for (let n = 0; n < 3; n += 1) {
+      a.database.exec(`INSERT INTO notes VALUES ('n${n}', 'v')`);
+      await a.engine.flush();
+    }
+    const get = slow.store.get;
+    let reads = 0;
+    slow.store.get = async (key) => {
+      reads += 1;
+      if (reads === 1) {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return get(key);
+      }
+      throw new Error("connection dropped");
+    };
+    await expect(b.engine.pull()).rejects.toThrow("connection dropped");
   });
 });

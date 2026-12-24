@@ -62,6 +62,7 @@ export function parseTarget(uri: string): Target {
       const endpoint = (params.get("endpoint") ?? defaultEndpoint(region)).replace(/\/+$/, "");
       if (!/^https?:\/\/[^/\s?#@]+(\/[^\s?#]*)?$/.test(endpoint)) throw invalid(uri, "endpoint must be an http(s) URL without credentials");
       const path = decodeSegments(match[2] ?? "", uri).replace(/^\/+|\/+$/g, "");
+      if (path.split("/").some((part) => part === "." || part === "..")) throw invalid(uri, "its prefix has a . or .. segment");
       return { kind: "s3", bucket, prefix: path ? `${path}/` : "", region, endpoint };
     }
     case "byob+webdav+https":
