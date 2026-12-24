@@ -501,8 +501,7 @@ export class SyncEngine {
     await this.#checkDataset();
     const segPrefix = `${this.#root}/sites/${site}/seg/`;
     // Covers names only recorded segments. One whose put failed may or may not
-    // exist; its cells stayed pending, so the checkpoint need not hold them,
-    // and compaction deletes it with the covered ones.
+    // exist; its cells stayed pending, so the checkpoint need not hold them.
     const written = (await db.all("SELECT key FROM byob_written WHERE landed = 1 ORDER BY key")).map((r) => String(r["key"]));
     const covers = written.filter((key) => key.startsWith(segPrefix)).map((key) => key.slice(segPrefix.length));
     const cells = (await db.all("SELECT tbl, pk, col, hlc, site, value FROM byob_own ORDER BY tbl, pk, col")).map(toCell);
@@ -517,7 +516,9 @@ export class SyncEngine {
       for (const name of covers) {
         await db.run("UPDATE byob_written SET ckpt = ? WHERE key = ? AND ckpt IS NULL", [seq, segPrefix + name]);
       }
-      await db.run("UPDATE byob_written SET ckpt = ? WHERE landed = 0 AND ckpt IS NULL", [seq]);
+      // Readers may have merged a segment whose put failed. Its cells stayed
+      // pending, so once nothing is, they are all in this checkpoint.
+      await db.run("UPDATE byob_written SET ckpt = ? WHERE landed = 0 AND ckpt IS NULL AND NOT EXISTS (SELECT 1 FROM byob_dirty)", [seq]);
     });
     return key;
   }
