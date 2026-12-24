@@ -47,12 +47,13 @@ export function convexStore(options: ConvexStoreOptions): ConvexStore {
     fetch: async (input, init) => {
       let response: Response;
       try {
-        response = await doFetch(input, init);
+        const answer = await doFetch(input, init);
+        // Read the body here, so an answer cut off halfway is known to be a network failure.
+        response = new Response(await answer.arrayBuffer(), { status: answer.status, headers: answer.headers });
       } catch (error) {
         throw new ByobError("BYOB_UNREACHABLE", `Convex request failed: ${error instanceof Error ? error.message : String(error)}`);
       }
       if (response.status === 429 || (response.status >= 500 && response.status !== FUNCTION_FAILED)) {
-        await response.body?.cancel();
         throw new ByobError("BYOB_UNREACHABLE", `Convex answered ${response.status}`);
       }
       return response;

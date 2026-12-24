@@ -24,6 +24,9 @@ const PROPFIND_BODY = `<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d
  */
 export function webdavStore(options: WebdavStoreOptions): BlobStore {
   const base = new URL(options.url.endsWith("/") ? options.url : `${options.url}/`);
+  if (base.username || base.password) {
+    throw new ByobError("BYOB_TARGET", "Pass WebDAV credentials as username and password, not in the URL");
+  }
   const basePath = decodePath(base.pathname);
   const doFetch = options.fetch ?? ((input, init) => fetch(input, init));
   const headers: Record<string, string> = { ...options.headers };
@@ -46,11 +49,21 @@ export function webdavStore(options: WebdavStoreOptions): BlobStore {
     }
   }
 
+  /** Read a body, which can still fail once the headers have arrived. */
+  async function received<T>(method: string, body: Promise<T>): Promise<T> {
+    try {
+      return await body;
+    } catch (error) {
+      throw new ByobError("BYOB_UNREACHABLE", `WebDAV ${method} was cut off: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   async function fail(method: string, response: Response): Promise<never> {
     await response.body?.cancel();
     const message = `WebDAV ${method} answered ${response.status}`;
     if (response.status === 401 || response.status === 403) throw new ByobError("BYOB_AUTH", message);
-    if (response.status === 429 || response.status >= 500) throw new ByobError("BYOB_UNREACHABLE", message);
+    // 423: another client holds a lock on the file, for now.
+    if (response.status === 423 || response.status === 429 || response.status >= 500) throw new ByobError("BYOB_UNREACHABLE", message);
     throw new ByobError("BYOB_STORAGE", message);
   }
 
@@ -88,7 +101,7 @@ export function webdavStore(options: WebdavStoreOptions): BlobStore {
         return undefined;
       }
       if (!response.ok) await fail("GET", response);
-      return new Uint8Array(await response.arrayBuffer());
+      return new Uint8Array(await received("GET", response.arrayBuffer()));
     },
     async list(prefix) {
       const keys: string[] = [];
@@ -102,9 +115,14 @@ export function webdavStore(options: WebdavStoreOptions): BlobStore {
           return;
         }
         if (response.status !== 207) await fail("PROPFIND", response);
-        for (const entry of parseMultistatus(await response.text())) {
+        const entries = parseMultistatus(await received("PROPFIND", response.text()));
+        let outside = 0;
+        for (const entry of entries) {
           const path = decodePath(entry.href.startsWith("/") ? entry.href : new URL(entry.href).pathname);
-          if (!path.startsWith(basePath)) continue;
+          if (!`${path}/`.startsWith(basePath)) {
+            outside += 1;
+            continue;
+          }
           const key = path.slice(basePath.length).replace(/\/$/, "");
           if (key === folder.replace(/\/$/, "")) continue;
           if (entry.collection) {
@@ -113,6 +131,11 @@ export function webdavStore(options: WebdavStoreOptions): BlobStore {
           } else if (key.startsWith(prefix)) {
             keys.push(key);
           }
+        }
+        // The server names the folder differently, say in another letter case. Reading that
+        // as an empty folder would hide every other device's files.
+        if (entries.length > 0 && outside === entries.length) {
+          throw new ByobError("BYOB_STORAGE", "WebDAV PROPFIND listed only paths outside the configured folder; check the URL's spelling and letter case");
         }
       };
       // Walk level by level, a few folders at a time.

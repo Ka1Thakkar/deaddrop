@@ -13,6 +13,8 @@ export interface PostgresStoreOptions {
   readonly ca?: string;
   /** Connections used for reads and writes; `watch` opens one more. Default 4. */
   readonly maxConnections?: number;
+  /** Give up on a query after this long, so a silent server cannot hang a sync. Default 5 min, enough for a large file on a slow line. */
+  readonly queryTimeoutMs?: number;
   /** Wait before the first attempt to restore a lost `watch` connection. It doubles up to a minute. Default 1 s. */
   readonly minReconnectMs?: number;
   /** Extra node-postgres settings, asked for once per connection. They win over the ones above. */
@@ -57,6 +59,7 @@ export function postgresStore(options: PostgresStoreOptions): PostgresStore {
     password: options.credentials.password,
     ssl: options.tls === false ? false : { rejectUnauthorized: true, ...(options.ca === undefined ? {} : { ca: options.ca }) },
     connectionTimeoutMillis: 15_000,
+    query_timeout: options.queryTimeoutMs ?? 300_000,
     keepAlive: true,
     ...options.clientConfig?.(),
   });
@@ -69,6 +72,7 @@ export function postgresStore(options: PostgresStoreOptions): PostgresStore {
   // An idle connection that drops is replaced on next use; without a listener it would end the process.
   pool.on("error", () => {});
   const watchers = new Set<() => Promise<void>>();
+  let closed: Promise<void> | undefined;
 
   async function query<R extends pg.QueryResultRow>(sql: string, params: unknown[]): Promise<R[]> {
     return (await pool.query<R>(sql, params)).rows;
@@ -112,6 +116,7 @@ export function postgresStore(options: PostgresStoreOptions): PostgresStore {
       await find("delete from byob.objects where key = $1", [key]);
     },
     watch(onChange) {
+      if (closed) throw new ByobError("BYOB_STORAGE", "This Postgres store is closed");
       const stop = listen(config, origin, options.minReconnectMs ?? 1_000, onChange);
       watchers.add(stop);
       return () => {
@@ -119,9 +124,9 @@ export function postgresStore(options: PostgresStoreOptions): PostgresStore {
         void stop();
       };
     },
-    async close() {
-      await Promise.all([pool.end(), ...[...watchers].map((stop) => stop())]);
-      watchers.clear();
+    close() {
+      closed ??= Promise.all([pool.end(), ...[...watchers].map((stop) => stop())]).then(() => { watchers.clear(); });
+      return closed;
     },
   };
 }
@@ -198,6 +203,8 @@ function coded(error: unknown): ByobError {
     return new ByobError("BYOB_STORAGE", message);
   }
   // Not from the server: the connection failed. Retrying helps, unless TLS could not be agreed.
-  const reason = error instanceof Error ? `${(error as NodeJS.ErrnoException).code ?? ""} ${error.message}` : "";
-  return new ByobError(/SSL|TLS|CERT/i.test(reason) ? "BYOB_STORAGE" : "BYOB_UNREACHABLE", message);
+  // A connection reset during the handshake mentions TLS too, but is a network failure.
+  const code = String((error as NodeJS.ErrnoException | undefined)?.code ?? "");
+  const network = /^E[A-Z]+$/.test(code) && code !== "EPROTO";
+  return new ByobError(!network && /SSL|TLS|CERT/i.test(`${code} ${message}`) ? "BYOB_STORAGE" : "BYOB_UNREACHABLE", message);
 }

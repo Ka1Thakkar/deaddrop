@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { signRequest } from "@byob-sync/store-s3";
+import { encodeKey, sha256Hex, signRequest, uriEncode } from "@byob-sync/store-s3";
 
 /**
  * Vectors from AWS's SigV4 test suite (awslabs/aws-c-auth,
@@ -58,5 +58,30 @@ describe("SigV4", () => {
     expect(signed.canonicalRequest.split("\n")[1]).toBe("/bucket/a%20b/c%28d%29%2B.seg");
     expect(signed.headers["x-amz-security-token"]).toBe("token/with+chars=");
     expect(signed.canonicalRequest).toContain("x-amz-security-token:token/with+chars=");
+  });
+
+  // The worked examples in the S3 API reference, "Signature Calculations for the Authorization Header".
+  const s3 = {
+    credentials: { accessKeyId: "AKIAIOSFODNN7EXAMPLE", secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" },
+    region: "us-east-1", service: "s3", now: Date.UTC(2013, 4, 24),
+  };
+  const host = "https://examplebucket.s3.amazonaws.com";
+
+  it("signs S3's GET Object, PUT Object and List Objects examples", async () => {
+    const get = await signRequest({ ...s3, method: "GET", url: `${host}/test.txt`, payloadHash: EMPTY_SHA256, headers: { range: "bytes=0-9", "x-amz-content-sha256": EMPTY_SHA256 } });
+    expect(get.signature).toBe("f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41");
+    const payloadHash = await sha256Hex(new TextEncoder().encode("Welcome to Amazon S3."));
+    const put = await signRequest({
+      ...s3, method: "PUT", url: `${host}/${encodeKey("test$file.text")}`, payloadHash,
+      headers: { date: "Fri, 24 May 2013 00:00:00 GMT", "x-amz-storage-class": "REDUCED_REDUNDANCY", "x-amz-content-sha256": payloadHash },
+    });
+    expect(put.signature).toBe("98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd");
+    const list = await signRequest({ ...s3, method: "GET", url: `${host}/?max-keys=2&prefix=J`, payloadHash: EMPTY_SHA256, headers: { "x-amz-content-sha256": EMPTY_SHA256 } });
+    expect(list.signature).toBe("34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7");
+  });
+
+  it("keeps a query value encoded once, slashes included, as the specification requires", async () => {
+    const signed = await signRequest({ ...s3, method: "GET", url: `${host}/?list-type=2&prefix=${uriEncode("a/b c+d%")}`, payloadHash: EMPTY_SHA256, headers: {} });
+    expect(signed.canonicalRequest.split("\n")[2]).toBe("list-type=2&prefix=a%2Fb%20c%2Bd%25");
   });
 });

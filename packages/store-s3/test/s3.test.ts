@@ -49,4 +49,39 @@ describe("s3Store", () => {
     const store = s3Store({ endpoint: closed.endpoint, bucket: closed.bucket, region: closed.region, credentials: closed.credentials });
     expect(await code(store.get("x/y"))).toBe("BYOB_UNREACHABLE");
   });
+
+  /** A store whose every request gets this answer, and the URLs it asked for. */
+  const answering = (respond: () => Response, options: { bucket?: string; endpoint?: string; prefix?: string } = {}) => {
+    const urls: string[] = [];
+    const store = s3Store({
+      endpoint: "https://s3.eu-west-2.amazonaws.com", bucket: "notes", region: "eu-west-2", credentials: fake.credentials, ...options,
+      fetch: async (input) => { urls.push(String(input)); return respond(); },
+    });
+    return { store, urls };
+  };
+
+  it("reports a body cut off halfway as BYOB_UNREACHABLE", async () => {
+    const cut = () => new Response(new ReadableStream({ start(controller) { controller.error(new TypeError("terminated")); } }));
+    expect(await code(answering(cut).store.get("x"))).toBe("BYOB_UNREACHABLE");
+    expect(await code(answering(cut).store.list("x"))).toBe("BYOB_UNREACHABLE");
+  });
+
+  it("tells expired credentials and timeouts, which S3 also answers with 400, from other bad requests", async () => {
+    for (const [s3Code, expected] of [["ExpiredToken", "BYOB_AUTH"], ["InvalidToken", "BYOB_AUTH"], ["RequestTimeout", "BYOB_UNREACHABLE"], ["InvalidRequest", "BYOB_STORAGE"]]) {
+      expect(await code(answering(() => new Response(`<Error><Code>${s3Code}</Code></Error>`, { status: 400 })).store.get("x")), s3Code).toBe(expected);
+    }
+  });
+
+  it("puts a bucket name with dots in the path, since AWS's certificate does not cover it as a host", async () => {
+    const dotted = answering(() => new Response("x"), { bucket: "my.notes" });
+    await dotted.store.get("k");
+    expect(dotted.urls).toEqual(["https://s3.eu-west-2.amazonaws.com/my.notes/k"]);
+    const plain = answering(() => new Response("x"));
+    await plain.store.get("k");
+    expect(plain.urls).toEqual(["https://notes.s3.eu-west-2.amazonaws.com/k"]);
+  });
+
+  it("refuses a prefix with . or .. segments, which a URL would resolve away", () => {
+    for (const prefix of ["../x/", "a/./b/", "a/../"]) expect(() => answering(() => new Response(), { prefix }), prefix).toThrow(ByobError);
+  });
 });

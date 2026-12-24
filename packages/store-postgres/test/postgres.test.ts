@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { createPgConfig } from "@electric-sql/pglite/node-postgres";
-import { createServer, type AddressInfo } from "node:net";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import type { ClientConfig } from "pg";
 import { ByobError, validateTarget } from "@byob-sync/core";
 import { describeBlobStore } from "@byob-sync/conformance";
@@ -168,5 +168,36 @@ describe("postgresStore", () => {
   it("passes the setup screen's probe", async () => {
     const report = await validateTarget({ store: open(database()), random: { bytes: (length) => crypto.getRandomValues(new Uint8Array(length)) } });
     expect(report).toEqual({ readAfterWrite: true, listAfterWrite: true, deleteVisible: true });
+  });
+
+  /** A server on localhost that handles each connection with `serve`. */
+  const listening = async (serve: (socket: Socket) => void) => {
+    const sockets = new Set<Socket>();
+    const server = createServer((socket) => { sockets.add(socket); socket.on("error", () => {}); serve(socket); });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise((resolve) => { for (const socket of sockets) socket.destroy(); server.close(resolve); }));
+    return (server.address() as AddressInfo).port;
+  };
+
+  it("reports a connection dropped during the TLS handshake as BYOB_UNREACHABLE", async () => {
+    const port = await listening((socket) => { socket.once("data", () => { socket.write("S"); socket.once("data", () => socket.destroy()); }); });
+    const store = postgresStore({ ...target, host: "127.0.0.1", port });
+    cleanups.push(() => store.close());
+    expect(await code(store.get("a"))).toBe("BYOB_UNREACHABLE");
+  });
+
+  it("gives up on a query the server never answers", async () => {
+    // AuthenticationOk, then ReadyForQuery, then silence.
+    const port = await listening((socket) => { socket.once("data", () => socket.write(Buffer.from([0x52, 0, 0, 0, 8, 0, 0, 0, 0, 0x5a, 0, 0, 0, 5, 0x49]))); });
+    const store = postgresStore({ ...target, host: "127.0.0.1", port, tls: false, queryTimeoutMs: 50 });
+    cleanups.push(() => store.close());
+    expect(await code(store.get("a"))).toBe("BYOB_UNREACHABLE");
+  });
+
+  it("can be closed twice, and does not start watching afterwards", async () => {
+    const store = open(database());
+    await store.close();
+    await store.close();
+    expect(() => store.watch(() => {})).toThrow(ByobError);
   });
 });

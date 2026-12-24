@@ -197,4 +197,10 @@ describe("convexStore", () => {
     expect(deployment.calls.length).toBe(calls);
     await Promise.all([a.loop.stop(), b.loop.stop()]);
   });
+
+  it("reports an answer cut off halfway as BYOB_UNREACHABLE", async () => {
+    const { deployment, store } = open();
+    deployment.failNext(new Response(new ReadableStream({ start(controller) { controller.error(new TypeError("terminated")); } })));
+    expect(await code(store.get("a"))).toBe("BYOB_UNREACHABLE");
+  });
 });

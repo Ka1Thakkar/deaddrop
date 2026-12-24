@@ -52,4 +52,29 @@ describe("webdavStore", () => {
     await closed.close();
     expect(await code(webdavStore({ url: closed.url, username: "a", password: "b" }).get("x"))).toBe("BYOB_UNREACHABLE");
   });
+
+  const answering = (respond: () => Response) =>
+    webdavStore({ url: "https://cloud.example.com/dav/files/alice/byob/", fetch: async () => respond() });
+
+  it("fails a listing whose entries all lie outside its folder, instead of finding nothing", async () => {
+    const listing = (...hrefs: string[]) => () => new Response(
+      `<d:multistatus xmlns:d="DAV:">${hrefs.map((href) => `<d:response><d:href>${href}</d:href></d:response>`).join("")}</d:multistatus>`, { status: 207 });
+    expect(await code(answering(listing("/dav/files/Alice/byob/", "/dav/files/Alice/byob/a.seg")).list(""))).toBe("BYOB_STORAGE");
+    // The folder itself may come back without its slash.
+    expect(await answering(listing("/dav/files/alice/byob")).list("")).toEqual([]);
+  });
+
+  it("reports a body cut off halfway, and a locked file, as BYOB_UNREACHABLE", async () => {
+    const cut = (status: number) => () => new Response(new ReadableStream({ start(controller) { controller.error(new TypeError("terminated")); } }), { status });
+    expect(await code(answering(cut(200)).get("x"))).toBe("BYOB_UNREACHABLE");
+    expect(await code(answering(cut(207)).list(""))).toBe("BYOB_UNREACHABLE");
+    expect(await code(answering(() => new Response("", { status: 423 })).put("x", new Uint8Array([1])))).toBe("BYOB_UNREACHABLE");
+  });
+
+  it("refuses a URL with credentials in it, without repeating them", () => {
+    let message = "";
+    try { webdavStore({ url: "https://me:hunter2@cloud.example.com/dav/" }); } catch (error) { message = String(error); }
+    expect(message).toContain("username and password");
+    expect(message).not.toContain("hunter2");
+  });
 });
