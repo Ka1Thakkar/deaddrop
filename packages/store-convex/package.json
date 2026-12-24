@@ -1,0 +1,16 @@
+{
+  "name": "@byob-sync/store-convex",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "convex": "^1.51.2"
+  },
+  "devDependencies": {
+    "convex-test": "^0.0.76"
+  }
+}
