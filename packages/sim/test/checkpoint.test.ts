@@ -71,6 +71,33 @@ describe("checkpoints and compaction", () => {
     expect(kinds(store)).toEqual({ seg: 0, ckpt: 1 });
   });
 
+  it("keeps a segment whose put failed after landing until all its cells were written again", async () => {
+    const store = memoryStore();
+    let fail = false;
+    const flaky: BlobStore = {
+      ...store,
+      async put(key, bytes) {
+        await store.put(key, bytes);
+        if (fail && key.endsWith(".seg")) throw new Error("connection reset");
+      },
+    };
+    const a = await device(flaky, { maxCellsPerSegment: 4, checkpointEvery: 1, compactAfterMs: 0, clock: { now: () => 5 } });
+    a.database.exec("INSERT INTO notes VALUES ('x', '1'), ('y', '2')");
+    fail = true;
+    await expect(a.engine.flush()).rejects.toThrow("connection reset");
+    fail = false;
+    // This row sorts first, so the next segment has no room for 'y'.
+    a.database.exec("INSERT INTO notes VALUES ('a', '3')");
+    await a.engine.flush();
+    const reader = await device(store);
+    await reader.engine.pull();
+    expect(reader.bodies()).toEqual(["a=3", "x=1", "y=2"]);
+    await a.engine.flush();
+    a.database.exec("UPDATE notes SET body = '4' WHERE id = 'a'");
+    await a.engine.flush();
+    expect(kinds(store).seg).toBe(0);
+  });
+
   it("never deletes without a clock", async () => {
     const store = memoryStore();
     const a = await device(store, { checkpointEvery: 2, compactAfterMs: 0 });
