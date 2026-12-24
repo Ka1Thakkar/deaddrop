@@ -5,7 +5,9 @@
   "type": "module",
   "license": "MIT",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./server": "./src/server.ts",
+    "./convex.config": "./src/component/convex.config.ts"
   },
   "dependencies": {
     "convex": "^1.51.2"

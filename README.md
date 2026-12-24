@@ -12,11 +12,16 @@ Status: early exploration.
 | `@byob-sync/store-folder` | a local or synced folder | the real file system |
 | `@byob-sync/store-s3` | S3-compatible object storage | an in-process fake S3 that checks SigV4 signatures |
 | `@byob-sync/store-webdav` | WebDAV servers | an in-process fake mimicking Nextcloud and Apache quirks |
+| `@byob-sync/store-postgres` | a Postgres database (Node, Electron) | the real `pg` client on PGlite, Postgres compiled to WebAssembly |
+| `@byob-sync/store-convex` | a Convex deployment ([setup](docs/convex.md)) | Convex's mock backend, `convex-test` |
 
 Every adapter must pass the shared [conformance suite](packages/conformance/src/index.ts).
-The S3 and WebDAV adapters have not yet been run against real servers such as
-AWS S3, Cloudflare R2, MinIO or Nextcloud. Postgres and Convex adapters are not
-written yet.
+Apart from the folder adapter, none has been run against a real server yet: not
+AWS S3, Cloudflare R2, MinIO or Nextcloud, nor a networked Postgres or a Convex
+deployment.
+
+The Postgres and Convex adapters also have a `watch`. Passed to `startSyncLoop`,
+it starts a sync as soon as another device writes. The other adapters poll.
 
 ## Research foundations
 
