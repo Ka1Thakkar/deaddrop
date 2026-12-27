@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { lww, type Schema } from "@byob-sync/core";
+import { encodeSegment, lww, type Schema, type SqlValue } from "@byob-sync/core";
 import { restoreDatabase, snapshotDatabase } from "@byob-sync/sim";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
@@ -220,5 +220,38 @@ describe("lww({ preserve: true })", () => {
     restored.at(30, "UPDATE notes SET body = 'draft, continued' WHERE id = 'n'");
     await settle(restored, a, b);
     for (const device of [restored, a, b]) expect(await values(device)).toEqual([]);
+  });
+
+  it("a restored copy's unpublished text does not beat text written after it", async () => {
+    const { store, a, b } = await pair();
+    a.at(10, "UPDATE notes SET body = 'pending', title = 'pending title'");
+    const backup = snapshotDatabase(a.database);
+    b.at(100, "UPDATE notes SET body = 'newest', title = 'newest title'");
+    await settle(b);
+    a.at(110, "INSERT INTO notes VALUES ('other', 't', 'x')");
+    await a.engine.flush();
+    const restored = await openDevice(store, SCHEMA, "", {}, restoreDatabase(backup));
+    restored.at(1000, "");
+    await settle(restored, a, b);
+    for (const device of [restored, a, b]) {
+      expect(device.rows("SELECT title, body FROM notes WHERE id = 'n'")).toEqual([["newest title", "newest"]]);
+      expect(await values(device)).toEqual(["pending"]);
+    }
+  });
+
+  it("a file whose run is not an integer is unreadable, and stops nothing else", async () => {
+    const { store, a, b } = await pair();
+    const site = "f".repeat(32);
+    [1n, 1n << 61n].forEach((hlc, index) => ([null, "x"] as SqlValue[]).forEach((run, offset) => {
+      const file = encodeSegment({ dataset: "policies", site, seq: 1 + index * 2 + offset, cells: [
+        { table: "notes", pk: "n", column: "body", hlc, site, value: "forged" },
+        { table: "notes", pk: "n", column: "body^", hlc, site, value: run },
+      ] });
+      store.files.set(`byob/v1/policies/sites/${site}/seg/${file.name}`, file.bytes);
+    }));
+    a.at(5, "UPDATE notes SET body = 'later'");
+    await a.engine.flush();
+    expect((await b.engine.sync()).pull).toMatchObject({ unreadable: 4, applied: 1 });
+    expect(b.rows("SELECT body FROM notes")).toEqual([["later"]]);
   });
 });

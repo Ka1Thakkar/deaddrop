@@ -26,7 +26,7 @@ describe("deterministic simulation", () => {
   });
 
   // In parts, so that none needs longer than the test timeout on a slow machine.
-  const part = Math.ceil(budget / 4);
+  const part = Math.ceil(budget / 10);
   for (let first = 1; first <= budget; first += part) it(`converges on seeds ${first} to ${Math.min(first + part - 1, budget)} with every fault`, async () => {
     const count = Math.min(part, budget - first + 1);
     const run = await runSeeds(first, count);
@@ -37,7 +37,7 @@ describe("deterministic simulation", () => {
   });
 
   // The harness must be able to fail: each injected bug is caught within the budget.
-  for (const hook of ["ignoreSiteTiebreak", "skipHlcObserve", "markUnreadableApplied", "acceptPlaintext", "compactUncovered", "snapshotClaimsListed", "skipRepair", "pruneUnexplained", "dropParked", "skipConflictPublish"] as const) {
+  for (const hook of ["ignoreSiteTiebreak", "skipHlcObserve", "markUnreadableApplied", "acceptPlaintext", "compactUncovered", "snapshotClaimsListed", "skipRepair", "pruneUnexplained", "dropParked", "skipConflictPublish", "staleOrphans", "settleHidden"] as const) {
     it(`catches the injected bug ${hook}`, async () => {
       const run = await runSeeds(1, Math.min(budget, 2_000), { hooks: { [hook]: true }, stopOnFailure: true });
       expect(run.failures.length).toBeGreaterThan(0);

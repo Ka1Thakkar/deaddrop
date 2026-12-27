@@ -39,7 +39,25 @@ describe("counter()", () => {
     const store = memoryStore();
     const a = await openDevice(store, SCHEMA, DDL);
     expect(() => a.at(1, "INSERT INTO posts VALUES ('p', 't', 1.5)")).toThrow(/integer/);
-    await expect(openDevice(store, SCHEMA, "CREATE TABLE posts (id TEXT PRIMARY KEY, title, likes INTEGER)")).rejects.toMatchObject({ code: "BYOB_SCHEMA" });
+    for (const likes of ["likes INTEGER", "likes INTEGER NOT NULL DEFAULT 1", "likes INTEGER DEFAULT 0"]) {
+      await expect(openDevice(store, SCHEMA, `CREATE TABLE posts (id TEXT PRIMARY KEY, title, ${likes})`)).rejects.toMatchObject({ code: "BYOB_SCHEMA" });
+    }
+  });
+
+  it("counts a value every device's migration fills in once", async () => {
+    const store = memoryStore();
+    const before: Schema = { posts: { pk: "id", columns: { title: lww() } } };
+    const a = await openDevice(store, before, "CREATE TABLE posts (id TEXT PRIMARY KEY, title)");
+    const b = await openDevice(store, before, "CREATE TABLE posts (id TEXT PRIMARY KEY, title)");
+    a.at(1, "INSERT INTO posts VALUES ('p', 't')");
+    await settle(a, b);
+    const migration = "ALTER TABLE posts ADD COLUMN likes INTEGER NOT NULL DEFAULT 0; UPDATE posts SET likes = 3";
+    await a.upgrade(SCHEMA, migration);
+    await b.upgrade(SCHEMA, migration);
+    a.at(5, "UPDATE posts SET likes = likes + 1");
+    b.at(6, "UPDATE posts SET likes = likes + 1");
+    await settle(a, b);
+    for (const device of [a, b]) expect(device.rows("SELECT likes FROM posts")).toEqual([[5]]);
   });
 
   it("keeps increments made on both sides of a restored backup", async () => {

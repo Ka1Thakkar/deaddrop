@@ -4,9 +4,11 @@
  * the rest into `byob_cells`, keeps the values that lost where the column's
  * policy asks for it, and projects the touched rows into the app tables.
  *
- * A row is in its app table when it is alive and the row it belongs to, if
- * any, is known. A registered column without a cell was unknown to the app
- * that wrote the row, and shows its default.
+ * A live row is added to its app table once the row it belongs to, if any, is
+ * known. A row already there always takes its new values: were it left as it
+ * was, the user would edit, and so replace, text that is no longer current. A
+ * registered column without a cell was unknown to the app that wrote the row,
+ * and shows its default.
  */
 
 import { ByobError } from "./errors.ts";
@@ -14,6 +16,7 @@ import { hlcPhysical } from "./hlc.ts";
 import type { SqlDriver, SqlRow, SqlValue } from "./ports.ts";
 import {
   EXISTS_COLUMN,
+  INCOMING_TABLE_SQL,
   counterSum,
   isContributionTo,
   isVersionOf,
@@ -165,7 +168,7 @@ export function mergeStatements(schema: Schema, hooks: TestHooks = {}, shapes: T
   if (included.some(([, spec]) => spec.parent)) {
     statements.push(`INSERT OR IGNORE INTO temp.byob_touched (tbl, pk) ${ARRIVED_PARENTS};`);
   }
-  for (const [table, spec] of included) statements.push(...projectTable(table, spec, shapes[table] ?? {}));
+  for (const [table, spec] of included) statements.push(...projectTable(table, spec, shapes[table] ?? {}, hooks));
   return [...statements, ...CAPTURE_ON];
 }
 
@@ -215,7 +218,7 @@ function keepLosers(table: string, column: string, hooks: TestHooks): string[] {
   return statements;
 }
 
-function projectTable(table: string, spec: TableSpec, shapes: Readonly<Record<string, ColumnShape>>): string[] {
+function projectTable(table: string, spec: TableSpec, shapes: Readonly<Record<string, ColumnShape>>, hooks: TestHooks): string[] {
   const t = quoteIdentifier(table);
   const pk = quoteIdentifier(spec.pk);
   const tableText = quoteText(table);
@@ -228,20 +231,28 @@ function projectTable(table: string, spec: TableSpec, shapes: Readonly<Record<st
   // every cell of the table, making a one-cell pull cost the table's size.
   const live = `FROM (${touched}) r
       CROSS JOIN byob_cells e ON e.tbl = ${tableText} AND e.pk = r.pk AND e.col = '${EXISTS_COLUMN}' AND e.value = 1`;
+  const required = Object.keys(spec.columns).filter((column) => shapes[column]?.required);
+  const waits = spec.parent !== undefined || required.length > 0;
+  const notShown = hooks.staleOrphans ? "1" : `NOT EXISTS (SELECT 1 FROM ${t} s WHERE s.${pk} = r.pk)`;
+  if (waits) statements.push(`DELETE FROM byob_waiting WHERE tbl = ${tableText} AND pk IN (${touched});`);
   if (spec.parent) {
     const parentText = quoteText(spec.parent.table);
     statements.push(
-      `DELETE FROM byob_waiting WHERE tbl = ${tableText} AND pk IN (${touched});`,
       `INSERT INTO byob_waiting (tbl, pk, parent_tbl, parent_pk)
         SELECT ${tableText}, r.pk, ${parentText}, p.value ${live}
         CROSS JOIN byob_cells p ON p.tbl = ${tableText} AND p.pk = r.pk AND p.col = ${quoteText(spec.parent.column)} AND p.value IS NOT NULL
-        WHERE NOT EXISTS (SELECT 1 FROM byob_cells x WHERE x.tbl = ${parentText} AND x.pk = p.value AND x.col = '${EXISTS_COLUMN}');`,
+        WHERE ${notShown} AND NOT EXISTS (SELECT 1 FROM byob_cells x WHERE x.tbl = ${parentText} AND x.pk = p.value AND x.col = '${EXISTS_COLUMN}');`,
     );
+  }
+  if (required.length > 0 && !hooks.settleHidden) {
+    const missing = required.map((column) => `NOT EXISTS (SELECT 1 FROM byob_cells c WHERE c.tbl = ${tableText} AND c.pk = r.pk AND c.col = ${quoteText(column)})`);
+    statements.push(`INSERT OR IGNORE INTO byob_waiting (tbl, pk, parent_tbl, parent_pk)
+      SELECT ${tableText}, r.pk, '', '' ${live} WHERE ${notShown} AND (${missing.join(" OR ")});`);
   }
   // One lookup per column rather than one join: planning a join of many
   // tables costs more than running it, and SQLite allows at most 64.
   const columns = Object.entries(spec.columns);
-  const conditions = spec.parent ? [`NOT EXISTS (SELECT 1 FROM byob_waiting q WHERE q.tbl = ${tableText} AND q.pk = r.pk)`] : [];
+  const conditions = waits ? [`NOT EXISTS (SELECT 1 FROM byob_waiting q WHERE q.tbl = ${tableText} AND q.pk = r.pk)`] : [];
   const values = columns.map(([column, policy]) => {
     if (policy.kind === "counter") return counterSum(table, "r.pk", column);
     const cell = `FROM byob_cells c WHERE c.tbl = ${tableText} AND c.pk = r.pk AND c.col = ${quoteText(column)}`;
@@ -258,23 +269,47 @@ function projectTable(table: string, spec: TableSpec, shapes: Readonly<Record<st
   return statements;
 }
 
-/** Merge the cells staged in `temp.byob_incoming`. Call inside a transaction. */
-export async function mergeIncoming(db: SqlDriver, plan: MergePlan): Promise<void> {
+/**
+ * Merge the cells staged in `temp.byob_incoming`. Call inside a transaction.
+ * Returns the columns whose resolver failed, with the first error of each.
+ */
+export async function mergeIncoming(db: SqlDriver, plan: MergePlan): Promise<ResolverErrors> {
+  const errors = new Map<string, ByobError>();
   const staged = new Set((await db.all("SELECT DISTINCT tbl FROM temp.byob_incoming")).map((row) => String(row["tbl"])));
   await execCaptureOff(db, plan.sqlFor(staged));
   for (const [table, spec] of Object.entries(plan.schema)) {
     for (const [column, policy] of Object.entries(spec.columns)) {
-      if (policy.kind === "custom") await resolveColumn(db, table, spec, column, policy.resolve);
+      if (policy.kind !== "custom") continue;
+      const error = await resolveColumn(db, table, spec, column, policy.resolve);
+      if (error) errors.set(`${table}.${column}`, error);
     }
   }
+  return errors;
 }
 
+export type ResolverErrors = ReadonlyMap<string, ByobError>;
+
 /** Show rows waiting for a parent that is there by now: the app can create one without a merge. Call inside a transaction. */
-export async function releaseWaiting(db: SqlDriver, plan: MergePlan): Promise<void> {
-  await db.exec(`INSERT INTO temp.byob_incoming (tbl, pk, col, hlc, site, value)
-    SELECT c.tbl, c.pk, c.col, c.hlc, c.site, c.value FROM (${ARRIVED_PARENTS}) a
+export async function releaseWaiting(db: SqlDriver, plan: MergePlan): Promise<ResolverErrors> {
+  return projectAgain(db, plan, ARRIVED_PARENTS);
+}
+
+/** After an upgrade, which may have dropped the reason: project every waiting row again. Call inside a transaction. */
+export async function recheckWaiting(db: SqlDriver, plan: MergePlan): Promise<ResolverErrors> {
+  if ((await db.all("SELECT 1 FROM byob_waiting LIMIT 1")).length === 0) return new Map();
+  // The projection clears only the entries of tables that still have a reason to wait.
+  await db.exec(`CREATE TEMP TABLE IF NOT EXISTS byob_rechecked (tbl TEXT NOT NULL, pk NOT NULL);
+    DELETE FROM temp.byob_rechecked;
+    INSERT INTO temp.byob_rechecked SELECT tbl, pk FROM byob_waiting WHERE tbl IN (${Object.keys(plan.schema).map(quoteText).join(", ")});
+    DELETE FROM byob_waiting WHERE (tbl, pk) IN (SELECT tbl, pk FROM temp.byob_rechecked);`);
+  return projectAgain(db, plan, "SELECT tbl, pk FROM temp.byob_rechecked");
+}
+
+async function projectAgain(db: SqlDriver, plan: MergePlan, rows: string): Promise<ResolverErrors> {
+  await db.exec(`${INCOMING_TABLE_SQL} INSERT INTO temp.byob_incoming (tbl, pk, col, hlc, site, value)
+    SELECT c.tbl, c.pk, c.col, c.hlc, c.site, c.value FROM (${rows}) a
     CROSS JOIN byob_cells c ON c.tbl = a.tbl AND c.pk = a.pk AND c.col = '${EXISTS_COLUMN}';`);
-  await mergeIncoming(db, plan);
+  return mergeIncoming(db, plan);
 }
 
 export async function parentsArrived(db: SqlDriver): Promise<boolean> {
@@ -296,9 +331,11 @@ async function execCaptureOff(db: SqlDriver, sql: string): Promise<void> {
  * The SQL merge projects the newest value. Where a `custom` column of a touched
  * row has other live values, let the resolver choose among them all, oldest
  * first, and project its choice. The fixed order makes any pure resolver
- * converge, even one that is neither commutative nor associative.
+ * converge, even one that is neither commutative nor associative. One that
+ * fails must not stop the sync: the newest value then stays, and the first
+ * error is returned.
  */
-async function resolveColumn(db: SqlDriver, table: string, spec: TableSpec, column: string, resolve: Resolver): Promise<void> {
+async function resolveColumn(db: SqlDriver, table: string, spec: TableSpec, column: string, resolve: Resolver): Promise<ByobError | undefined> {
   const rows = await db.all(`SELECT w.pk, w.hlc AS newest_hlc, w.site AS newest_site, w.value AS newest, x.hlc, x.site, x.value
     FROM temp.byob_touched t
     CROSS JOIN byob_cells w ON w.tbl = t.tbl AND w.pk = t.pk AND w.col = ${quoteText(column)}
@@ -306,7 +343,8 @@ async function resolveColumn(db: SqlDriver, table: string, spec: TableSpec, colu
     CROSS JOIN byob_cells x ON x.tbl = t.tbl AND x.pk = t.pk AND ${isVersionOf("x.col", column)}
     WHERE t.tbl = ${quoteText(table)} AND x.value IS NOT NULL AND x.col <> ${versionColumn(column, "r.value", "w.site")}
     ORDER BY t.pk, x.hlc, x.site`);
-  if (rows.length === 0) return;
+  if (rows.length === 0) return undefined;
+  let failure: ByobError | undefined;
   const groups = new Map<string, SqlRow[]>();
   for (const row of rows) {
     const key = `${typeof row["pk"]}:${String(row["pk"])}`;
@@ -320,11 +358,17 @@ async function resolveColumn(db: SqlDriver, table: string, spec: TableSpec, colu
     const first = group[0]!;
     const candidates = group.map((row) => candidate(row["value"]!, row["hlc"], row["site"]));
     if (first["newest"] !== null) candidates.push(candidate(first["newest"]!, first["newest_hlc"], first["newest_site"]));
-    const chosen = candidates.sort((a, b) => compareCandidates(a, b)).map(({ candidate }) => candidate).reduce((a, b) => {
-      const winner = resolve(a, b);
-      if (winner !== a && winner !== b) throw new ByobError("BYOB_RESOLVER", `The resolver of ${table}.${column} must return one of its arguments`);
-      return winner;
-    });
+    const ordered = candidates.sort((a, b) => compareCandidates(a, b)).map(({ candidate }) => candidate);
+    let chosen = ordered.at(-1)!;
+    try {
+      chosen = ordered.reduce((a, b) => {
+        const winner = resolve(a, b);
+        if (winner !== a && winner !== b) throw new Error("it must return one of its arguments");
+        return winner;
+      });
+    } catch (error) {
+      failure ??= new ByobError("BYOB_RESOLVER", `The resolver of ${table}.${column} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
     await db.run("INSERT INTO temp.byob_resolved (pk, hlc, site, value) VALUES (?, ?, ?, ?)",
       [first["pk"]!, first["newest_hlc"]!, first["newest_site"]!, chosen.value]);
   }
@@ -338,6 +382,7 @@ async function resolveColumn(db: SqlDriver, table: string, spec: TableSpec, colu
       WHERE ${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)} = v.pk;`,
     ...CAPTURE_ON,
   ].join("\n"));
+  return failure;
 }
 
 interface Stamped { readonly hlc: bigint; readonly candidate: Candidate }

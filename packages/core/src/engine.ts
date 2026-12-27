@@ -46,7 +46,7 @@ import {
   type TestHooks,
 } from "./schema.ts";
 import { listConflicts, settleConflict, type Conflict } from "./conflicts.ts";
-import { foldSql, mergeIncoming, mergePlan, parentsArrived, releaseWaiting, type MergePlan } from "./merge.ts";
+import { foldSql, mergeIncoming, mergePlan, parentsArrived, recheckWaiting, releaseWaiting, type MergePlan, type ResolverErrors } from "./merge.ts";
 import { encodeCbor } from "./cbor.ts";
 import { MAX_SEGMENT_BYTES, decodeSegment, encodeSegment, parseSegmentName, toHex, type Cell, type FileKind, type Segment } from "./segment.ts";
 
@@ -116,6 +116,12 @@ export interface PullResult {
    * new files late, it can briefly count files compaction deleted.
    */
   readonly vanished: number;
+  /**
+   * The first error (`BYOB_RESOLVER`) of every `custom` column whose resolver
+   * failed in this pull, or in `openSync` before it. Those rows show the newest
+   * value. The other values are kept, for a resolver that can handle them.
+   */
+  readonly resolverErrors?: readonly ByobError[];
   /** Set when this database was found to be a restored or cloned copy and took a new site id. */
   readonly newSiteId?: string;
 }
@@ -173,6 +179,7 @@ export async function openSync(options: SyncOptions): Promise<SyncEngine> {
   if (!DATASET_ID.test(options.dataset)) throw new ByobError("BYOB_DATASET", "Dataset id is invalid");
   const { db, schema } = options;
   let plan: MergePlan | undefined;
+  const resolverErrors = new Map<string, ByobError>();
   await db.transaction(async () => {
     await db.exec(BYOB_TABLES_SQL);
     const [site] = await db.all("SELECT dataset FROM byob_site WHERE id = 1");
@@ -188,13 +195,14 @@ export async function openSync(options: SyncOptions): Promise<SyncEngine> {
     const added = await registerColumns(db, schema);
     await db.exec(INCOMING_TABLE_SQL);
     for (const [table, spec] of Object.entries(schema)) {
-      await db.exec(triggersSql(table, spec));
+      await db.exec(triggersSql(table, spec, shapes[table]));
       await db.exec(backfillSql(table, spec));
       for (const column of added.get(table) ?? []) await db.exec(backfillColumnSql(table, spec, column, shapes[table]![column]!));
     }
-    if (added.size > 0) await mergeParked(db, plan, added);
+    if (added.size > 0) collect(resolverErrors, await mergeParked(db, plan, added));
+    collect(resolverErrors, await recheckWaiting(db, plan));
   });
-  return new SyncEngine(options, plan!);
+  return new SyncEngine(options, plan!, resolverErrors);
 }
 
 /**
@@ -221,7 +229,7 @@ async function registerColumns(db: SqlDriver, schema: Schema): Promise<Map<strin
 }
 
 /** After an upgrade: merge what was parked, and show cells of columns that were registered once before. */
-async function mergeParked(db: SqlDriver, plan: MergePlan, added: ReadonlyMap<string, readonly string[]>): Promise<void> {
+async function mergeParked(db: SqlDriver, plan: MergePlan, added: ReadonlyMap<string, readonly string[]>): Promise<ResolverErrors> {
   await db.exec(`INSERT INTO temp.byob_incoming (tbl, pk, col, hlc, site, value) SELECT tbl, pk, col, hlc, site, value FROM byob_parked;
     DELETE FROM byob_parked;`);
   for (const [table, columns] of added) {
@@ -231,7 +239,11 @@ async function mergeParked(db: SqlDriver, plan: MergePlan, added: ReadonlyMap<st
     }
   }
   const [staged] = await db.all("SELECT count(*) AS n FROM temp.byob_incoming");
-  if (staged!["n"] !== 0n) await mergeIncoming(db, plan);
+  return staged!["n"] === 0n ? new Map() : mergeIncoming(db, plan);
+}
+
+function collect(into: Map<string, ByobError>, errors: ResolverErrors): void {
+  for (const [column, error] of errors) if (!into.has(column)) into.set(column, error);
 }
 
 /** The largest literals SQLite allows as a column default. Anything else, like CURRENT_TIMESTAMP, may differ per device. */
@@ -261,8 +273,8 @@ async function readTableShape(db: SqlDriver, table: string, spec: TableSpec): Pr
     const row = info.find((candidate) => candidate["name"] === column)!;
     const text = String(row["dflt_value"] ?? "NULL").trim();
     const literal = LITERAL_DEFAULT.test(text);
-    if (spec.columns[column]!.kind === "counter" && !/^[+-]?0$/.test(text)) {
-      throw new ByobError("BYOB_SCHEMA", `Counter column ${table}.${column} must be declared DEFAULT 0`);
+    if (spec.columns[column]!.kind === "counter" && (row["not_null"] === 0n || !/^[+-]?0$/.test(text))) {
+      throw new ByobError("BYOB_SCHEMA", `Counter column ${table}.${column} must be declared NOT NULL DEFAULT 0`);
     }
     return [column, { default: literal ? text : "NULL", required: row["not_null"] !== 0n && (!literal || /^null$/i.test(text)) }];
   }));
@@ -273,14 +285,17 @@ export class SyncEngine {
   readonly #root: string;
   readonly #plan: MergePlan;
   readonly #maxBytes: number;
+  /** Not reported yet. */
+  readonly #resolverErrors: Map<string, ByobError>;
   /** The current key id (or "" for plaintext) whose dataset check passed. */
   #checkedFor: string | undefined;
 
   /** Use `openSync`, which prepares the database first. */
-  constructor(options: SyncOptions, plan: MergePlan) {
+  constructor(options: SyncOptions, plan: MergePlan, resolverErrors: ResolverErrors = new Map()) {
     this.#options = options;
     this.#root = datasetRoot(options.dataset);
     this.#plan = plan;
+    this.#resolverErrors = new Map(resolverErrors);
     this.#maxBytes = options.maxSegmentBytes ?? MAX_SEGMENT_BYTES;
   }
 
@@ -365,12 +380,13 @@ export class SyncEngine {
     });
     if (await parentsArrived(db)) {
       await db.transaction(async () => {
-        await db.exec(INCOMING_TABLE_SQL);
-        await releaseWaiting(db, this.#plan);
+        collect(this.#resolverErrors, await releaseWaiting(db, this.#plan));
       });
     }
     counts.vanished = await this.#reconcileApplied(keys, applied);
-    return { result: newSiteId ? { ...counts, newSiteId } : counts, keys };
+    const resolverErrors = [...this.#resolverErrors.values()];
+    this.#resolverErrors.clear();
+    return { result: { ...counts, ...(resolverErrors.length > 0 ? { resolverErrors } : {}), ...(newSiteId ? { newSiteId } : {}) }, keys };
   }
 
   /**
@@ -500,7 +516,7 @@ export class SyncEngine {
           chunk.flatMap((cell) => [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value]),
         );
       }
-      await mergeIncoming(db, this.#plan);
+      collect(this.#resolverErrors, await mergeIncoming(db, this.#plan));
       await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [key]);
       for (const coveredKey of covered) await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [coveredKey]);
     });
@@ -779,7 +795,8 @@ export class SyncEngine {
    * that wrote a value, and the original kept writing under the old id, so
    * move what this copy has not published yet to the new one. What was pending
    * when the backup was made may also have been published by the original: a
-   * counter then counts it twice, which nothing here can tell apart.
+   * counter then counts it twice, which nothing here can tell apart. A value
+   * keeps the time it was written, so it does not beat text written since.
    */
   async #adoptPending(old: string, fresh: string): Promise<void> {
     const { db, schema } = this.#options;
@@ -814,8 +831,7 @@ export class SyncEngine {
             `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${replaced};`,
             `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value) SELECT w.tbl, w.pk, ${name}, ${tickAfter("w.hlc")}, w.site, NULL ${replaced}
               ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, value = NULL WHERE excluded.hlc > byob_cells.hlc;`,
-            `UPDATE byob_cells SET value = CASE WHEN col = ${quoteText(column)} THEN value ELSE (SELECT hlc FROM byob_site WHERE id = 1) END,
-                hlc = (SELECT hlc FROM byob_site WHERE id = 1), site = '${fresh}'
+            `UPDATE byob_cells SET value = CASE WHEN col = ${quoteText(column)} THEN value ELSE hlc END, site = '${fresh}'
               WHERE ${from} AND byob_cells.col IN (${quoteText(column)}, ${quoteText(runColumn(column))}) AND ${pending(quoteText(column))};`,
           );
         }
@@ -990,6 +1006,8 @@ function validateCells(cells: readonly Cell[]): void {
     if (cell.column === EXISTS_COLUMN && cell.value !== 0n && cell.value !== 1n) {
       throw new ByobError("BYOB_FORMAT", "Row-existence cell must be 0 or 1");
     }
+    // It becomes part of a column name.
+    if (cell.column.endsWith("^") && typeof cell.value !== "bigint") throw new ByobError("BYOB_FORMAT", "A run must be an integer");
     if (cell.pk === null || !/^[0-9a-f]{32}$/.test(cell.site) || cell.table.length === 0 || cell.column.length === 0) {
       throw new ByobError("BYOB_FORMAT", "Segment cell is invalid");
     }

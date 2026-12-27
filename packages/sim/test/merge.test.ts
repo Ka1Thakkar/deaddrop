@@ -1,11 +1,15 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { datasetRoot, encodeSegment, openSync, type BlobStore, type Cell, type SqlValue } from "@byob-sync/core";
+import { datasetRoot, encodeSegment, lww, openSync, type BlobStore, type Cell, type Schema, type SqlValue } from "@byob-sync/core";
 import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
-import { SIM_SCHEMA, canonicalRow, foldCells, projectRows, Prng } from "@byob-sync/sim";
+import { canonicalRow, foldCells, projectRows, Prng } from "@byob-sync/sim";
 
 const DATASET = "merge";
+const SCHEMA: Schema = {
+  items: { pk: "id", columns: { a: lww(), b: lww(), c: lww() } },
+  tags: { pk: "id", columns: { name: lww() } },
+};
 const SITES = ["a".repeat(32), "b".repeat(32), "c".repeat(32)];
 
 function memoryStore(): BlobStore & { files: Map<string, Uint8Array> } {
@@ -50,7 +54,7 @@ function writeSegments(store: BlobStore, cells: readonly Cell[], chunk: number):
 async function replica(store: BlobStore, seed: number) {
   const database = new DatabaseSync(":memory:");
   database.exec("CREATE TABLE items (id TEXT PRIMARY KEY, a, b, c); CREATE TABLE tags (id TEXT PRIMARY KEY, name);");
-  const engine = await openSync({ db: nodeSqliteDriver(database), store, schema: SIM_SCHEMA, dataset: DATASET, random: new Prng(seed) });
+  const engine = await openSync({ db: nodeSqliteDriver(database), store, schema: SCHEMA, dataset: DATASET, random: new Prng(seed) });
   return { database, engine };
 }
 
@@ -70,7 +74,7 @@ describe("generated merge SQL", () => {
       await writeSegments(store, cells, chunk);
       const { database, engine } = await replica(store, 1);
       await engine.pull();
-      expect(dump(database)).toEqual(projectRows(SIM_SCHEMA, cells));
+      expect(dump(database)).toEqual(projectRows(SCHEMA, cells).rows);
     }), { numRuns: 300 });
   });
 
@@ -146,7 +150,7 @@ describe("app writes during an apply", () => {
         return result;
       },
     };
-    const reader = await openSync({ db: interleaving, store, schema: SIM_SCHEMA, dataset: DATASET, random: new Prng(4) });
+    const reader = await openSync({ db: interleaving, store, schema: SCHEMA, dataset: DATASET, random: new Prng(4) });
     await reader.pull();
     expect(interleaved).toBe(true);
     await reader.flush();
