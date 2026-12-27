@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,6 +68,17 @@ describe("byob migrate", () => {
     expect(await byob(["migrate", from, to, "--dataset", "two"])).toMatchObject({ code: 0 });
     expect(await folderStore(to).list("byob/v1/one")).toEqual([]);
     expect(await byob(["migrate", join(root, "nowhere"), to])).toMatchObject({ code: 1, err: expect.stringContaining("holds no dataset") });
+  });
+
+  it("refuses to copy a place to itself, however it is written", async () => {
+    const old = join(root, "old");
+    await seeded(old);
+    symlinkSync(old, join(root, "link"));
+    for (const to of [`${old}/`, `byob+folder://${old}/`, join(root, "link")]) {
+      expect(await byob(["migrate", old, to])).toMatchObject({ code: 1, out: "", err: expect.stringContaining("same place") });
+    }
+    const env = Object.fromEntries(["FROM", "TO"].flatMap((side) => [[`BYOB_${side}_ACCESS_KEY_ID`, "id"], [`BYOB_${side}_SECRET_ACCESS_KEY`, "secret"]]));
+    expect(await byob(["migrate", "byob+s3://bucket/a", "byob+s3://bucket/a/"], env)).toMatchObject({ code: 1, err: expect.stringContaining("same place") });
   });
 
   it("explains itself when used wrongly", async () => {

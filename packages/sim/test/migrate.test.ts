@@ -1,7 +1,7 @@
 /** Moving a dataset to other storage with `copyDataset`. */
 
 import { describe, expect, it } from "vitest";
-import { changePassphrase, copyDataset, counter, createDataset, listDatasets, lww, unlockWithPassphrase, type BlobStore, type Schema, type SyncOptions } from "@byob-sync/core";
+import { changePassphrase, copyDataset, counter, createDataset, listDatasets, lww, rotateKey, unlockWithPassphrase, type BlobStore, type Schema, type SyncOptions } from "@byob-sync/core";
 import { Prng } from "@byob-sync/sim";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
@@ -123,6 +123,44 @@ describe("copyDataset", () => {
     const other = memoryStore();
     await createDataset({ store: other, dataset, random: new Prng(4), passphrase: "old", kdf });
     await expect(copyDataset({ from, to: other, dataset })).rejects.toMatchObject({ code: "BYOB_KEY_MISMATCH" });
+  });
+
+  it("never replaces the new storage's key files, and reports the ones that differ", async () => {
+    const [from, to] = [memoryStore(), memoryStore()];
+    const { keyring } = await createDataset({ store: from, dataset, random: new Prng(5), passphrase: "old", kdf });
+    const a = await openDevice(from, SCHEMA, DDL, { keyring: keyring! });
+    a.at(1, "INSERT INTO notes VALUES ('n', 'first', 0)");
+    await a.engine.sync();
+    await copyDataset({ from, to, dataset });
+    const key = (id: string) => `byob/v1/${dataset}/keys/${id}.cbor`;
+
+    // Changed in the new storage, whose listing does not show the file yet.
+    await changePassphrase({ store: to, dataset, random: new Prng(6), keyring: keyring!, newPassphrase: "new", kdf });
+    const lagging: BlobStore = { ...to, async list(prefix) { return (await to.list(prefix)).filter((name) => !name.includes("/keys/")); } };
+    expect(await copyDataset({ from, to: lagging, dataset })).toMatchObject({ copied: 0, keptKeyFiles: [key("k1")], keyConflicts: [] });
+    expect(Object.keys((await unlockWithPassphrase(to, dataset, "new")).keys)).toEqual(["k1"]);
+
+    // Rotated in both: what the old storage got since still comes over.
+    const there = await rotateKey({ store: to, dataset, random: new Prng(7), keyring: keyring!, passphrase: "new", kdf });
+    await rotateKey({ store: from, dataset, random: new Prng(8), keyring: keyring!, passphrase: "old", kdf });
+    a.at(2, "INSERT INTO notes VALUES ('late', 'under the first key', 0)");
+    await a.engine.sync();
+    expect(await copyDataset({ from, to, dataset })).toMatchObject({ copied: 1, damaged: [], keptKeyFiles: [key("k1")], keyConflicts: [key("k2")] });
+    const c = await openDevice(to, SCHEMA, DDL, { keyring: there.keyring });
+    expect((await c.engine.sync()).pull.rejected).toBe(0);
+    expect(c.rows("SELECT body FROM notes ORDER BY id")).toEqual([["under the first key"], ["first"]]);
+  });
+
+  it("does not pass for complete without dataset.cbor", async () => {
+    const [from, to] = [memoryStore(), memoryStore()];
+    const a = await openDevice(from, SCHEMA, DDL);
+    a.at(1, "INSERT INTO notes VALUES ('n', 'text', 0)");
+    await a.engine.sync();
+    const marker = `byob/v1/${dataset}/dataset.cbor`;
+    const syncing: BlobStore = { ...from, async get(key) { return key === marker ? undefined : from.get(key); } };
+    expect((await copyDataset({ from: syncing, to, dataset })).damaged).toEqual([marker]);
+    expect((await copyDataset({ from, to, dataset })).damaged).toEqual([]);
+    expect(to.files).toEqual(from.files);
   });
 
   it("loses nothing when devices switch one by one while others still write to the old storage", async () => {
