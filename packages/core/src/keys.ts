@@ -220,7 +220,7 @@ export function parseRecoveryCode(code: string): Uint8Array {
 
 // ---------------------------------------------------------------------------
 
-interface KeyFile {
+export interface KeyFile {
   readonly keyId: string;
   readonly created: number;
   readonly check: Uint8Array;
@@ -267,7 +267,7 @@ function encodeKeyFile(keyId: string, created: number, check: Uint8Array, wraps:
   return encodeCbor({ check, created: BigInt(created), keyId, wraps });
 }
 
-function parseKeyFile(bytes: Uint8Array, keyId: string): KeyFile {
+export function parseKeyFile(bytes: Uint8Array, keyId: string): KeyFile {
   const value = decodeLimited(bytes, "key file");
   if (!isRecord(value)) throw new ByobError("BYOB_FORMAT", "Key file is malformed");
   const { check, created, wraps } = value;

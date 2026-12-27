@@ -15,8 +15,8 @@ To try two devices in one browser, open `/?device=a` and `/?device=b` and choose
 the same folder in both. Add `&private-folder` to both to sync through a folder
 inside the browser instead.
 
-Choose the folder with care: this example keeps to the first one. Moving a
-database to other storage is not supported yet.
+Choose the folder with care: this example keeps to the first one. An app that
+lets people change it must [copy the dataset](../../docs/moving-storage.md) first.
 
 - [`src/worker.ts`](src/worker.ts) opens the database, runs the sync loop, and
   lets only one tab at a time use a database.
