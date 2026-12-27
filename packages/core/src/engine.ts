@@ -52,6 +52,11 @@ import { MAX_SEGMENT_BYTES, decodeSegment, encodeSegment, parseSegmentName, toHe
 
 export interface SyncOptions {
   readonly db: SqlDriver;
+  /**
+   * Where the dataset lives. Keep using the same storage for one database:
+   * pointed at other, empty storage, it writes only what this device wrote,
+   * not what it received from others.
+   */
   readonly store: BlobStore;
   readonly schema: Schema;
   /** Dataset id: every device that should share data uses the same one. */

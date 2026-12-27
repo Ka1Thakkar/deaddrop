@@ -18,6 +18,8 @@ export interface Calls {
   save(id: string, field: NoteField, shown: string, text: string): boolean;
   pin(id: string, pinned: boolean): void;
   remove(id: string): void;
+  /** Bring back a note that another device deleted. */
+  restore(id: string, title: string, body: string): void;
   /** Write a kept version back to its note, or drop it. */
   settle(conflict: Conflict, use: boolean): void;
   syncNow(): void;

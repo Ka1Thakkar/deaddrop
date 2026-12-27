@@ -29,15 +29,24 @@ const db = () => {
 /** One tab at a time: two engines on one database would write as the same device. */
 function lockDevice(name: string): Promise<boolean> {
   return new Promise((resolve) => {
-    void navigator.locks.request(name, { ifAvailable: true }, (lock) => {
-      resolve(lock !== null);
+    // Wait a little: after a reload, the page before may not have let go yet.
+    navigator.locks.request(name, { signal: AbortSignal.timeout(3_000) }, () => {
+      resolve(true);
       // Held until this worker ends.
-      return lock ? new Promise(() => undefined) : undefined;
-    });
+      return new Promise(() => undefined);
+    }).catch(() => resolve(false));
   });
 }
 
-const edited = () => loop?.syncNow();
+let pending: ReturnType<typeof setTimeout> | undefined;
+
+/** Sync soon. Typing saves often, and each sync writes a file, so gather a second of edits. */
+function edited(): void {
+  pending ??= setTimeout(() => {
+    pending = undefined;
+    loop?.syncNow();
+  }, 1_000);
+}
 
 const calls: { [K in keyof Calls]: (...args: Parameters<Calls[K]>) => Promise<ReturnType<Calls[K]>> } = {
   async open(device) {
@@ -96,6 +105,10 @@ const calls: { [K in keyof Calls]: (...args: Parameters<Calls[K]>) => Promise<Re
   },
   async remove(id) {
     await deleteNote(db(), id);
+    edited();
+  },
+  async restore(id, title, body) {
+    await addNote(db(), id, title, body);
     edited();
   },
   async settle(conflict, use) {
