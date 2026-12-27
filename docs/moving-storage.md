@@ -14,14 +14,21 @@ node packages/cli/src/main.ts migrate ~/Dropbox/notes "byob+s3://my-bucket/notes
    devices wrote to the old storage in the meantime. Keep the old storage until
    then.
 
+Until that last copy, do not rotate the encryption key or change the passphrase.
+The new storage keeps its own key files, so a passphrase changed in the old one
+does not carry over: change it again in the new one. If the key was rotated in
+both, devices on the new storage cannot read what was sealed with the old
+storage's new key. The copy reports both cases.
+
 Do not point a device at new, empty storage without copying. It would write only
 what it wrote itself, not what it received from other devices.
 
 ## What to expect
 
 - The old storage is not changed, and devices may keep syncing during the copy.
-- Every file's checksum is checked before it is copied, and the file is read back
-  afterwards. Files that fail are named, and the exit code is 1.
+- Every data file's checksum is checked before it is copied. Key files and
+  `dataset.cbor` have none, so only their structure is checked. Every file
+  written is read back. Files that fail are named, and the exit code is 1.
 - Running it again, also after a failure, copies only what is missing. It may
   copy back old files that a device has since tidied away in the new storage.
   They change nothing and only take up space.

@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { ByobError, parseTarget, type BlobStore } from "@byob-sync/core";
 import { convexStore } from "@byob-sync/store-convex";
@@ -8,6 +9,8 @@ import { webdavStore } from "@byob-sync/store-webdav";
 
 export interface OpenStore {
   readonly store: BlobStore;
+  /** The same for two ways to write the same place. */
+  readonly place: string;
   close(): Promise<void>;
 }
 
@@ -25,36 +28,48 @@ export function openStore(where: string, prefix: string, env: Environment): Open
     if (value === undefined) throw new ByobError("BYOB_AUTH", `Set ${prefix}${name} in the environment`);
     return value;
   };
-  const plain = (store: BlobStore): OpenStore => ({ store, async close() {} });
+  const plain = (store: BlobStore, ...place: string[]): OpenStore => ({ store, place: JSON.stringify(place), async close() {} });
+  const folder = (path: string) => plain(folderStore(path), "folder", realPath(path));
 
   // Two letters or more, so that a Windows drive is not taken for a scheme.
-  if (!/^[a-z][a-z0-9+.-]+:/i.test(where)) return plain(folderStore(resolve(where)));
+  if (!/^[a-z][a-z0-9+.-]+:/i.test(where)) return folder(resolve(where));
   const target = parseTarget(where);
   switch (target.kind) {
     case "folder":
-      return plain(folderStore(target.path));
+      return folder(target.path);
     case "s3": {
       const sessionToken = optional("SESSION_TOKEN");
       return plain(s3Store({
         endpoint: target.endpoint, bucket: target.bucket, region: target.region, prefix: target.prefix,
         credentials: { accessKeyId: required("ACCESS_KEY_ID"), secretAccessKey: required("SECRET_ACCESS_KEY"), ...(sessionToken ? { sessionToken } : {}) },
-      }));
+      }), "s3", new URL(target.endpoint).href, target.bucket, target.prefix);
     }
     case "webdav": {
       const token = optional("TOKEN");
       const username = optional("USERNAME");
-      if (token) return plain(webdavStore({ url: target.url, headers: { authorization: `Bearer ${token}` } }));
+      const place = new URL(target.url).href.replace(/\/+$/, "");
+      if (token) return plain(webdavStore({ url: target.url, headers: { authorization: `Bearer ${token}` } }), "webdav", place);
       // Without either, the server may still let anyone in.
-      return plain(webdavStore({ url: target.url, ...(username ? { username, password: required("PASSWORD") } : {}) }));
+      return plain(webdavStore({ url: target.url, ...(username ? { username, password: required("PASSWORD") } : {}) }), "webdav", place);
     }
     case "postgres": {
       const store = postgresStore({
         host: target.host, port: target.port, database: target.database, tls: target.tls,
         credentials: { user: required("USERNAME"), password: required("PASSWORD") },
       });
-      return { store, close: () => store.close() };
+      const place = JSON.stringify(["postgres", target.host.toLowerCase(), target.port, target.database]);
+      return { store, place, close: () => store.close() };
     }
     case "convex":
-      return plain(convexStore({ url: target.url, syncKey: required("SYNC_KEY") }));
+      return plain(convexStore({ url: target.url, syncKey: required("SYNC_KEY") }), "convex", new URL(target.url).href);
+  }
+}
+
+/** With links followed, and in the case the disk has it. */
+function realPath(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return resolve(path); // Not there yet.
   }
 }

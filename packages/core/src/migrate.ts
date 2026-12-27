@@ -28,6 +28,18 @@ export interface CopyReport {
   readonly damaged: readonly string[];
   /** Files written that the new storage does not return yet. */
   readonly unconfirmed: readonly string[];
+  /**
+   * Key files that hold the same key in both storages, but not the same
+   * passphrase or recovery code. The new storage's own file was kept, so a
+   * passphrase changed in the old storage does not work in the new one.
+   */
+  readonly keptKeyFiles: readonly string[];
+  /**
+   * Key files that hold a different key in each storage: the key was rotated
+   * in both. The new storage's own file was kept. Files sealed with the old
+   * storage's key were copied, but devices that hold the other key reject them.
+   */
+  readonly keyConflicts: readonly string[];
 }
 
 const CONCURRENCY = 4;
@@ -42,9 +54,12 @@ const MAX_PASSES = 5;
  * 2. Copy again once the last device has switched, to bring over what devices
  *    wrote to the old storage in the meantime.
  *
+ * Do not rotate keys or change the passphrase between the two: the new
+ * storage keeps its own key files.
+ *
  * Copying again, also after a failure, only adds what is missing. Refuses with
  * `BYOB_DATASET_EXISTS` when the new storage holds an unrelated dataset of the
- * same name.
+ * same name, or `BYOB_KEY_MISMATCH` when only its key files show that.
  */
 export async function copyDataset(options: CopyDatasetOptions): Promise<CopyReport> {
   const { from, to, dataset } = options;
@@ -55,7 +70,7 @@ export async function copyDataset(options: CopyDatasetOptions): Promise<CopyRepo
   const belongs = (key: string) => siteOf(key) !== undefined || keyIdOf(key) !== undefined;
 
   const first = (await from.list(root)).filter(belongs);
-  const marker = await from.get(markerKey);
+  let marker = await from.get(markerKey);
   if (first.length === 0 && !marker) throw new ByobError("BYOB_DATASET", `There is no dataset ${dataset} in the old storage`);
 
   const existing = new Set((await to.list(root)).filter(belongs));
@@ -70,6 +85,8 @@ export async function copyDataset(options: CopyDatasetOptions): Promise<CopyRepo
   /** Listed, but not there when read: deleted by its device since, or not readable yet. */
   const missing = new Set<string>();
   const unconfirmed = new Map<string, Uint8Array>();
+  const keptKeyFiles: string[] = [];
+  const keyConflicts: string[] = [];
 
   let listed = first;
   for (let pass = 1; ; pass += 1) {
@@ -92,9 +109,13 @@ export async function copyDataset(options: CopyDatasetOptions): Promise<CopyRepo
   }
 
   // Last, so that a copy that was cut short does not look like a dataset.
-  if (marker && !(await to.get(markerKey))) await write(markerKey, marker);
+  if (!(await to.get(markerKey))) {
+    marker ??= await from.get(markerKey);
+    if (marker) await write(markerKey, marker);
+    else missing.add(markerKey);
+  }
   for (const [key, bytes] of unconfirmed) if (await holds(key, bytes)) unconfirmed.delete(key);
-  return { copied, copiedBytes, alreadyThere, damaged: [...damaged, ...missing].sort(), unconfirmed: [...unconfirmed.keys()].sort() };
+  return { copied, copiedBytes, alreadyThere, damaged: [...damaged, ...missing].sort(), unconfirmed: [...unconfirmed.keys()].sort(), keptKeyFiles: keptKeyFiles.sort(), keyConflicts: keyConflicts.sort() };
 
   async function refuseUnrelated(): Promise<void> {
     const info = marker && parseDatasetMarker(marker, dataset);
@@ -108,6 +129,18 @@ export async function copyDataset(options: CopyDatasetOptions): Promise<CopyRepo
     if (theirSites.length > 0 && !theirSites.some((site) => sites.has(site))) {
       throw new ByobError("BYOB_DATASET_EXISTS", `The new storage already has another dataset named ${dataset}`);
     }
+    // A device that wrote to both storages, or a key in both, shows that they are one dataset.
+    if (theirSites.length > 0) return;
+    let conflict: string | undefined;
+    for (const key of first) {
+      const keyId = keyIdOf(key);
+      if (keyId === undefined) continue;
+      const [ours, theirs] = [await from.get(key), await to.get(key)];
+      if (!ours || !theirs || !isKeyFile(keyId, ours) || !isKeyFile(keyId, theirs)) continue;
+      if (isSameKey(keyId, theirs, ours)) return;
+      conflict = key;
+    }
+    if (conflict) throw new ByobError("BYOB_KEY_MISMATCH", `The new storage holds a different key in ${conflict}`);
   }
 
   async function copy(key: string): Promise<void> {
@@ -124,9 +157,13 @@ export async function copyDataset(options: CopyDatasetOptions): Promise<CopyRepo
       damaged.push(key);
       return;
     }
-    if (existing.has(key)) {
+    // A listing may lag. That only costs a write for most files, which never
+    // change, but a key file must not replace a newer one.
+    if (keyId !== undefined || existing.has(key)) {
       const theirs = await to.get(key);
-      if (theirs && (compareBytes(theirs, bytes) === 0 || (keyId !== undefined && isSameKey(key, keyId, theirs, bytes)))) {
+      const same = theirs !== undefined && compareBytes(theirs, bytes) === 0;
+      if (same || (theirs && keyId !== undefined && isKeyFile(keyId, theirs))) {
+        if (!same) (isSameKey(keyId!, theirs, bytes) ? keptKeyFiles : keyConflicts).push(key);
         alreadyThere += 1;
         return;
       }
@@ -169,11 +206,9 @@ function isKeyFile(keyId: string, bytes: Uint8Array): boolean {
   }
 }
 
-/** The new storage's file stays when it holds the same key: its passphrase may have been changed there. */
-function isSameKey(key: string, keyId: string, theirs: Uint8Array, ours: Uint8Array): boolean {
-  if (!isKeyFile(keyId, theirs)) return false;
-  if (compareBytes(parseKeyFile(theirs, keyId).check, parseKeyFile(ours, keyId).check) === 0) return true;
-  throw new ByobError("BYOB_KEY_MISMATCH", `The new storage holds a different key in ${key}`);
+/** Whether two key files hold the same key, whatever passphrase each is under. */
+function isSameKey(keyId: string, a: Uint8Array, b: Uint8Array): boolean {
+  return compareBytes(parseKeyFile(a, keyId).check, parseKeyFile(b, keyId).check) === 0;
 }
 
 /** The datasets that have files in `store`. */

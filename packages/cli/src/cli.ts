@@ -54,10 +54,12 @@ export async function run(args: readonly string[], env: Environment, output: Out
   const open = (where: string, prefix: string) => {
     const next = openStore(where, prefix, env);
     opened.push(next);
-    return next.store;
+    return next;
   };
   try {
-    return await migrate(open(from, "BYOB_FROM_"), open(to, "BYOB_TO_"), values.dataset, output);
+    const [source, target] = [open(from, "BYOB_FROM_"), open(to, "BYOB_TO_")];
+    if (source.place === target.place) throw new ByobError("BYOB_TARGET", "<from> and <to> are the same place");
+    return await migrate(source.store, target.store, values.dataset, output);
   } catch (error) {
     output.err(error instanceof ByobError ? `${error.message} (${error.code})` : String(error));
     return 1;
@@ -77,7 +79,16 @@ async function migrate(from: BlobStore, to: BlobStore, wanted: string | undefine
   if (report.unconfirmed.length > 0) {
     output.err(`The new storage does not show ${files(report.unconfirmed.length)} yet:\n${list(report.unconfirmed)}\nRun this again to check.`);
   }
-  if (report.damaged.length > 0 || report.unconfirmed.length > 0) return 1;
+  if (report.keptKeyFiles.length > 0) {
+    output.err(`The passphrase or recovery code of these keys differs between the two storages:\n${list(report.keptKeyFiles)}\n` +
+      "The new storage kept its own. If you changed the passphrase in the old storage, change it in the new one too.");
+  }
+  if (report.keyConflicts.length > 0) {
+    output.err(`These key files hold a different key in each storage, because the key was rotated in both:\n${list(report.keyConflicts)}\n` +
+      "The new storage kept its own. Everything else was copied, but devices on the new storage cannot\n" +
+      "read what was sealed with the old storage's key. Do not delete the old storage.");
+  }
+  if (report.damaged.length > 0 || report.unconfirmed.length > 0 || report.keyConflicts.length > 0) return 1;
   output.out(NEXT);
   return 0;
 }

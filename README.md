@@ -32,7 +32,8 @@ deployment.
 The Postgres and Convex adapters also have a `watch`. Passed to `startSyncLoop`,
 it starts a sync as soon as another device writes. The other adapters poll.
 
-`byob migrate` copies a dataset from any of these to any other: see
+`byob migrate` copies a dataset from any of these to any other, except storage
+inside a browser, where the app has to call `copyDataset()`: see
 [Moving to other storage](docs/moving-storage.md).
 
 ## SQLite drivers
