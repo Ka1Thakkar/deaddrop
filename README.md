@@ -16,20 +16,37 @@ Devices may run different versions of the app's schema.
 | Package | Target | Tested against |
 | --- | --- | --- |
 | `@byob-sync/store-folder` | a local or synced folder | the real file system |
-| `@byob-sync/store-folder/browser` | a folder picked in the browser (Chromium), or its private file system | fake browser handles on the real file system |
+| `@byob-sync/store-folder/browser` | a folder picked in the browser (Chromium), or its private file system | fake browser handles on the real file system, and Chrome's private file system |
 | `@byob-sync/store-s3` | S3-compatible object storage | an in-process fake S3 that checks SigV4 signatures |
 | `@byob-sync/store-webdav` | WebDAV servers | an in-process fake mimicking Nextcloud and Apache quirks |
 | `@byob-sync/store-postgres` | a Postgres database (Node, Electron) | the real `pg` client on PGlite, Postgres compiled to WebAssembly |
 | `@byob-sync/store-convex` | a Convex deployment ([setup](docs/convex.md)) | Convex's mock backend, `convex-test` |
 
 Every adapter must pass the shared [conformance suite](packages/conformance/src/index.ts).
-The browser folder adapter has not run in a real browser yet. Apart from the
+The browser folder adapter has not been tried on a folder a user picked, only on
+Chrome's private file system, which has the same interface. Apart from the
 folder adapters, none has been run against a real server yet: not AWS S3,
 Cloudflare R2, MinIO or Nextcloud, nor a networked Postgres or a Convex
 deployment.
 
 The Postgres and Convex adapters also have a `watch`. Passed to `startSyncLoop`,
 it starts a sync as soon as another device writes. The other adapters poll.
+
+## SQLite drivers
+
+| Package | SQLite library |
+| --- | --- |
+| `@byob-sync/driver-node-sqlite` | `node:sqlite` |
+| `@byob-sync/driver-wa-sqlite` | [wa-sqlite](https://github.com/rhashimoto/wa-sqlite), in the browser |
+
+Every driver must pass the shared [driver suite](packages/conformance/src/driver.ts).
+Install wa-sqlite from GitHub: the npm package of that name is an old copy that
+its author did not publish.
+
+## Examples
+
+- [`examples/two-dbs`](examples/two-dbs/main.ts): two databases sync through a folder, in Node.
+- [`examples/web`](examples/web/README.md): a notes app in the browser.
 
 ## Research foundations
 

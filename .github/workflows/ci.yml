@@ -16,3 +16,5 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
+      # In the Chrome that the runner image comes with.
+      - run: npm run test:web
