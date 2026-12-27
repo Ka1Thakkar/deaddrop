@@ -48,10 +48,12 @@ does not change the row. To use the losing text, write it to the row first.
 
 Any change to the column counts as a difference: `likes = likes + 1` is +1, and
 `likes = 0` is minus whatever the device showed. The column must be declared
-`DEFAULT 0`, and holds integers only. Contributions of one device beyond 2^53
+`NOT NULL DEFAULT 0`, and holds integers only. Contributions of one device beyond 2^53
 are refused.
 
-If two devices insert the same row, their starting values add up.
+If two devices insert the same row, their starting values add up. A value your
+migration fills in counts once, however many devices run the migration: the
+newest wins.
 
 ## `custom(resolver)`
 
@@ -63,12 +65,23 @@ even if the function is not associative.
 - It must be pure, and every version of the app must ship the same one.
 - NULL never reaches it. A NULL gives way to any other concurrent value.
 - A write by a device that already showed the result replaces it.
+- If it throws, or returns anything else, the newest value is shown, and
+  `resolverErrors` in the result of the pull says so. Syncing goes on.
 
 ## Parents
 
 With `parent`, a row that arrives before the row it points to waits, and shows
 up once that one arrives. Deleting the parent leaves its children in place. Do
 not enforce foreign keys on synced tables.
+
+A row a device already shows does not wait. If it moves to a parent that has not
+arrived, it shows its new values at once, so be ready for a parent id that is
+not there yet. A row whose parent never arrives shows only on devices that
+wrote it or already had it.
+
+If the app inserts a row that is waiting, the two merge like rows inserted on
+two devices. Counters and `custom` columns show the merged value after the next
+pull.
 
 ## Changing the schema
 
@@ -79,8 +92,10 @@ Devices may run different versions of the app.
   and passes it on. After the upgrade it merges it.
 - A row written by an older version shows a new column's default. Only literal
   defaults are used. A row waits if the column is `NOT NULL` without one.
-- Values your migration writes into a new column are synced, unless another
-  device already wrote that column of the row.
+- Values your migration writes into a new column are synced, unless this device
+  has already received a value for that column of the row. They count as written
+  at the time of the upgrade, so they win over a value that arrives later but
+  was written before.
 - **Changing a column's policy** is refused (`BYOB_SCHEMA`), because older
   devices would keep merging it the old way. Add a new column and copy.
 - **Renaming** a column is the same: add, then copy.
@@ -96,5 +111,7 @@ Devices may run different versions of the app.
   does not list them yet and it writes first, conflicts of that device can be
   missed, its counts can be lost, and a `custom` column can differ between
   devices. Plain `lww` columns are not affected.
+- Text and `custom` values still pending when a backup was made keep the time
+  they were written. Anything newer wins, and `preserve` lists them.
 - Counter changes still pending when a backup was made count twice if the
   original database synced them later.

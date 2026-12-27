@@ -18,7 +18,7 @@
  *   which had seen that value replaced, deleted or resolved it. So a value is
  *   a live conflict exactly while its cell is not NULL.
  * - `c+<site>` (counter): what one site has added in total. The column itself
- *   has no cell.
+ *   has no cell. `c+000…0` is what a migration filled in, on whichever device.
  *
  * To every other device, and to the storage format, these are ordinary LWW cells.
  */
@@ -48,7 +48,7 @@ export interface CounterPolicy {
 /**
  * An integer that concurrent changes add up in. Change it with ordinary SQL:
  * `likes = likes + 1` counts as +1, and `likes = 0` as minus whatever it was.
- * The column must be declared `DEFAULT 0`.
+ * The column must be declared `NOT NULL DEFAULT 0`.
  */
 export function counter(): CounterPolicy {
   return { kind: "counter" };
@@ -67,6 +67,7 @@ export interface Candidate {
  * Picks the winner of two concurrent values by returning one of them. It must
  * be pure: every device runs it, on the same values in the same order, and
  * must reach the same answer. Every version of the app must ship the same one.
+ * If it throws, the newest value is shown: see `PullResult.resolverErrors`.
  */
 export type Resolver = (a: Candidate, b: Candidate) => Candidate;
 
@@ -88,7 +89,8 @@ export interface TableSpec {
   readonly columns: Readonly<Record<string, ColumnPolicy>>;
   /**
    * The `lww` column holding the id of a row in another registered table. A row
-   * that arrives before the row it points to waits until that one arrives.
+   * that arrives before the row it points to waits until that one arrives,
+   * unless this device already shows it.
    * Deleting the parent does not touch its children.
    */
   readonly parent?: { readonly table: string; readonly column: string };
@@ -115,6 +117,10 @@ export interface TestHooks {
   readonly dropParked?: boolean;
   /** Never publish a losing value this site wrote before its next value replaces it. */
   readonly skipConflictPublish?: boolean;
+  /** Leave a visible row as it was while its new parent has not arrived. */
+  readonly staleOrphans?: boolean;
+  /** Treat a row hidden for a missing required column as one the user saw. */
+  readonly settleHidden?: boolean;
 }
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -179,6 +185,9 @@ export function tickAfter(hlcExpr: string): string {
 export function runOf(run: string, version: string, column: string): string {
   return `${run}.tbl = ${version}.tbl AND ${run}.pk = ${version}.pk AND ${run}.col = ${quoteText(runColumn(column))} AND ${run}.hlc = ${version}.hlc AND ${run}.site = ${version}.site`;
 }
+
+/** The site part of the contribution a migration makes: every device fills in the same one. */
+const MIGRATED = "0".repeat(32);
 
 /** The largest contribution counted: far from where integer sums would overflow. */
 const MAX_CONTRIBUTION = 2 ** 53;
@@ -296,7 +305,10 @@ CREATE TABLE IF NOT EXISTS byob_parked (
   value,
   PRIMARY KEY (tbl, pk, col, site)
 ) WITHOUT ROWID;
--- Live rows not in the app table because the row they belong to has not arrived.
+-- Live rows this device has not shown: the row they belong to has not arrived,
+-- or, with an empty parent_tbl, a required column has no value. If the app
+-- inserts such a row itself, columns whose policy combines values still have to
+-- take in the rest: the row then names itself as parent until the next pull.
 CREATE TABLE IF NOT EXISTS byob_waiting (
   tbl TEXT NOT NULL,
   pk NOT NULL,
@@ -394,14 +406,25 @@ function keepUnseen(table: string, pkExpr: string, column: string, condition: st
   ];
 }
 
-/** Capture one column's new value; `condition` says whether it changed. */
-function captureColumn(table: string, pkExpr: string, column: string, policy: ColumnPolicy, statement: "insert" | "update"): string[] {
+/**
+ * Capture one column's new value; `condition` says whether it changed.
+ * `canWait`: rows of this table can be in `byob_waiting`. Inserting over one is
+ * a concurrent insert: the user was not shown what is there.
+ */
+function captureColumn(table: string, pkExpr: string, column: string, policy: ColumnPolicy, statement: "insert" | "update", canWait: boolean): string[] {
   const condition = statement === "update" ? changed(column) : "1";
   const name = quoteIdentifier(column);
+  const waits = (which = "") => (canWait ? `EXISTS (SELECT 1 FROM byob_waiting q WHERE q.tbl = ${quoteText(table)} AND q.pk = ${pkExpr}${which})` : "0");
+  const insertedHere = ` AND q.parent_tbl = ${quoteText(table)} AND q.parent_pk = ${pkExpr}`;
+  const hidden = `(${waits()} AND NOT ${waits(insertedHere)})`;
   if (policy.kind === "counter") {
     const own = `${quoteText(`${column}+`)} || site_id`;
     // A row inserted again after a deletion starts from the value inserted, not on top of the old count.
-    const delta = statement === "update" ? `NEW.${name} - OLD.${name}` : `NEW.${name} - ${counterSum(table, pkExpr, column)}`;
+    // One inserted over a hidden row adds to it, and replaces only what was inserted here.
+    const replaced = `CASE WHEN ${hidden} THEN 0
+      WHEN ${waits()} THEN coalesce((SELECT k.value FROM byob_cells k WHERE k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND k.col = ${own}), 0)
+      ELSE ${counterSum(table, pkExpr, column)} END`;
+    const delta = `NEW.${name} - ${statement === "update" ? `OLD.${name}` : canWait ? replaced : counterSum(table, pkExpr, column)}`;
     return [
       `SELECT RAISE(ABORT, 'byob-sync: a counter column must hold an integer') WHERE typeof(NEW.${name}) <> 'integer';`,
       `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
@@ -423,14 +446,18 @@ function captureColumn(table: string, pkExpr: string, column: string, policy: Co
   const run = quoteText(runColumn(column));
   // An insert starts a new run. INSERT OR REPLACE fires only the insert
   // trigger, so a row that was in the app table was seen and replaced.
-  const visible = `(EXISTS (SELECT 1 FROM byob_cells v WHERE v.tbl = ${quoteText(table)} AND v.pk = ${pkExpr} AND v.col = '${EXISTS_COLUMN}' AND v.value = 1)
-    AND NOT EXISTS (SELECT 1 FROM byob_waiting v WHERE v.tbl = ${quoteText(table)} AND v.pk = ${pkExpr}))`;
-  const seen = statement === "update" ? condition : policy.kind === "custom" ? "1" : visible;
+  const visible = `(EXISTS (SELECT 1 FROM byob_cells v WHERE v.tbl = ${quoteText(table)} AND v.pk = ${pkExpr} AND v.col = '${EXISTS_COLUMN}' AND v.value = 1) AND NOT ${hidden})`;
   const continues = statement === "update" ? "byob_cells.site = excluded.site" : "0";
+  // Whether the user had seen the current value, and the other live ones. A
+  // custom column shows the resolver's choice only once the row stops waiting.
+  const custom = policy.kind === "custom";
+  const seen = statement === "update" ? `w.site <> ${ME} AND ${condition}` : custom ? `(w.site = ${ME} OR NOT ${waits()})` : visible;
+  const seenOthers = custom ? `${condition} AND NOT ${waits()}` : `value IS ${current} AND ${statement === "update" ? condition : visible}`;
+  const unseen = custom ? (canWait ? `NOT ${seen}` : undefined) : `NOT ${visible}`;
   return [
-    ...(statement === "insert" && policy.kind !== "custom" ? keepUnseen(table, pkExpr, column, `NOT ${visible}`) : []),
-    supersede(table, pkExpr, column, statement === "update" ? `w.site <> ${ME} AND ${seen}` : seen),
-    ...settleVersions(table, pkExpr, column, policy.kind === "custom" ? seen : `value IS ${current} AND ${seen}`),
+    ...(statement === "insert" && unseen ? keepUnseen(table, pkExpr, column, unseen) : []),
+    supersede(table, pkExpr, column, seen),
+    ...settleVersions(table, pkExpr, column, seenOthers),
     `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
       SELECT ${quoteText(table)}, ${pkExpr}, ${run}, hlc, site_id, hlc FROM byob_site WHERE id = 1 AND ${condition}
       ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site,
@@ -438,6 +465,13 @@ function captureColumn(table: string, pkExpr: string, column: string, policy: Co
     markDirty(table, pkExpr, runColumn(column), condition),
     ...write,
   ];
+}
+
+/** The app inserted a row that may have been waiting. See `byob_waiting`. */
+function nowShown(table: string, spec: TableSpec, pkExpr: string): string {
+  const row = `WHERE tbl = ${quoteText(table)} AND pk = ${pkExpr}`;
+  const combines = Object.values(spec.columns).some((policy) => policy.kind === "custom" || policy.kind === "counter");
+  return combines ? `UPDATE byob_waiting SET parent_tbl = tbl, parent_pk = pk ${row};` : `DELETE FROM byob_waiting ${row};`;
 }
 
 function changed(column: string): string {
@@ -450,7 +484,8 @@ function triggerNames(table: string): readonly string[] {
 }
 
 /** Drop and recreate the capture triggers so they always match the registration. */
-export function triggersSql(table: string, spec: TableSpec): string {
+export function triggersSql(table: string, spec: TableSpec, shapes: Readonly<Record<string, ColumnShape>> = {}): string {
+  const canWait = spec.parent !== undefined || Object.values(shapes).some((shape) => shape.required);
   const t = quoteIdentifier(table);
   const pk = quoteIdentifier(spec.pk);
   const columns = Object.entries(spec.columns);
@@ -458,15 +493,16 @@ export function triggersSql(table: string, spec: TableSpec): string {
   const newPk = `NEW.${pk}`;
   const insertBody = [
     STAMP_SQL,
-    ...columns.flatMap(([column, policy]) => captureColumn(table, newPk, column, policy, "insert")),
+    ...columns.flatMap(([column, policy]) => captureColumn(table, newPk, column, policy, "insert", canWait)),
     // Last: the columns above look at whether the row existed before.
     upsertCell(table, newPk, EXISTS_COLUMN, "1"),
     markDirty(table, newPk, EXISTS_COLUMN),
+    ...(canWait ? [nowShown(table, spec, newPk)] : []),
   ];
   const updateBody = [
     `SELECT RAISE(ABORT, 'byob-sync: the primary key of a synced row cannot change') WHERE OLD.${pk} IS NOT NEW.${pk};`,
     STAMP_SQL,
-    ...columns.flatMap(([column, policy]) => captureColumn(table, newPk, column, policy, "update")),
+    ...columns.flatMap(([column, policy]) => captureColumn(table, newPk, column, policy, "update", canWait)),
   ];
   const deleteBody = [
     STAMP_SQL,
@@ -555,5 +591,9 @@ export function backfillColumnSql(table: string, spec: TableSpec, column: string
     ? ["byob_cells", "byob_parked"].map((source) => `NOT EXISTS (SELECT 1 FROM ${source} c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)} AND ${isContributionTo("c.col", column)})`).join(" AND ")
     : noCell(table, spec, column);
   const missing = `${absent}${shape.required ? "" : ` AND ${value} IS NOT (${shape.default})`}`;
-  return [stampIfAny(table, missing), ...stampInitial(table, spec, initialCells(table, column, policy), missing)].join("\n");
+  // Every device's migration fills in the same count, so all of them write one
+  // shared contribution, and the newest wins instead of all adding up.
+  const cells = initialCells(table, column, policy)
+    .map((cell) => (policy.kind === "counter" ? { ...cell, col: quoteText(`${column}+${MIGRATED}`) } : cell));
+  return [stampIfAny(table, missing), ...stampInitial(table, spec, cells, missing)].join("\n");
 }

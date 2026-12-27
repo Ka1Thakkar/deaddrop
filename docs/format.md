@@ -207,7 +207,9 @@ know the policy, and to every file, they are cells like any other:
 |---|---|---|
 | `c^` | preserve, custom | the run the cell `c` belongs to, an integer; same stamp as `c` |
 | `c!<run>.<site>` | preserve, custom | the newest value of that run that lost to another run, with the stamp it was written with; or null |
-| `c+<site>` | counter | the total that site has added, an integer. A counter has no cell `c` |
+| `c+<site>` | counter | the total that site has added, an integer. A counter has no cell `c`. `<site>` is 32 zeros for what a migration filled in |
+
+A reader treats a file with a `…^` cell that is not an integer as invalid.
 
 A **run** is a series of values one site wrote, each replacing its own previous
 one, and is named by the `hlc` of its first. A row inserted again starts a new
@@ -220,7 +222,8 @@ Every reader derives `c!…` cells itself when it sees one run lose to another.
 The site that published the losing value also writes the cell, because its next
 value replaces the old one in its own checkpoints. A `c!…` cell that is not
 null is a conflict, unless it names the run `c` belongs to. A custom column
-shows the resolver's choice among `c` and those cells, oldest first.
+shows the resolver's choice among `c` and those cells, oldest first, or the
+newest of them if the resolver fails.
 
 A cell's stamp is `(hlc, site)`. `hlc` packs `(physicalMs << 16) | counter`.
 The winner for a key is the cell with the greatest stamp, compared by `hlc`,
@@ -230,10 +233,12 @@ total, so every replica picks the same winner from any set of segments in any
 order, any number of times.
 
 A row appears in the app table when its existence cell is `1` and the row it
-belongs to, if its table declares a parent, has an existence cell. Whoever
+belongs to, if its table declares a parent, has an existence cell. A row already
+in the table stays, with its new values, even if its new parent is unknown. Whoever
 writes an existence cell of `1` writes every column it knows in the same
 segment, so a registered column without a cell was unknown to that writer: the
-row shows the column's default.
+row shows the column's default, or is held back if the column is required and
+has none.
 
 A reader does not know the policy of a table or column it does not register, so
 it must not merge those cells. It keeps the greatest per
@@ -314,7 +319,7 @@ last-writer-wins columns do not depend on it (see checkpoint reading above), but
 counters and conflicts tell writers apart by site, and do (see the limits in
 [merge policies](merge-policies.md)). It runs before a pull merges anything, and
 moves the counter changes and values the copy had not published yet to the new
-site id. A site reserves a seq in a committed transaction **before** it writes
+site id. Values keep their `hlc`. A site reserves a seq in a committed transaction **before** it writes
 the segment, so a crash can never make it reuse a seq.
 
 ## Lost files

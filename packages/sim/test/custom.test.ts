@@ -55,15 +55,39 @@ describe("custom(resolver)", () => {
     }
   });
 
-  it("fails the sync, keeping what was there, when the resolver returns something else", async () => {
+  it("keeps syncing with the newest value, and reports it, when the resolver throws or returns something else", async () => {
+    const copies = ((a: object) => ({ ...a })) as unknown as Resolver;
+    const throws: Resolver = () => { throw new TypeError("boom"); };
+    for (const [resolver, message] of [[copies, /must return one of its arguments/], [throws, /boom/]] as const) {
+      const store = memoryStore();
+      const broken = schemaWith(resolver);
+      const a = await openDevice(store, broken, DDL);
+      const b = await openDevice(store, broken, DDL);
+      a.at(20, "INSERT INTO daily VALUES ('mon', 'x', 0)");
+      b.at(10, "INSERT INTO daily VALUES ('mon', 'y', 0)");
+      await a.engine.sync();
+      const { pull, flush } = await b.engine.sync();
+      expect(pull.resolverErrors).toMatchObject([{ code: "BYOB_RESOLVER", message: expect.stringMatching(message) }]);
+      expect(flush.cells).toBeGreaterThan(0);
+      await settle(a, b);
+      for (const device of [a, b]) expect(device.rows("SELECT quote FROM daily")).toEqual([["x"]]);
+      expect((await b.engine.pull()).resolverErrors).toBeUndefined();
+    }
+  });
+
+  it("reports a resolver that failed while an upgrade merged what was parked", async () => {
     const store = memoryStore();
-    const broken = schemaWith(((a: object) => ({ ...a })) as unknown as Resolver);
-    const a = await openDevice(store, broken, DDL);
-    const b = await openDevice(store, broken, DDL);
-    a.at(20, "INSERT INTO daily VALUES ('mon', 'x', 0)");
-    b.at(10, "INSERT INTO daily VALUES ('mon', 'y', 0)");
-    await a.engine.sync();
-    await expect(b.engine.sync()).rejects.toMatchObject({ code: "BYOB_RESOLVER" });
-    expect(b.rows("SELECT quote FROM daily")).toEqual([["y"]]);
+    const throws = schemaWith(() => { throw new TypeError("boom"); });
+    const without: Schema = { daily: { pk: "day", columns: { seen: lww() } } };
+    const devices = [await openDevice(store, throws, DDL), await openDevice(store, throws, DDL)];
+    devices[0]!.at(20, "INSERT INTO daily VALUES ('mon', 'x', 0)");
+    devices[1]!.at(10, "INSERT INTO daily VALUES ('mon', 'y', 0)");
+    for (const device of devices) await device.engine.flush();
+    const old = await openDevice(store, without, "CREATE TABLE daily (day TEXT PRIMARY KEY, seen)");
+    await old.engine.pull();
+    await old.upgrade(throws, "ALTER TABLE daily ADD COLUMN quote");
+    expect(old.rows("SELECT quote FROM daily")).toEqual([["x"]]);
+    expect((await old.engine.pull()).resolverErrors).toHaveLength(1);
+    expect((await old.engine.pull()).resolverErrors).toBeUndefined();
   });
 });

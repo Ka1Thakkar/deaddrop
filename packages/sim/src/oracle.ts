@@ -132,18 +132,24 @@ export function expectedConflicts(schema: Schema, cells: readonly Cell[]): strin
 
 /**
  * Project cells into app rows. A row exists when its existence cell is 1 and
- * the row it belongs to, if any, is known. A column no cell was written for
- * has its default. Returns canonical row strings per table, sorted.
+ * every `required` column has a cell. A column no cell was written for has its
+ * default. Returns canonical row strings per table, sorted.
+ *
+ * A row whose parent is unknown is in `orphans` instead: a device shows it if
+ * it wrote the row or already showed it, and otherwise waits for the parent.
  */
-export function projectRows(schema: Schema, cells: readonly Cell[], defaults: Readonly<Record<string, SqlValue>> = {}): Record<string, string[]> {
+export function projectRows(schema: Schema, cells: readonly Cell[], defaults: Readonly<Record<string, SqlValue>> = {}, required: readonly string[] = []): { rows: Record<string, string[]>; orphans: Record<string, string[]> } {
   const winners = foldCells(cells);
   const versions = new Map(foldVersions(schema, cells).map((entry) => [cellKey(entry), entry]));
   const result: Record<string, string[]> = {};
+  const orphans: Record<string, string[]> = {};
   for (const [table, spec] of Object.entries(schema)) {
     const rows: string[] = [];
+    const waiting: string[] = [];
     for (const { pk } of [...winners.values()].filter((cell) => cell.table === table && cell.column === EXISTS_COLUMN && cell.value === 1n)) {
       const parent = spec.parent && winners.get(cellKey({ table, pk, column: spec.parent.column }))?.value;
-      if (spec.parent && parent != null && !winners.has(cellKey({ table: spec.parent.table, pk: parent, column: EXISTS_COLUMN }))) continue;
+      const orphan = spec.parent && parent != null && !winners.has(cellKey({ table: spec.parent.table, pk: parent, column: EXISTS_COLUMN }));
+      if (Object.keys(spec.columns).some((column) => required.includes(`${table}.${column}`) && !winners.has(cellKey({ table, pk, column })))) continue;
       const values = Object.entries(spec.columns).map(([column, policy]): SqlValue => {
         const key = cellKey({ table, pk, column });
         if (policy.kind === "counter") {
@@ -158,11 +164,12 @@ export function projectRows(schema: Schema, cells: readonly Cell[], defaults: Re
           .map((cell) => ({ value: cell.value, writtenAt: hlcPhysical(cell.hlc), site: cell.site }));
         return choices.reduce((a, b) => policy.resolve(a, b)).value;
       });
-      rows.push(canonicalRow([pk, ...values]));
+      (orphan ? waiting : rows).push(canonicalRow([pk, ...values]));
     }
     result[table] = rows.sort();
+    orphans[table] = waiting.sort();
   }
-  return result;
+  return { rows: result, orphans };
 }
 
 export function canonicalValue(value: SqlValue): string {

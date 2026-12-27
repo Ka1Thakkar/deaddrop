@@ -40,7 +40,9 @@
  * 8. Mixed app versions: some devices start on an older schema that lacks a
  *    table and several columns, sync for a while, and upgrade mid-run or only
  *    at the end. Every device must match the oracle under the schema it has,
- *    and all of them under the newer one once upgraded.
+ *    and all of them under the newer one once upgraded. The newer app requires
+ *    a column the older one does not write, so some rows stay hidden, and it
+ *    inserts over them. Some rows name a parent that arrives late, or never.
  * 9. Nothing written is silently lost: every text put in a `preserve` column is
  *    the current value, or listed as a conflict on every device, or was
  *    replaced, deleted or resolved by a device that was showing it.
@@ -85,7 +87,8 @@ import { restoreDatabase, snapshotDatabase, type DatabaseSnapshot } from "./snap
 
 export const SIM_SCHEMA: Schema = {
   items: { pk: "id", columns: { a: lww(), b: lww(), c: lww() } },
-  tags: { pk: "id", columns: { name: lww() } },
+  // `label` is here from the start: a row the new version cannot show for want of a `kind` then holds text.
+  tags: { pk: "id", columns: { name: lww(), label: lww({ preserve: true }) } },
 };
 
 /** What a newer version of the app registers. */
@@ -101,14 +104,15 @@ export const SIM_SCHEMA_NEXT: Schema = {
       pick: custom((a, b) => (typeof a.value === "number" ? b : a)),
     },
   },
-  tags: SIM_SCHEMA["tags"]!,
+  tags: { pk: "id", columns: { ...SIM_SCHEMA["tags"]!.columns, kind: lww(), vote: custom((a, b) => (typeof a.value === "number" ? b : a)) } },
   notes: { pk: "id", columns: { item: lww(), text: lww({ preserve: true }) }, parent: { table: "items", column: "item" } },
 };
 const DEFAULTS = { "items.d": "dflt" };
+const REQUIRED = ["tags.kind"];
 
 const TABLE_SQL = `
 CREATE TABLE items (id TEXT PRIMARY KEY, a, b, c, local_note TEXT);
-CREATE TABLE tags (id TEXT PRIMARY KEY, name);
+CREATE TABLE tags (id TEXT PRIMARY KEY, name, label);
 `;
 const MIGRATION_SQL = `
 ALTER TABLE items ADD COLUMN d DEFAULT 'dflt';
@@ -116,6 +120,10 @@ ALTER TABLE items ADD COLUMN body;
 ALTER TABLE items ADD COLUMN likes INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE items ADD COLUMN pick;
 CREATE TABLE notes (id TEXT PRIMARY KEY, item, text);
+CREATE TABLE tags_next (id TEXT PRIMARY KEY, name, kind NOT NULL, label, vote);
+INSERT INTO tags_next (id, name, label, kind) SELECT id, name, label, 'migrated' FROM tags;
+DROP TABLE tags;
+ALTER TABLE tags_next RENAME TO tags;
 `;
 const DATASET = "sim";
 const KEYS = ["k0", "k1", "k2", "k3", "k4"];
@@ -350,9 +358,10 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     if (!settled) throw new InvariantViolation("devices did not reach a fixpoint");
   }
 
-  /** Every text in a `preserve` column this device shows its user, as a value or as a conflict. */
+  /** Every text in a `preserve` column this device shows its user, as a value or as a conflict, or will once the row stops waiting. */
   async function shownTexts(device: Device): Promise<Set<SqlValue>> {
-    const current = readAll(device.database, "SELECT body AS v FROM items UNION ALL SELECT text FROM notes").map((row) => row["v"]!);
+    const current = readAll(device.database, `SELECT body AS v FROM items UNION ALL SELECT text FROM notes UNION ALL SELECT label FROM tags
+      UNION ALL SELECT c.value FROM byob_waiting w JOIN byob_cells c ON c.tbl = w.tbl AND c.pk = w.pk AND c.col IN ('text', 'label')`).map((row) => row["v"]!);
     return new Set([...current, ...(await device.engine.conflicts()).map((conflict) => conflict.value)]);
   }
 
@@ -469,8 +478,10 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       if (column === "likes") return ((before?.["likes"] as bigint | undefined) ?? 0n) + BigInt(rng.int(-3, 5));
       if (column === "item") {
         const items = readAll(database, "SELECT id FROM items ORDER BY id");
+        if (rng.chance(0.15)) return rng.pick([...KEYS, "nowhere"]);
         return items.length > 0 && rng.chance(0.8) ? rng.pick(items)["id"]! : null;
       }
+      if (column === "kind") return `kind-${rng.int(0, 3)}`;
       return randomValue();
     };
     const values = (chosen: readonly string[]) => { replaces(chosen); return chosen.map(valueFor); };
@@ -615,10 +626,12 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
 
     for (const witness of witnesses) {
       if (witness.lost) continue;
-      // A restored copy moves counter changes it had not published to its new site id.
-      if (witness.cell.column.includes("+") && !devices.some((device) => siteOf(device) === witness.cell.site)) continue;
+      // A restored copy moves what it had not published to its new site id: counter changes
+      // to another cell, and values with their time, so only that can be compared.
+      const moved = !devices.some((device) => siteOf(device) === witness.cell.site);
+      if (moved && witness.cell.column.includes("+")) continue;
       const winner = winners.get(cellKey(witness.cell));
-      if (!winner || compareStamps(winner, witness.cell) < 0) {
+      if (!winner || (moved ? winner.hlc < witness.cell.hlc : compareStamps(winner, witness.cell) < 0)) {
         throw new InvariantViolation(
           `edit lost: ${witness.device} step ${witness.step} ${cellKey(witness.cell).replaceAll("\u0000", "/")}`);
       }
@@ -627,7 +640,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     const losers = (schema: Schema, from: readonly Cell[]) => foldVersions(schema, from)
       .flatMap((entry) => entry.losers.map((cell) => `${cellKey(entry)}\u0000${cell.hlc}\u0000${cell.site}\u0000${canonicalValue(cell.value)}`)).sort();
     const expected = new Map([...new Set(devices.map((device) => device.schema))].map((schema) => [schema, {
-      rows: projectRows(comparable(schema), cells, DEFAULTS),
+      ...projectRows(comparable(schema), cells, DEFAULTS, REQUIRED),
       // Lost versions are compared below: a device may also hold ones that no longer matter.
       cells: [...winners.values()].filter((cell) => isRegistered(schema, cell) && !cell.column.includes("!")).map(canonicalCell).sort(),
       losers: losers(schema, cells),
@@ -635,7 +648,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     }]));
 
     for (const device of devices) {
-      const { rows: expectedRows, cells: expectedCells, losers: expectedLosers, conflicts: expectedList } = expected.get(device.schema)!;
+      const { rows: expectedRows, orphans, cells: expectedCells, losers: expectedLosers, conflicts: expectedList } = expected.get(device.schema)!;
       const dirty = device.database.prepare("SELECT count(*) AS n FROM byob_dirty").get() as { n: number };
       if (dirty.n !== 0) throw new InvariantViolation(`${device.name} still has ${dirty.n} pending cells`);
       const held = readAll(device.database, "SELECT tbl, pk, col, hlc, site, value FROM byob_cells").map(toCell);
@@ -657,7 +670,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       for (const [table, spec] of Object.entries(comparable(device.schema))) {
         const columns = [spec.pk, ...Object.keys(spec.columns)].map(quoteIdentifier).join(", ");
         const actual = readAll(device.database, `SELECT ${columns} FROM ${quoteIdentifier(table)}`)
-          .map((row) => canonicalRow(Object.values(row))).sort();
+          .map((row) => canonicalRow(Object.values(row))).filter((row) => !orphans[table]!.includes(row)).sort();
         const expected = expectedRows[table] ?? [];
         if (actual.join("\n") !== expected.join("\n")) {
           throw new InvariantViolation(`${device.name} table ${table} differs from the oracle:\n  got      ${actual.join(" ; ")}\n  expected ${expected.join(" ; ")}`);
