@@ -14,6 +14,8 @@
 import { afterAll, describe, expect, it } from "vitest";
 import type { BlobStore } from "@byob-sync/core";
 
+export { describeSqlDriver, type DriverTarget } from "./driver.ts";
+
 export interface ConformanceTarget {
   readonly store: BlobStore;
   /** Remove anything the suite left behind. */
