@@ -16,11 +16,17 @@ node packages/cli/src/main.ts migrate ~/Dropbox/notes "byob+s3://my-bucket/notes
 
 Until that last copy, do not rotate the encryption key or change the passphrase.
 The new storage keeps its own key files, so a passphrase changed in the old one
-does not carry over: change it again in the new one. If the key was rotated in
-both, devices on the new storage cannot read what was sealed with the old
-storage's new key. The copy reports both cases.
+does not carry over: change it again in the new one. The copy tells you when the
+two differ.
 
-Do not point a device at new, empty storage without copying. It would write only
+If the key was rotated in both, files sealed with the old storage's new key are
+not copied, and are counted. A device that holds that key cannot sync with the
+new storage. Unlock the new storage on it with the new storage's passphrase and
+open its database with that keyring: it then writes its own changes again. Keep
+the old storage until every device has done so.
+
+Do not open or create a dataset in the new storage before the first copy has
+finished. Do not point a device at new, empty storage without copying. It would write only
 what it wrote itself, not what it received from other devices.
 
 ## What to expect

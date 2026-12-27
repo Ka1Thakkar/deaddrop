@@ -103,6 +103,10 @@ export interface CreatedDataset {
 export async function createDataset(options: CreateDatasetOptions): Promise<CreatedDataset> {
   const { store, dataset, random } = options;
   if (await store.get(datasetMarkerKey(dataset))) throw new ByobError("BYOB_DATASET_EXISTS", `Dataset ${dataset} already exists`);
+  // Not for key files alone: creating a dataset may have stopped after writing one.
+  if ((await store.list(`${datasetRoot(dataset)}/sites/`)).length > 0) {
+    throw new ByobError("BYOB_DATASET_EXISTS", `Dataset ${dataset} has files but no dataset.cbor yet: a copy or a sync has not finished`);
+  }
   if (options.passphrase === undefined) {
     await store.put(datasetMarkerKey(dataset), datasetMarkerBytes(dataset, { encrypted: false }));
     return {};

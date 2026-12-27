@@ -9,7 +9,7 @@ import { webdavStore } from "@byob-sync/store-webdav";
 
 export interface OpenStore {
   readonly store: BlobStore;
-  /** The same for two ways to write the same place. */
+  /** The same for two ways to write the same place. May hold credentials: never show it. */
   readonly place: string;
   close(): Promise<void>;
 }
@@ -22,7 +22,12 @@ export type Environment = Readonly<Record<string, string | undefined>>;
  * `prefix`, so they end up in no shell history or process list.
  */
 export function openStore(where: string, prefix: string, env: Environment): OpenStore {
-  const optional = (name: string) => env[prefix + name] || undefined;
+  const optional = (name: string) => {
+    const value = env[prefix + name] || undefined;
+    // Such as a pasted line break. An HTTP client would refuse it, and print it.
+    if (value !== undefined && /\p{Cc}/u.test(value)) throw new ByobError("BYOB_AUTH", `${prefix}${name} contains a line break or another control character`);
+    return value;
+  };
   const required = (name: string) => {
     const value = optional(name);
     if (value === undefined) throw new ByobError("BYOB_AUTH", `Set ${prefix}${name} in the environment`);
@@ -47,10 +52,12 @@ export function openStore(where: string, prefix: string, env: Environment): Open
     case "webdav": {
       const token = optional("TOKEN");
       const username = optional("USERNAME");
+      // Some servers show each account its own files at the same URL.
+      const account = token ?? username ?? "";
       const place = new URL(target.url).href.replace(/\/+$/, "");
-      if (token) return plain(webdavStore({ url: target.url, headers: { authorization: `Bearer ${token}` } }), "webdav", place);
+      if (token) return plain(webdavStore({ url: target.url, headers: { authorization: `Bearer ${token}` } }), "webdav", place, account);
       // Without either, the server may still let anyone in.
-      return plain(webdavStore({ url: target.url, ...(username ? { username, password: required("PASSWORD") } : {}) }), "webdav", place);
+      return plain(webdavStore({ url: target.url, ...(username ? { username, password: required("PASSWORD") } : {}) }), "webdav", place, account);
     }
     case "postgres": {
       const store = postgresStore({
