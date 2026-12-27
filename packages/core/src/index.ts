@@ -66,5 +66,6 @@ export {
   type RotateKeyOptions,
 } from "./keys.ts";
 export { validateTarget, type TargetReport, type ValidateTargetOptions } from "./validate.ts";
+export { copyDataset, listDatasets, type CopyDatasetOptions, type CopyReport } from "./migrate.ts";
 export { formatTarget, parseTarget, type Target } from "./target.ts";
 export { startSyncLoop, type SyncLoop, type SyncLoopOptions } from "./loop.ts";

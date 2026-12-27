@@ -22,6 +22,7 @@
 import { validateKeyring, type Keyring } from "./crypto.ts";
 import { checkKeyring, datasetMarkerBytes, datasetMarkerKey, datasetRoot, parseDatasetMarker } from "./keys.ts";
 import { ByobError, type ByobErrorCode } from "./errors.ts";
+import { forEachLimit, parseKey, type ParsedKey } from "./files.ts";
 import type { BlobStore, Clock, Random, SqlDriver, SqlRow, SqlValue } from "./ports.ts";
 import {
   BYOB_TABLES_SQL,
@@ -48,14 +49,14 @@ import {
 import { listConflicts, settleConflict, type Conflict } from "./conflicts.ts";
 import { foldSql, mergeIncoming, mergePlan, parentsArrived, recheckWaiting, releaseWaiting, type MergePlan, type ResolverErrors } from "./merge.ts";
 import { encodeCbor } from "./cbor.ts";
-import { MAX_SEGMENT_BYTES, decodeSegment, encodeSegment, parseSegmentName, toHex, type Cell, type FileKind, type Segment } from "./segment.ts";
+import { MAX_SEGMENT_BYTES, decodeSegment, encodeSegment, toHex, type Cell, type Segment } from "./segment.ts";
 
 export interface SyncOptions {
   readonly db: SqlDriver;
   /**
-   * Where the dataset lives. Keep using the same storage for one database:
-   * pointed at other, empty storage, it writes only what this device wrote,
-   * not what it received from others.
+   * Where the dataset lives. Before opening a database with other storage,
+   * copy the dataset there with `copyDataset`: into empty storage a device
+   * writes only what it wrote itself, not what it received from others.
    */
   readonly store: BlobStore;
   readonly schema: Schema;
@@ -981,24 +982,6 @@ export class SyncEngine {
 
 }
 
-interface ParsedKey {
-  readonly key: string;
-  readonly site: string;
-  readonly name: string;
-  readonly seq: number;
-  readonly kind: FileKind;
-}
-
-/** `sites/<site>/<kind>/<name>.<kind>` for seg, ckpt or snap; anything else is ignored. */
-function parseKey(sitesPrefix: string, key: string): ParsedKey | undefined {
-  if (!key.startsWith(sitesPrefix)) return undefined;
-  const parts = key.slice(sitesPrefix.length).split("/");
-  if (parts.length !== 3 || !/^[0-9a-f]{32}$/.test(parts[0]!)) return undefined;
-  const parsed = parseSegmentName(parts[2]!);
-  if (!parsed || parts[1] !== parsed.kind) return undefined;
-  return { key, site: parts[0]!, name: parts[2]!, seq: parsed.seq, kind: parsed.kind };
-}
-
 function toCell(row: SqlRow): Cell {
   return {
     table: String(row["tbl"]),
@@ -1071,17 +1054,6 @@ function queueTransactions(db: SqlDriver): SqlDriver {
     run: (sql, params) => db.run(sql, params),
     transaction: (fn) => queue(() => db.transaction(fn)),
   };
-}
-
-/** Run `fn` on every item with at most `limit` running at once; rethrow the first failure after all settle. */
-async function forEachLimit<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
-  let next = 0;
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) await fn(items[next++]!);
-  });
-  const results = await Promise.allSettled(workers);
-  const failure = results.find((result) => result.status === "rejected");
-  if (failure) throw failure.reason;
 }
 
 /** Split cells ordered by (table, pk, column) into rows. */
