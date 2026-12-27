@@ -2,8 +2,7 @@ import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promise
 import { dirname, join, relative, sep } from "node:path";
 import { randomBytes } from "node:crypto";
 import type { BlobStore } from "@byob-sync/core";
-
-const TEMP_PREFIX = ".byob-tmp-";
+import { TEMP_PREFIX, isTemporary, pathParts } from "./keys.ts";
 
 /**
  * `BlobStore` over a plain directory: a local folder, or one that Dropbox,
@@ -13,12 +12,7 @@ const TEMP_PREFIX = ".byob-tmp-";
  * verify every segment anyway.
  */
 export function folderStore(root: string): BlobStore {
-  const pathOf = (key: string) => {
-    if (key.split("/").some((part) => part === "" || part === "." || part === "..")) {
-      throw new Error(`byob-sync: invalid storage key ${JSON.stringify(key)}`);
-    }
-    return join(root, ...key.split("/"));
-  };
+  const pathOf = (key: string) => join(root, ...pathParts(key));
   return {
     async put(key, bytes) {
       const path = pathOf(key);
@@ -45,7 +39,7 @@ export function folderStore(root: string): BlobStore {
         throw error;
       }
       return entries
-        .filter((entry) => entry.isFile() && !entry.name.startsWith(TEMP_PREFIX))
+        .filter((entry) => entry.isFile() && !isTemporary(entry.name))
         .map((entry) => relative(root, join(entry.parentPath, entry.name)).split(sep).join("/"));
     },
     async delete(key) {
