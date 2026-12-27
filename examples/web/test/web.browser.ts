@@ -117,11 +117,76 @@ describe("the web example", () => {
     expect(await a.locator("#conflicts pre").count()).toBe(0);
   });
 
+  it("offers to keep a note that another device deleted while the user was typing", async () => {
+    const [a, b] = [await openApp("a"), await openApp("b")];
+    await addNote(a, "Shared", "first");
+    await expect.poll(() => texts(b), { timeout: 20_000 }).toEqual(["first"]);
+    await b.getByLabel("Text").evaluate((field) => { (field as HTMLTextAreaElement).value = "typing"; });
+    await a.getByRole("button", { name: "Delete" }).click();
+    await b.getByText("Another device deleted this note").waitFor();
+    await b.getByLabel("Text").fill("typing more");
+    await b.getByRole("button", { name: "Keep the note" }).click();
+    await expect.poll(() => texts(a), { timeout: 20_000 }).toEqual(["typing more"]);
+    expect(await texts(b)).toEqual(["typing more"]);
+    expect(await b.getByText("Another device deleted this note").count()).toBe(0);
+    // The user's own Delete asks nothing, even with unsaved text.
+    await b.getByLabel("Text").evaluate((field) => { (field as HTMLTextAreaElement).value = "never mind"; });
+    await b.getByRole("button", { name: "Delete" }).click();
+    await expect.poll(() => b.locator("article").count()).toBe(0);
+  });
+
+  it("saves steady typing, keeps it when another device deletes the note, and warns before losing any", async () => {
+    const [a, b] = [await openApp("a"), await openApp("b")];
+    await addNote(a, "Shared", "first");
+    await expect.poll(() => texts(b), { timeout: 20_000 }).toEqual(["first"]);
+    const sentence = " and a whole further sentence, typed steadily while the note is deleted elsewhere, for longer than a poll";
+    await b.getByLabel("Text").focus();
+    await b.keyboard.press("End");
+    const typing = b.keyboard.type(sentence, { delay: 70 });
+    await b.waitForTimeout(2_000);
+    await a.getByRole("button", { name: "Delete" }).click();
+    await typing;
+    // Wherever the deletion landed, all that was typed into the note is on screen: kept, or waiting for an answer.
+    await expect.poll(async () => {
+      const shown = [...await texts(b), ...await b.locator("#conflicts pre").allTextContents()];
+      return shown.some((text) => text.startsWith("first and a whole"));
+    }, { timeout: 20_000 }).toBe(true);
+
+    const page = await openApp("c");
+    await synced(page);
+    await expect.poll(() => page.locator("article").count()).toBe(0);
+    await addNote(page, "Typed", "start");
+    await page.waitForTimeout(500);
+    await page.getByLabel("Text").focus();
+    await page.keyboard.press("End");
+    await page.keyboard.type(" steadily typed", { delay: 70 });
+    let warnings = 0;
+    page.on("dialog", (dialog) => { warnings += 1; void dialog.accept(); });
+    await page.reload();
+    const [after] = await texts(page).then(async (now) => (now.length > 0 ? now : (await page.locator("article").waitFor(), texts(page))));
+    // At most the last 300 ms are unsaved, and only after a warning.
+    expect(after!.startsWith("start steadily")).toBe(true);
+    if (after !== "start steadily typed") expect(warnings).toBe(1);
+    await page.getByLabel("Text").evaluate((field) => { (field as HTMLTextAreaElement).value = "unsaved"; });
+    const before = warnings;
+    await page.reload();
+    expect(warnings).toBe(before + 1);
+  });
+
   it("refuses a second tab of the same device", async () => {
     await openApp("a");
     const second = await context.newPage();
     await second.goto(`${base}?device=a&private-folder`);
     await second.locator("#status").getByText("already open in another tab").waitFor();
+  });
+
+  it("opens once the page before it lets go, as after a reload", async () => {
+    const first = await openApp("a", "");
+    const second = await context.newPage();
+    await second.goto(`${base}?device=a`);
+    await second.waitForTimeout(500);
+    await first.close();
+    await second.locator("#add:enabled").waitFor();
   });
 
   it("shares its files with a Node app, both ways", async () => {

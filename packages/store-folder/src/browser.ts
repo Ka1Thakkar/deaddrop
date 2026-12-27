@@ -24,17 +24,27 @@ export interface FileHandle {
  * `BYOB_AUTH`.
  */
 export function browserFolderStore(root: DirectoryHandle): BlobStore {
+  /**
+   * `undefined` when the entry is not there. But a picked folder that is gone
+   * as a whole, such as an unplugged drive, is a failure: reported as missing
+   * entries, it would look as if every file had vanished.
+   */
+  async function unlessMissing<T>(pending: Promise<T>): Promise<T | undefined> {
+    try {
+      return await pending;
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+      for await (const entry of root.entries()) { void entry; break; }
+      return undefined;
+    }
+  }
+
   /** The folder at `parts`, or `undefined` if there is none. */
   async function find(parts: readonly string[]): Promise<DirectoryHandle | undefined> {
     let directory = root;
     for (const part of parts) {
       const next = await unlessMissing(directory.getDirectoryHandle(part));
-      if (!next) {
-        // A picked folder that is gone, such as an unplugged drive, is a
-        // failure. Reported as empty, it would look as if every file vanished.
-        for await (const entry of root.entries()) { void entry; break; }
-        return undefined;
-      }
+      if (!next) return undefined;
       directory = next;
     }
     return directory;
@@ -106,14 +116,9 @@ function nameOf(error: unknown): string {
   return typeof error === "object" && error !== null ? String((error as { name?: unknown }).name) : "";
 }
 
-/** `undefined` when the entry is not there, or a file stands where a folder should. */
-async function unlessMissing<T>(pending: Promise<T>): Promise<T | undefined> {
-  try {
-    return await pending;
-  } catch (error) {
-    if (nameOf(error) === "NotFoundError" || nameOf(error) === "TypeMismatchError") return undefined;
-    throw error;
-  }
+/** The entry is not there, or a file stands where a folder should. */
+function isMissing(error: unknown): boolean {
+  return nameOf(error) === "NotFoundError" || nameOf(error) === "TypeMismatchError";
 }
 
 /** Worth retrying: the folder is away, or another program holds or changed the file. */

@@ -30,8 +30,9 @@ export async function listNotes(db: SqlDriver): Promise<Note[]> {
   return rows.map((row: SqlRow) => ({ id: String(row["id"]), title: String(row["title"]), body: String(row["body"]), pinned: row["pinned"] !== 0n }));
 }
 
-export async function addNote(db: SqlDriver, id: string): Promise<void> {
-  await db.run("INSERT INTO notes (id) VALUES (?)", [id]);
+/** Also brings back a deleted note, when given its old id. */
+export async function addNote(db: SqlDriver, id: string, title = "", body = ""): Promise<void> {
+  await db.run("INSERT INTO notes (id, title, body) VALUES (?, ?, ?)", [id, title, body]);
 }
 
 /**

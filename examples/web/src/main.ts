@@ -72,6 +72,8 @@ class Field {
   #shown: string;
   /** What another device wrote while the user was typing. */
   #theirs: string | undefined;
+  /** Another device deleted the note while the user was typing. */
+  #deleted = false;
   #saving: Promise<void> = Promise.resolve();
   #timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -82,14 +84,27 @@ class Field {
     this.#shown = note[field];
     input.value = note[field];
     input.addEventListener("input", () => {
-      clearTimeout(this.#timer);
-      this.#timer = setTimeout(() => this.#save(), 300);
+      // Not restarted by the next key, so that steady typing is saved too.
+      this.#timer ??= setTimeout(() => this.save(), 300);
     });
-    input.addEventListener("change", () => this.#save());
+    input.addEventListener("change", () => this.save());
   }
 
   get elements(): HTMLElement[] {
     return [this.#input, this.#notice];
+  }
+
+  get text(): string {
+    return this.#input.value;
+  }
+
+  /** Whether closing the page now would lose something typed here. */
+  get unsaved(): boolean {
+    return this.#input.value !== this.#shown;
+  }
+
+  setDeleted(deleted: boolean): void {
+    this.#deleted = deleted;
   }
 
   /** The database holds `text` now. */
@@ -106,12 +121,12 @@ class Field {
     }
     this.#theirs = text;
     const message = document.createElement("p");
-    message.textContent = `Another device changed this to: ${text || "(empty)"}`;
+    message.textContent = `Your text is not saved yet. Another device changed this to: ${text || "(empty)"}`;
     const mine = document.createElement("button");
     mine.textContent = "Keep mine";
     mine.addEventListener("click", () => {
       this.#take(text);
-      this.#save();
+      this.save();
     });
     const theirs = document.createElement("button");
     theirs.textContent = "Use theirs";
@@ -130,11 +145,12 @@ class Field {
     this.#notice.replaceChildren();
   }
 
-  #save(): void {
+  save(): void {
     clearTimeout(this.#timer);
+    this.#timer = undefined;
     this.#saving = this.#saving.then(() => attempt(async () => {
       const text = this.#input.value;
-      if (this.#theirs !== undefined || text === this.#shown) return;
+      if (this.#deleted || this.#theirs !== undefined || text === this.#shown) return;
       if (await call("save", this.#id, this.#field, this.#shown, text)) this.#shown = text;
       else await render();
     }));
@@ -145,6 +161,8 @@ interface Card {
   readonly root: HTMLElement;
   readonly fields: Readonly<Record<NoteField, Field>>;
   readonly pinned: HTMLInputElement;
+  /** Says that another device deleted the note. */
+  readonly deleted: HTMLElement;
 }
 
 const cards = new Map<string, Card>();
@@ -167,9 +185,39 @@ function createCard(note: Note): Card {
   label.append(pinned, " Pinned");
   const row = document.createElement("div");
   row.className = "row";
-  row.append(label, button("Delete", () => call("remove", note.id)));
-  root.append(...fields.title.elements, ...fields.body.elements, row);
-  return { root, fields, pinned };
+  row.append(label, button("Delete", () => {
+    // Before the answer: whatever is unsaved here goes with the note.
+    dropCard(note.id);
+    return call("remove", note.id);
+  }));
+  const deleted = document.createElement("div");
+  root.append(deleted, ...fields.title.elements, ...fields.body.elements, row);
+  return { root, fields, pinned, deleted };
+}
+
+function dropCard(id: string): void {
+  cards.get(id)?.root.remove();
+  cards.delete(id);
+}
+
+/** Another device deleted a note that holds unsaved text here: let the user decide. */
+function offerRestore(id: string, { fields, deleted }: Card): void {
+  if (deleted.hasChildNodes()) return;
+  fields.title.setDeleted(true);
+  fields.body.setDeleted(true);
+  const message = document.createElement("p");
+  message.textContent = "Another device deleted this note while you were writing. Your text is not saved.";
+  deleted.className = "kept";
+  deleted.append(message, button("Keep the note", () => call("restore", id, fields.title.text, fields.body.text)), " ",
+    button("Delete it", async () => dropCard(id)));
+}
+
+/** The note exists, perhaps again: brought back here or on another device. */
+function clearDeleted({ fields, deleted }: Card): void {
+  deleted.className = "";
+  deleted.replaceChildren();
+  fields.title.setDeleted(false);
+  fields.body.setDeleted(false);
 }
 
 function keptVersion(conflict: Conflict): HTMLElement {
@@ -195,8 +243,8 @@ function show(view: View): void {
   const present = new Set(view.notes.map((note) => note.id));
   for (const [id, card] of cards) {
     if (present.has(id)) continue;
-    card.root.remove();
-    cards.delete(id);
+    if (card.fields.title.unsaved || card.fields.body.unsaved) offerRestore(id, card);
+    else dropCard(id);
   }
   view.notes.forEach((note, index) => {
     let card = cards.get(note.id);
@@ -204,6 +252,7 @@ function show(view: View): void {
       card = createCard(note);
       cards.set(note.id, card);
     }
+    clearDeleted(card);
     card.fields.title.update(note.title);
     card.fields.body.update(note.body);
     card.pinned.checked = note.pinned;
@@ -230,9 +279,20 @@ async function connect(folder: FileSystemDirectoryHandle): Promise<void> {
   await call("connect", folder);
   reconnect.hidden = true;
   syncNow.hidden = false;
-  chooseFolder.textContent = "Change folder";
+  // A database stays with its folder: a new one would get only the notes this
+  // device wrote, not those it received from others.
+  chooseFolder.hidden = true;
   await render();
 }
+
+const allFields = () => [...cards.values()].flatMap((card) => Object.values(card.fields));
+
+addEventListener("beforeunload", (event) => {
+  if (allFields().some((field) => field.unsaved)) event.preventDefault();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") for (const field of allFields()) field.save();
+});
 
 async function start(): Promise<void> {
   await call("open", device);
@@ -254,7 +314,6 @@ async function start(): Promise<void> {
     say("Notes are saved in this browser. Syncing through a folder needs Chrome or Edge.");
     return;
   }
-  chooseFolder.hidden = false;
   chooseFolder.addEventListener("click", () => void attempt(async () => {
     const folder = await pickFolder(device);
     if (folder) await connect(folder);
@@ -264,6 +323,7 @@ async function start(): Promise<void> {
   }));
   const saved = await savedFolder(device);
   if (!saved) {
+    chooseFolder.hidden = false;
     say("Saved in this browser only. Choose a folder to sync, such as one in Dropbox or iCloud Drive.");
     return;
   }

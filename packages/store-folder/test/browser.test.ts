@@ -7,7 +7,7 @@ import { describeBlobStore } from "@byob-sync/conformance";
 import { lww, openSync, type BlobStore } from "@byob-sync/core";
 import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
 import { folderStore } from "@byob-sync/store-folder";
-import { browserFolderStore } from "@byob-sync/store-folder/browser";
+import { browserFolderStore, type DirectoryHandle } from "@byob-sync/store-folder/browser";
 import { directoryHandle, type Faults } from "./fake-handles.ts";
 
 const fresh = () => mkdtempSync(join(tmpdir(), "byob-browser-folder-"));
@@ -69,6 +69,30 @@ describe("browserFolderStore", () => {
     for (const call of [store.put("p/a", bytes), store.get("p/a"), store.list("p/"), store.delete("p/a")]) {
       await expect(call).rejects.toMatchObject({ code: "BYOB_UNREACHABLE" });
     }
+  });
+
+  it("fails when the folder goes away in the middle of a listing", async () => {
+    const root = fresh();
+    const store = browserFolderStore(directoryHandle(root));
+    await store.put("p/a.seg", bytes);
+    await store.put("p/b/c.seg", bytes);
+    const whole = directoryHandle(root);
+    const vanishing: DirectoryHandle = {
+      ...whole,
+      async getDirectoryHandle(name, options) {
+        const directory = await whole.getDirectoryHandle(name, options);
+        return {
+          ...directory,
+          async *entries() {
+            for await (const entry of directory.entries()) {
+              yield entry;
+              rmSync(root, { recursive: true, force: true });
+            }
+          },
+        };
+      },
+    };
+    await expect(browserFolderStore(vanishing).list("p/")).rejects.toMatchObject({ code: "BYOB_UNREACHABLE" });
   });
 
   it("syncs a web app and a Node app through one folder", async () => {
