@@ -216,6 +216,13 @@ export function decodeSegment(
   return segment;
 }
 
+/** The id of the key a segment is sealed with, or `undefined` for plaintext. Verify the bytes first. */
+export function sealingKeyId(bytes: Uint8Array): string | undefined {
+  const body = decodeCbor(bytes.subarray(HEADER_LENGTH, bytes.length - HASH_LENGTH));
+  const keyId = isRecord(body) ? body["keyId"] : undefined;
+  return typeof keyId === "string" ? keyId : undefined;
+}
+
 /** Checkpoints, and only checkpoints, carry `covers`; snapshots, and only snapshots, carry `frontier`. */
 function checkExtras(kind: FileKind, covers: unknown, frontier: unknown, code: "BYOB_FORMAT" | "BYOB_INVARIANT"): void {
   if ((kind === "ckpt") !== (covers !== undefined) || (kind === "snap") !== (frontier !== undefined)) {

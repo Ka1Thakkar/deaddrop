@@ -85,8 +85,9 @@ async function migrate(from: BlobStore, to: BlobStore, wanted: string | undefine
   }
   if (report.keyConflicts.length > 0) {
     output.err(`These key files hold a different key in each storage, because the key was rotated in both:\n${list(report.keyConflicts)}\n` +
-      "The new storage kept its own. Everything else was copied, but devices on the new storage cannot\n" +
-      "read what was sealed with the old storage's key. Do not delete the old storage.");
+      `The new storage kept its own. ${files(report.lockedOut.length)} sealed with the old storage's key were not copied.\n` +
+      "On every device that used the old storage since, unlock the new storage with its passphrase and sync:\n" +
+      "the device then writes its changes there again. Keep the old storage until all have done so.");
   }
   if (report.damaged.length > 0 || report.unconfirmed.length > 0 || report.keyConflicts.length > 0) return 1;
   output.out(NEXT);

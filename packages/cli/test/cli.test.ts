@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { run } from "@byob-sync/cli";
+import { openStore } from "../src/open.ts";
 import { lww, openSync, type BlobStore } from "@byob-sync/core";
 import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
 import { folderStore } from "@byob-sync/store-folder";
@@ -60,10 +61,24 @@ describe("byob migrate", () => {
     }
   });
 
+  it("tells two accounts at one WebDAV address apart", () => {
+    const place = (username: string) => openStore("byob+webdav+https://cloud.example.com/remote.php/webdav/byob/", "X_", { X_USERNAME: username, X_PASSWORD: "p" }).place;
+    expect(place("alice")).toBe(place("alice"));
+    expect(place("alice")).not.toBe(place("bob"));
+  });
+
+  it("names a credential with a line break in it, without showing it", async () => {
+    const result = await byob(["migrate", "byob+webdav+https://cloud.example.com/byob/", join(root, "new")], { BYOB_FROM_TOKEN: "first\nsecond" });
+    expect(result).toMatchObject({ code: 1, err: expect.stringContaining("BYOB_FROM_TOKEN") });
+    expect(result.err).not.toMatch(/first|second/);
+  });
+
   it("asks which dataset when there are several, and says when there is none", async () => {
     await seeded(join(root, "old"), "one");
     await seeded(join(root, "old"), "two");
     const [from, to] = [join(root, "old"), join(root, "new")];
+    mkdirSync(join(from, "byob/v1/gone"), { recursive: true });
+    writeFileSync(join(from, "byob/v1/gone/.DS_Store"), "x");
     expect(await byob(["migrate", from, to])).toMatchObject({ code: 1, err: expect.stringContaining("--dataset: one, two") });
     expect(await byob(["migrate", from, to, "--dataset", "two"])).toMatchObject({ code: 0 });
     expect(await folderStore(to).list("byob/v1/one")).toEqual([]);

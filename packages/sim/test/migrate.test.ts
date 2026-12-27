@@ -140,15 +140,54 @@ describe("copyDataset", () => {
     expect(await copyDataset({ from, to: lagging, dataset })).toMatchObject({ copied: 0, keptKeyFiles: [key("k1")], keyConflicts: [] });
     expect(Object.keys((await unlockWithPassphrase(to, dataset, "new")).keys)).toEqual(["k1"]);
 
-    // Rotated in both: what the old storage got since still comes over.
+    // Rotated in both: what the old storage got under a shared key still comes over.
     const there = await rotateKey({ store: to, dataset, random: new Prng(7), keyring: keyring!, passphrase: "new", kdf });
-    await rotateKey({ store: from, dataset, random: new Prng(8), keyring: keyring!, passphrase: "old", kdf });
+    const here = await rotateKey({ store: from, dataset, random: new Prng(8), keyring: keyring!, passphrase: "old", kdf });
     a.at(2, "INSERT INTO notes VALUES ('late', 'under the first key', 0)");
     await a.engine.sync();
-    expect(await copyDataset({ from, to, dataset })).toMatchObject({ copied: 1, damaged: [], keptKeyFiles: [key("k1")], keyConflicts: [key("k2")] });
+    const b = await openDevice(from, SCHEMA, DDL, { keyring: here.keyring });
+    await b.engine.sync();
+    b.at(3, "INSERT INTO notes VALUES ('other', 'under the lost key', 0)");
+    await b.engine.sync();
+    const report = await copyDataset({ from, to, dataset });
+    expect(report).toMatchObject({ copied: 1, damaged: [], keptKeyFiles: [key("k1")], keyConflicts: [key("k2")] });
+    expect(report.lockedOut).toHaveLength(1);
     const c = await openDevice(to, SCHEMA, DDL, { keyring: there.keyring });
     expect((await c.engine.sync()).pull.rejected).toBe(0);
     expect(c.rows("SELECT body FROM notes ORDER BY id")).toEqual([["under the first key"], ["first"]]);
+
+    // The device that wrote the rest brings it over itself, once it has the new storage's keys.
+    const moved = await moveTo(b, to, { keyring: await unlockWithPassphrase(to, dataset, "new") });
+    await settle(moved, c);
+    expect(c.rows("SELECT body FROM notes ORDER BY id")).toEqual([["under the first key"], ["first"], ["under the lost key"]]);
+  });
+
+  it("recovers from a dataset.cbor that was cut short in either storage", async () => {
+    const [from, to] = [memoryStore(), memoryStore()];
+    const a = await openDevice(from, SCHEMA, DDL);
+    a.at(1, "INSERT INTO notes VALUES ('n', 'text', 0)");
+    await a.engine.sync();
+    const marker = `byob/v1/${dataset}/dataset.cbor`;
+    const whole = from.files.get(marker)!;
+    from.files.set(marker, whole.slice(0, 10));
+    expect((await copyDataset({ from, to, dataset })).damaged).toEqual([marker]);
+    from.files.set(marker, whole);
+    to.files.set(marker, whole.slice(0, 10));
+    expect(await copyDataset({ from, to, dataset })).toMatchObject({ damaged: [], unconfirmed: [] });
+    expect(to.files).toEqual(from.files);
+  });
+
+  it("does not let a new dataset be created over a copy that stopped", async () => {
+    const [from, to] = [memoryStore(), memoryStore()];
+    const { keyring } = await createDataset({ store: from, dataset, random: new Prng(9), passphrase: "old", kdf });
+    const a = await openDevice(from, SCHEMA, DDL, { keyring: keyring! });
+    a.at(1, "INSERT INTO notes VALUES ('n', 'text', 0)");
+    await a.engine.sync();
+    const failing: BlobStore = { ...to, async put(key, bytes) { if (key.endsWith("dataset.cbor")) throw new Error("offline"); await to.put(key, bytes); } };
+    await expect(copyDataset({ from, to: failing, dataset })).rejects.toThrow("offline");
+    await expect(createDataset({ store: to, dataset, random: new Prng(10), passphrase: "mine", kdf })).rejects.toMatchObject({ code: "BYOB_DATASET_EXISTS" });
+    expect(await copyDataset({ from, to, dataset })).toMatchObject({ damaged: [], keyConflicts: [] });
+    expect(to.files).toEqual(from.files);
   });
 
   it("does not pass for complete without dataset.cbor", async () => {

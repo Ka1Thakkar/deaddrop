@@ -5,7 +5,7 @@ import { ByobError } from "./errors.ts";
 import { forEachLimit, parseKey } from "./files.ts";
 import { datasetMarkerKey, datasetRoot, parseDatasetMarker, parseKeyFile } from "./keys.ts";
 import type { BlobStore } from "./ports.ts";
-import { decodeSegment } from "./segment.ts";
+import { decodeSegment, sealingKeyId } from "./segment.ts";
 
 export interface CopyDatasetOptions {
   readonly from: BlobStore;
@@ -36,10 +36,15 @@ export interface CopyReport {
   readonly keptKeyFiles: readonly string[];
   /**
    * Key files that hold a different key in each storage: the key was rotated
-   * in both. The new storage's own file was kept. Files sealed with the old
-   * storage's key were copied, but devices that hold the other key reject them.
+   * in both. The new storage's own file was kept.
    */
   readonly keyConflicts: readonly string[];
+  /**
+   * Files not copied, because they are sealed with the old storage's key of
+   * such a conflict, which nobody can unlock in the new storage. A device
+   * writes its own again when it opens the new storage with that one's keys.
+   */
+  readonly lockedOut: readonly string[];
 }
 
 const CONCURRENCY = 4;
@@ -66,12 +71,17 @@ export async function copyDataset(options: CopyDatasetOptions): Promise<CopyRepo
   const root = `${datasetRoot(dataset)}/`;
   const markerKey = datasetMarkerKey(dataset);
   const siteOf = (key: string) => parseKey(`${root}sites/`, key)?.site;
-  const keyIdOf = (key: string) => (key.startsWith(`${root}keys/`) ? /^([A-Za-z0-9_-]{1,32})\.cbor$/.exec(key.slice(`${root}keys/`.length))?.[1] : undefined);
+  const keyIdOf = (key: string) => parseKeyFileKey(root, key);
   const belongs = (key: string) => siteOf(key) !== undefined || keyIdOf(key) !== undefined;
 
   const first = (await from.list(root)).filter(belongs);
-  let marker = await from.get(markerKey);
-  if (first.length === 0 && !marker) throw new ByobError("BYOB_DATASET", `There is no dataset ${dataset} in the old storage`);
+  // One that is cut short counts as missing, here and in the new storage.
+  const readMarker = async (store: BlobStore) => {
+    const bytes = await store.get(markerKey);
+    return bytes && isMarker(bytes, dataset) ? bytes : undefined;
+  };
+  let marker = await readMarker(from);
+  if (first.length === 0 && !marker && !(await from.get(markerKey))) throw new ByobError("BYOB_DATASET", `There is no dataset ${dataset} in the old storage`);
 
   const existing = new Set((await to.list(root)).filter(belongs));
   await refuseUnrelated();
@@ -87,6 +97,7 @@ export async function copyDataset(options: CopyDatasetOptions): Promise<CopyRepo
   const unconfirmed = new Map<string, Uint8Array>();
   const keptKeyFiles: string[] = [];
   const keyConflicts: string[] = [];
+  const lockedOut: string[] = [];
 
   let listed = first;
   for (let pass = 1; ; pass += 1) {
@@ -109,17 +120,17 @@ export async function copyDataset(options: CopyDatasetOptions): Promise<CopyRepo
   }
 
   // Last, so that a copy that was cut short does not look like a dataset.
-  if (!(await to.get(markerKey))) {
-    marker ??= await from.get(markerKey);
+  if (!(await readMarker(to))) {
+    marker ??= await readMarker(from);
     if (marker) await write(markerKey, marker);
     else missing.add(markerKey);
   }
   for (const [key, bytes] of unconfirmed) if (await holds(key, bytes)) unconfirmed.delete(key);
-  return { copied, copiedBytes, alreadyThere, damaged: [...damaged, ...missing].sort(), unconfirmed: [...unconfirmed.keys()].sort(), keptKeyFiles: keptKeyFiles.sort(), keyConflicts: keyConflicts.sort() };
+  return { copied, copiedBytes, alreadyThere, damaged: [...damaged, ...missing].sort(), unconfirmed: [...unconfirmed.keys()].sort(), keptKeyFiles: keptKeyFiles.sort(), keyConflicts: keyConflicts.sort(), lockedOut: lockedOut.sort() };
 
   async function refuseUnrelated(): Promise<void> {
     const info = marker && parseDatasetMarker(marker, dataset);
-    const theirMarker = await to.get(markerKey);
+    const theirMarker = await readMarker(to);
     const theirs = theirMarker && parseDatasetMarker(theirMarker, dataset);
     if (info && theirs && info.encrypted !== theirs.encrypted) {
       throw new ByobError("BYOB_ENCRYPTION_MISMATCH", `The new storage already has a dataset ${dataset}, and only one of the two is encrypted`);
@@ -155,6 +166,11 @@ export async function copyDataset(options: CopyDatasetOptions): Promise<CopyRepo
     const keyId = keyIdOf(key);
     if (keyId === undefined ? !isIntact(key, bytes) : !isKeyFile(keyId, bytes)) {
       damaged.push(key);
+      return;
+    }
+    const sealedWith = keyId === undefined ? sealingKeyId(bytes) : undefined;
+    if (sealedWith !== undefined && keyConflicts.includes(`${root}keys/${sealedWith}.cbor`)) {
+      lockedOut.push(key);
       return;
     }
     // A listing may lag. That only costs a write for most files, which never
@@ -196,6 +212,20 @@ export async function copyDataset(options: CopyDatasetOptions): Promise<CopyRepo
   }
 }
 
+function parseKeyFileKey(root: string, key: string): string | undefined {
+  return key.startsWith(`${root}keys/`) ? /^([A-Za-z0-9_-]{1,32})\.cbor$/.exec(key.slice(`${root}keys/`.length))?.[1] : undefined;
+}
+
+function isMarker(bytes: Uint8Array, dataset: string): boolean {
+  try {
+    parseDatasetMarker(bytes, dataset);
+    return true;
+  } catch (error) {
+    if (!(error instanceof ByobError) || error.code === "BYOB_FORMAT_TOO_NEW") throw error;
+    return false;
+  }
+}
+
 function isKeyFile(keyId: string, bytes: Uint8Array): boolean {
   try {
     parseKeyFile(bytes, keyId);
@@ -213,6 +243,12 @@ function isSameKey(keyId: string, a: Uint8Array, b: Uint8Array): boolean {
 
 /** The datasets that have files in `store`. */
 export async function listDatasets(store: BlobStore): Promise<string[]> {
-  const names = (await store.list("byob/v1/")).map((key) => /^byob\/v1\/([A-Za-z0-9_-]{1,64})\//.exec(key)?.[1]);
+  const names = (await store.list("byob/v1/")).map((key) => {
+    const name = /^byob\/v1\/([A-Za-z0-9_-]{1,64})\//.exec(key)?.[1];
+    if (name === undefined) return undefined;
+    const root = `${datasetRoot(name)}/`;
+    // A folder left behind may still hold other files.
+    return key === datasetMarkerKey(name) || parseKeyFileKey(root, key) !== undefined || parseKey(`${root}sites/`, key) ? name : undefined;
+  });
   return [...new Set(names.filter((name) => name !== undefined))].sort();
 }
