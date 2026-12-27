@@ -255,3 +255,29 @@ describe("lww({ preserve: true })", () => {
     expect(b.rows("SELECT body FROM notes")).toEqual([["later"]]);
   });
 });
+
+describe("overlapping calls", () => {
+  it("settles a conflict at any moment of a running sync, and queues overlapping syncs", async () => {
+    const store = memoryStore();
+    const schema: Schema = { t: { pk: "id", columns: { v: lww({ preserve: true }) } } };
+    const ddl = "CREATE TABLE t (id TEXT PRIMARY KEY, v)";
+    const a = await openDevice(store, schema, ddl);
+    const b = await openDevice(store, schema, ddl);
+    for (let key = 0; key < 20; key += 1) {
+      a.at(1, `INSERT INTO t VALUES ('k${key}', 'lost ${key}')`);
+      b.at(2, `INSERT INTO t VALUES ('k${key}', 'kept')`);
+    }
+    await settle(a, b);
+    const conflicts = await a.engine.conflicts();
+    expect(conflicts).toHaveLength(20);
+    a.at(3, "INSERT INTO t VALUES ('new', 1)");
+    const syncs = Promise.all([a.engine.sync(), a.engine.pull(), a.engine.flush(), a.engine.sync()]);
+    for (const conflict of conflicts) expect(await a.engine.resolveConflict(conflict)).toBe(true);
+    await syncs;
+    await settle(a, b);
+    for (const device of [a, b]) {
+      expect(await device.engine.conflicts()).toEqual([]);
+      expect(device.rows("SELECT count(*) FROM t")).toEqual([[21]]);
+    }
+  });
+});

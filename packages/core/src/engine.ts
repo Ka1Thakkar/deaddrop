@@ -289,10 +289,12 @@ export class SyncEngine {
   readonly #resolverErrors: Map<string, ByobError>;
   /** The current key id (or "" for plaintext) whose dataset check passed. */
   #checkedFor: string | undefined;
+  /** Overlapping calls take turns: a sync the user asked for and one from a loop, say. */
+  readonly #oneAtATime = taskQueue();
 
   /** Use `openSync`, which prepares the database first. */
   constructor(options: SyncOptions, plan: MergePlan, resolverErrors: ResolverErrors = new Map()) {
-    this.#options = options;
+    this.#options = { ...options, db: queueTransactions(options.db) };
     this.#root = datasetRoot(options.dataset);
     this.#plan = plan;
     this.#resolverErrors = new Map(resolverErrors);
@@ -305,9 +307,11 @@ export class SyncEngine {
 
   /** Pull, then flush, listing storage once for both. */
   async sync(): Promise<{ readonly pull: PullResult; readonly flush: FlushResult }> {
-    const { result: pull, keys } = await this.#pull();
-    const flush = await this.#flush(keys);
-    return { pull, flush };
+    return this.#oneAtATime(async () => {
+      const { result: pull, keys } = await this.#pull();
+      const flush = await this.#flush(keys);
+      return { pull, flush };
+    });
   }
 
   /**
@@ -321,7 +325,8 @@ export class SyncEngine {
   /**
    * Mark a conflict from `conflicts()` as dealt with, on every device. The
    * row is not changed: to use the losing value, write it to the row first.
-   * Returns false if the conflict was no longer open.
+   * Returns false if the conflict was no longer open. It may be called while
+   * a sync runs, and does not wait for the network.
    */
   async resolveConflict(conflict: Pick<Conflict, "table" | "pk" | "column" | "value">): Promise<boolean> {
     const { db, schema } = this.#options;
@@ -339,7 +344,7 @@ export class SyncEngine {
    * segments.
    */
   async pull(): Promise<PullResult> {
-    return (await this.#pull()).result;
+    return this.#oneAtATime(async () => (await this.#pull()).result);
   }
 
   async #pull(): Promise<{ result: PullResult; keys: readonly string[] }> {
@@ -528,7 +533,7 @@ export class SyncEngine {
    * files that an old enough checkpoint covers.
    */
   async flush(): Promise<FlushResult> {
-    return this.#flush();
+    return this.#oneAtATime(() => this.#flush());
   }
 
   /** `listing`: the keys a pull just listed under `sites/`, reused for restore detection. */
@@ -1040,6 +1045,27 @@ async function inOrder<T, R>(items: readonly T[], limit: number, fetch: (item: T
   } finally {
     await Promise.allSettled(pending);
   }
+}
+
+/** Runs one task at a time, in order. A failure does not stop the next. */
+function taskQueue(): <T>(task: () => Promise<T>) => Promise<T> {
+  let last: Promise<unknown> = Promise.resolve();
+  return (task) => {
+    const done = last.then(task);
+    last = done.catch(() => undefined);
+    return done;
+  };
+}
+
+/** `db`, whose transactions wait for each other: drivers refuse to start one inside another. */
+function queueTransactions(db: SqlDriver): SqlDriver {
+  const queue = taskQueue();
+  return {
+    exec: (sql) => db.exec(sql),
+    all: (sql, params) => db.all(sql, params),
+    run: (sql, params) => db.run(sql, params),
+    transaction: (fn) => queue(() => db.transaction(fn)),
+  };
 }
 
 /** Run `fn` on every item with at most `limit` running at once; rethrow the first failure after all settle. */
