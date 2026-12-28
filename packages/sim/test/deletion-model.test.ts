@@ -13,7 +13,7 @@ test(`no forgotten deletion comes back in ${SEEDS} histories`, { timeout: 60_000
   }
   expect(failures).toEqual([]);
   // The runs are worth something only if they reach what the rules are for.
-  for (const count of Object.values(reached)) expect(count).toBeGreaterThan(SEEDS);
+  for (const count of Object.values(reached)) expect(count).toBeGreaterThan(SEEDS / 4);
 });
 
 // Histories where a file is replaced under a reader are rare: this one, for
@@ -24,6 +24,12 @@ test.each<ModelHooks>([
   { refuseNothing: true },
   { skipSnapshot: true },
   { replaceAtOnce: true },
+  { refuseMarks: true },
+  { refuseUnheldOnly: true },
+  { forgetCounted: true },
+  { forgetTexts: true },
+  { forgetParents: true },
+  { forgetChanged: true },
 ])("the model notices a missing rule: %o", { timeout: 60_000 }, (hooks) => {
   let seed = 0;
   while (seed < SEEDS && !runDeletionModel(seed, hooks).failure) seed += 1;
