@@ -21,6 +21,12 @@
  * `sites/<siteId>/seg/`, or `.ckpt` under `sites/<siteId>/ckpt/`. Readers check the length, the hash, the name, and that
  * the header's dataset, site and seq match the path, so a truncated, swapped or
  * corrupted file is never applied.
+ *
+ * Format version 2 is for datasets that forget deletions (see `forget.ts`). Its
+ * one new file is a snapshot with a `floor`, a time in ms: it leaves out rows
+ * whose deletion was forgotten, all of whose cells were stamped before that.
+ * Its name carries the floor, `<seq>-<hash>-<floor:015>.snap`, because a new
+ * device must start from the highest. Everything else stays version 1.
  */
 
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -29,7 +35,10 @@ import { NONCE_LENGTH, open, seal, type Keyring } from "./crypto.ts";
 import { ByobError } from "./errors.ts";
 import type { Random, SqlValue } from "./ports.ts";
 
-export const FORMAT_VERSION = 1;
+/** The newest format this build reads. */
+export const FORMAT_VERSION = 2;
+/** What files are written as, unless they need something newer. */
+export const BASE_FORMAT_VERSION = 1;
 /** A segment whose body is deterministic CBOR in the clear. */
 export const SEGMENT_KIND = 1;
 /** A segment whose body is a CBOR envelope `{ct, keyId, nonce}` sealing the plaintext body. */
@@ -84,6 +93,8 @@ export interface Segment {
    * `<site>/ckpt/<name>`, whose cells the snapshot holds.
    */
   readonly frontier?: readonly string[];
+  /** Snapshots of a dataset that forgets deletions, in ms: older cells it does not hold were forgotten. */
+  readonly floor?: number;
 }
 
 export interface EncodedSegment {
@@ -91,20 +102,21 @@ export interface EncodedSegment {
   readonly bytes: Uint8Array;
 }
 
-export function segmentName(seq: number, hash: Uint8Array, kind: FileKind = "seg"): string {
-  return `${String(seq).padStart(12, "0")}-${toHex(hash.subarray(0, 8))}.${kind}`;
+export function segmentName(seq: number, hash: Uint8Array, kind: FileKind = "seg", floor?: number): string {
+  return `${String(seq).padStart(12, "0")}-${toHex(hash.subarray(0, 8))}${floor === undefined ? "" : `-${String(floor).padStart(15, "0")}`}.${kind}`;
 }
 
-const SEGMENT_NAME = /^(\d{12})-([0-9a-f]{16})\.(seg|ckpt|snap)$/;
+const SEGMENT_NAME = /^(\d{12})-([0-9a-f]{16})(?:\.(seg|ckpt|snap)|-(\d{15})\.snap)$/;
 
 /**
  * Parse a segment or checkpoint file name; anything else (temp files,
  * conflicted copies, OS junk) is neither.
  */
-export function parseSegmentName(name: string): { readonly seq: number; readonly hashPrefix: string; readonly kind: FileKind } | undefined {
+export function parseSegmentName(name: string): { readonly seq: number; readonly hashPrefix: string; readonly kind: FileKind; readonly floor?: number } | undefined {
   const match = SEGMENT_NAME.exec(name);
   if (!match) return undefined;
-  return { seq: Number(match[1]), hashPrefix: match[2]!, kind: match[3] as FileKind };
+  const named = { seq: Number(match[1]), hashPrefix: match[2]! };
+  return match[4] === undefined ? { ...named, kind: match[3] as FileKind } : { ...named, kind: "snap", floor: Number(match[4]) };
 }
 
 export interface SegmentEncryption {
@@ -118,6 +130,8 @@ export interface SegmentEncryption {
  */
 export function encodeSegment(segment: Segment, encryption?: SegmentEncryption, fileKind: FileKind = "seg"): EncodedSegment {
   checkExtras(fileKind, segment.covers, segment.frontier, "BYOB_INVARIANT");
+  if (segment.floor !== undefined && fileKind !== "snap") throw new ByobError("BYOB_INVARIANT", "Only a snapshot has a floor");
+  const version = segment.floor === undefined ? BASE_FORMAT_VERSION : FORMAT_VERSION;
   let body = encodeCbor({
     dataset: segment.dataset,
     site: segment.site,
@@ -125,26 +139,27 @@ export function encodeSegment(segment: Segment, encryption?: SegmentEncryption, 
     cells: segment.cells.map((cell) => [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value]),
     ...(segment.covers ? { covers: [...segment.covers] } : {}),
     ...(segment.frontier ? { frontier: [...segment.frontier] } : {}),
+    ...(segment.floor === undefined ? {} : { floor: BigInt(segment.floor) }),
   });
   let kind = KIND_BYTES[fileKind][0];
   if (encryption) {
     kind = KIND_BYTES[fileKind][1];
     const keyId = encryption.keyring.current;
     const nonce = encryption.random.bytes(NONCE_LENGTH);
-    const context = { dataset: segment.dataset, site: segment.site, seq: segment.seq, kind, format: FORMAT_VERSION, keyId };
+    const context = { dataset: segment.dataset, site: segment.site, seq: segment.seq, kind, format: version, keyId };
     const ct = seal(encryption.keyring.keys[keyId]!, nonce, context, body);
     body = encodeCbor({ ct, keyId, nonce });
   }
   const bytes = new Uint8Array(HEADER_LENGTH + body.length + HASH_LENGTH);
   const view = new DataView(bytes.buffer);
   bytes.set(MAGIC, 0);
-  view.setUint16(4, FORMAT_VERSION);
+  view.setUint16(4, version);
   view.setUint8(6, kind);
   view.setUint32(7, body.length);
   bytes.set(body, HEADER_LENGTH);
   const hash = sha256(bytes.subarray(0, HEADER_LENGTH + body.length));
   bytes.set(hash, HEADER_LENGTH + body.length);
-  return { name: segmentName(segment.seq, hash, fileKind), bytes };
+  return { name: segmentName(segment.seq, hash, fileKind, segment.floor), bytes };
 }
 
 /**
@@ -177,7 +192,7 @@ export function decodeSegment(
   if (version > FORMAT_VERSION) throw new ByobError("BYOB_FORMAT_TOO_NEW", `Segment format ${version} is newer than this build`);
   const kind = view.getUint8(6);
   const [plainKind, sealedKind] = KIND_BYTES[parsedName.kind];
-  if (version !== FORMAT_VERSION || (kind !== plainKind && kind !== sealedKind)) {
+  if (version !== (parsedName.floor === undefined ? BASE_FORMAT_VERSION : FORMAT_VERSION) || (kind !== plainKind && kind !== sealedKind)) {
     throw new ByobError("BYOB_FORMAT", "Unsupported version, or a kind that does not match the file name");
   }
   const bodyLength = view.getUint32(7);
@@ -210,7 +225,7 @@ export function decodeSegment(
     body = open(key, nonce, context, ct);
   }
   const segment = readBody(decodeCbor(body), parsedName.kind);
-  if (segment.dataset !== expected.dataset || segment.site !== expected.site || segment.seq !== parsedName.seq) {
+  if (segment.dataset !== expected.dataset || segment.site !== expected.site || segment.seq !== parsedName.seq || segment.floor !== parsedName.floor) {
     throw new ByobError("BYOB_FORMAT", "Segment header does not match its location");
   }
   return segment;
@@ -240,11 +255,12 @@ function checkExtras(kind: FileKind, covers: unknown, frontier: unknown, code: "
 
 function readBody(body: CborValue, kind: FileKind): Segment {
   if (!isRecord(body)) throw new ByobError("BYOB_FORMAT", "Segment body is not a map");
-  const { dataset, site, seq, cells, covers, frontier } = body;
+  const { dataset, site, seq, cells, covers, frontier, floor } = body;
   checkExtras(kind, covers, frontier, "BYOB_FORMAT");
-  // Exactly the keys v1 defines: anything new needs a new format version.
-  if (Object.keys(body).length !== 4 + (covers !== undefined ? 1 : 0) + (frontier !== undefined ? 1 : 0)) {
-    throw new ByobError("BYOB_FORMAT", "Segment body has a key format v1 does not define");
+  // Exactly the known keys: anything new needs a new format version. That a
+  // floor belongs there is checked against the file name.
+  if (Object.keys(body).length !== 4 + (covers !== undefined ? 1 : 0) + (frontier !== undefined ? 1 : 0) + (floor !== undefined ? 1 : 0)) {
+    throw new ByobError("BYOB_FORMAT", "Segment body has a key its format does not define");
   }
   if (typeof dataset !== "string" || typeof site !== "string" || typeof seq !== "bigint" || !Array.isArray(cells)) {
     throw new ByobError("BYOB_FORMAT", "Segment body is missing fields");
@@ -257,9 +273,17 @@ function readBody(body: CborValue, kind: FileKind): Segment {
     cells: (cells as readonly CborValue[]).map(readCell),
     ...(covers !== undefined ? { covers: covers as readonly string[] } : {}),
     ...(frontier !== undefined ? { frontier: frontier as readonly string[] } : {}),
+    ...(floor !== undefined ? { floor: readTime(floor) } : {}),
   };
 }
 
+function readTime(value: CborValue): number {
+  if (typeof value !== "bigint" || value < 0n || value > MAX_TIME) throw new ByobError("BYOB_FORMAT", "Snapshot floor is out of range");
+  return Number(value);
+}
+
+/** The latest time, in ms, a stamp can hold. */
+const MAX_TIME = (1n << 47n) - 1n;
 /** The largest integer SQLite holds. */
 const MAX_INTEGER = (1n << 63n) - 1n;
 

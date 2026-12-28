@@ -121,6 +121,8 @@ export interface TestHooks {
   readonly staleOrphans?: boolean;
   /** Treat a row hidden for a missing required column as one the user saw. */
   readonly settleHidden?: boolean;
+  /** Merge cells from before the floor. */
+  readonly refuseNothing?: boolean;
 }
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -209,6 +211,12 @@ export function quoteIdentifier(name: string): string {
 export function quoteText(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
 }
+
+/**
+ * Trigger time source: SQLite's own clock, unless `byob_site.clock_ms` is set.
+ * Only tests and the simulator set it.
+ */
+export const NOW_MS_SQL = "coalesce(clock_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER))";
 
 export const BYOB_TABLES_SQL = `
 CREATE TABLE IF NOT EXISTS byob_site (
@@ -325,6 +333,54 @@ CREATE TABLE IF NOT EXISTS byob_columns (
   active INTEGER NOT NULL,
   PRIMARY KEY (tbl, col)
 ) WITHOUT ROWID;
+-- This device's place in a dataset that forgets deletions (see forget.ts). Times
+-- in ms: when its last completed sync began, and its floor, null until it has
+-- joined. The settings are null until it has seen them in storage.
+CREATE TABLE IF NOT EXISTS byob_life (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  synced_at INTEGER,
+  floor INTEGER,
+  expire_ms INTEGER,
+  delay_ms INTEGER,
+  since INTEGER
+);
+INSERT OR IGNORE INTO byob_life (id) VALUES (1);
+-- The floor of each snapshot this site wrote, and when.
+CREATE TABLE IF NOT EXISTS byob_floors (
+  key TEXT PRIMARY KEY,
+  floor INTEGER NOT NULL,
+  at INTEGER NOT NULL
+) WITHOUT ROWID;
+-- Files that could not be read, and since when. After a while one counts as broken for good.
+CREATE TABLE IF NOT EXISTS byob_unreadable (
+  key TEXT PRIMARY KEY,
+  at INTEGER NOT NULL
+) WITHOUT ROWID;
+-- When a mark that settles a value last arrived or was made here, per row. The
+-- mark itself carries the time of the value.
+CREATE TABLE IF NOT EXISTS byob_settled (
+  tbl TEXT NOT NULL,
+  pk NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (tbl, pk)
+) WITHOUT ROWID;
+${["INSERT", "UPDATE"].map((event) => `CREATE TRIGGER IF NOT EXISTS byob_settled_${event.toLowerCase()} AFTER ${event} ON byob_cells
+WHEN instr(NEW.col, '!') > 0 AND NEW.value IS NULL
+BEGIN
+  INSERT INTO byob_settled (tbl, pk, at) SELECT NEW.tbl, NEW.pk, ${NOW_MS_SQL} FROM byob_site WHERE id = 1
+    ON CONFLICT (tbl, pk) DO UPDATE SET at = excluded.at;
+END;`).join("\n")}
+-- Changes this device had not sent when it started again from storage, for
+-- review. kind: value, added (to a counter), inserted or deleted.
+CREATE TABLE IF NOT EXISTS byob_unsent (
+  id INTEGER PRIMARY KEY,
+  tbl TEXT NOT NULL,
+  pk NOT NULL,
+  col TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  value,
+  hlc INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS byob_versions_idx ON byob_cells (tbl, pk, col) WHERE instr(col, '!') > 0 AND value IS NOT NULL;
 CREATE INDEX IF NOT EXISTS byob_deleted_idx ON byob_cells (tbl, pk) WHERE col = '-' AND value = 0;
 `;
@@ -342,11 +398,6 @@ CREATE INDEX IF NOT EXISTS temp.byob_incoming_idx ON byob_incoming (tbl, pk, col
 DELETE FROM temp.byob_incoming;
 `;
 
-/**
- * Trigger time source: SQLite's own clock, unless `byob_site.clock_ms` is set.
- * Only tests and the simulator set it.
- */
-export const NOW_MS_SQL = "coalesce(clock_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER))";
 export const STAMP_SQL = `UPDATE byob_site SET hlc = ${hlcNextSql("hlc", NOW_MS_SQL)} WHERE id = 1;`;
 const CAPTURE_ON = "(SELECT capture FROM byob_site WHERE id = 1) = 1";
 

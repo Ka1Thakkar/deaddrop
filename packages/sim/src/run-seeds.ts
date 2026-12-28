@@ -20,7 +20,7 @@ export interface SeedRun {
 export async function runSeeds(
   first: number,
   count: number,
-  options: { readonly hooks?: TestHooks; readonly stopOnFailure?: boolean; readonly workers?: number } = {},
+  options: { readonly hooks?: TestHooks; readonly forgetting?: boolean; readonly stopOnFailure?: boolean; readonly workers?: number } = {},
 ): Promise<SeedRun> {
   const workers = Math.max(1, Math.min(options.workers ?? availableParallelism(), count));
   const shards: number[][] = Array.from({ length: workers }, () => []);
@@ -29,7 +29,7 @@ export async function runSeeds(
   let stopped = false;
   const results = await Promise.all(shards.map((seeds) => new Promise<SeedRun>((resolve, reject) => {
     const worker = new Worker(new URL("./seed-worker.ts", import.meta.url), {
-      workerData: { seeds, hooks: options.hooks, stopOnFailure: options.stopOnFailure ?? false },
+      workerData: { seeds, hooks: options.hooks, forgetting: options.forgetting ?? false, stopOnFailure: options.stopOnFailure ?? false },
     });
     running.push(worker);
     worker.once("message", (result: SeedRun) => {

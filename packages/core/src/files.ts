@@ -8,6 +8,8 @@ export interface ParsedKey {
   readonly name: string;
   readonly seq: number;
   readonly kind: FileKind;
+  /** Snapshots of a dataset that forgets deletions. */
+  readonly floor?: number;
 }
 
 /** `sites/<site>/<kind>/<name>.<kind>` for seg, ckpt or snap; anything else is ignored. */
@@ -17,7 +19,7 @@ export function parseKey(sitesPrefix: string, key: string): ParsedKey | undefine
   if (parts.length !== 3 || !/^[0-9a-f]{32}$/.test(parts[0]!)) return undefined;
   const parsed = parseSegmentName(parts[2]!);
   if (!parsed || parts[1] !== parsed.kind) return undefined;
-  return { key, site: parts[0]!, name: parts[2]!, seq: parsed.seq, kind: parsed.kind };
+  return { key, site: parts[0]!, name: parts[2]!, seq: parsed.seq, kind: parsed.kind, ...(parsed.floor === undefined ? {} : { floor: parsed.floor }) };
 }
 
 /** Run `fn` on every item with at most `limit` running at once; rethrow the first failure after all settle. */

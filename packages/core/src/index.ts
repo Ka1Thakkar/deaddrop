@@ -39,6 +39,7 @@ export {
 } from "./schema.ts";
 export { mergeSql, mergeStatements } from "./merge.ts";
 export type { Conflict } from "./conflicts.ts";
+export { enableForgetting, type EnableForgettingOptions } from "./forget.ts";
 export {
   SyncEngine,
   newId,
@@ -62,6 +63,7 @@ export {
   type CreateDatasetOptions,
   type CreatedDataset,
   type DatasetInfo,
+  type Forgetting,
   type KdfParams,
   type RotateKeyOptions,
 } from "./keys.ts";

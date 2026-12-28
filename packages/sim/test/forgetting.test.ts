@@ -1,0 +1,231 @@
+/** Deletions are forgotten once no device can bring them back, and a device that could is made to start again. */
+
+import { describe, expect, it } from "vitest";
+import { counter, custom, enableForgetting, lww, type Schema } from "@byob-sync/core";
+import { memoryStore, openDevice, settle } from "./devices.ts";
+
+const SCHEMA: Schema = {
+  folders: { pk: "id", columns: { name: lww() } },
+  notes: {
+    pk: "id",
+    columns: { folder: lww(), title: lww(), body: lww({ preserve: true }), pick: custom((a, b) => (a.writtenAt <= b.writtenAt ? a : b)), opened: counter() },
+    parent: { table: "folders", column: "folder" },
+  },
+};
+const DDL = `CREATE TABLE folders (id TEXT PRIMARY KEY, name);
+  CREATE TABLE notes (id TEXT PRIMARY KEY, folder, title, body, pick, opened INTEGER NOT NULL DEFAULT 0, local_only)`;
+
+// In seconds, the unit of `at`. A deletion is forgotten after 2 * (100 + 10) + 10 = 230.
+const [EXPIRE, DELAY, WAIT] = [100, 10, 230];
+const ms = (seconds: number) => 1_000_000 + seconds * 1000;
+
+type Store = ReturnType<typeof memoryStore>;
+type Device = Awaited<ReturnType<typeof openDevice>>;
+
+async function open(store: Store, now = 0) {
+  let time = now;
+  const device = await openDevice(store, SCHEMA, DDL, { checkpointEvery: 1, snapshotEvery: 1_000, compactAfterMs: 0, clock: { now: () => ms(time) } });
+  const { at: run } = device;
+  const at = (seconds: number, sql = "SELECT 1") => { time = seconds; run(seconds, sql); };
+  at(now);
+  return Object.assign(device, { at });
+}
+
+/** Everybody syncs often until `to`, so that nobody expires. */
+async function live(from: number, to: number, ...devices: Device[]) {
+  for (let now = from; now <= to; now += 20) {
+    for (const device of devices) device.at(now, "SELECT 1");
+    await settle(...devices);
+  }
+}
+
+const enable = (store: Store, seconds = 0) =>
+  enableForgetting({ store, dataset: "policies", clock: { now: () => ms(seconds) }, expireAfterMs: EXPIRE * 1000, delayMs: DELAY * 1000 });
+
+async function pair() {
+  const store = memoryStore();
+  const [a, b] = [await open(store), await open(store)];
+  a.at(0, "INSERT INTO folders VALUES ('f', 'Folder')");
+  await settle(a, b);
+  await enable(store);
+  return { store, a, b };
+}
+
+const cellsOf = (device: Device, pk: string) => Number(device.rows(`SELECT count(*) FROM byob_cells WHERE pk = '${pk}'`)[0]![0]);
+const inStorage = (store: Store, text: string) => [...store.files.values()].some((bytes) => Buffer.from(bytes).includes(text));
+
+describe("forgetting deletions", () => {
+  it("is off unless the dataset turns it on", async () => {
+    const store = memoryStore();
+    const a = await open(store);
+    a.at(1, "INSERT INTO notes (id) VALUES ('n')");
+    a.at(2, "DELETE FROM notes");
+    await live(2, 1_000, a);
+    expect(cellsOf(a, "n")).toBeGreaterThan(0);
+  });
+
+  it("forgets a deleted row everywhere, also in storage, and only after the wait", async () => {
+    const { store, a, b } = await pair();
+    a.at(1, "INSERT INTO notes (id, title, body) VALUES ('gone', 'title', 'body')");
+    await settle(a, b);
+    b.at(2, "DELETE FROM notes");
+    await live(2, WAIT, a, b);
+    expect([cellsOf(a, "gone"), cellsOf(b, "gone")]).not.toContain(0);
+    await live(WAIT + 20, WAIT + 60, a, b);
+    expect([cellsOf(a, "gone"), cellsOf(b, "gone")]).toEqual([0, 0]);
+    // A checkpoint is written only with something new to send.
+    a.at(WAIT + 80, "UPDATE folders SET name = 'a'");
+    b.at(WAIT + 80, "INSERT INTO folders VALUES ('g', 'b')");
+    await live(WAIT + 80, WAIT + 120, a, b);
+    expect(inStorage(store, "gone")).toBe(false);
+    const c = await open(store, WAIT + 125);
+    await settle(c);
+    expect(c.rows("SELECT id, name FROM folders ORDER BY id")).toEqual([["f", "a"], ["g", "b"]]);
+    expect(c.rows("SELECT * FROM notes")).toEqual([]);
+  });
+
+  it("keeps a deleted row while something depends on it", async () => {
+    const { a, b } = await pair();
+    a.at(1, "INSERT INTO notes (id, opened) VALUES ('counted', 3)");
+    a.at(1, "INSERT INTO notes (id, body) VALUES ('open', 'old')");
+    a.at(1, "INSERT INTO notes (id, folder) VALUES ('child', 'f')");
+    await settle(a, b);
+    a.at(2, "UPDATE notes SET body = 'unseen' WHERE id = 'open'");
+    b.at(3, "DELETE FROM notes WHERE id IN ('open', 'counted')");
+    b.at(3, "DELETE FROM folders");
+    await live(3, WAIT + 60, a, b);
+    for (const device of [a, b]) {
+      expect(["counted", "open", "f"].map((pk) => cellsOf(device, pk))).not.toContain(0);
+      expect(await device.engine.conflicts()).toMatchObject([{ pk: "open", value: "unseen", deleted: true }]);
+    }
+    // Settled today, however old the text: the other device must still hear of it.
+    expect(await a.engine.resolveConflict((await a.engine.conflicts())[0]!)).toBe(true);
+    a.at(WAIT + 60, "DELETE FROM notes WHERE id = 'child'");
+    await settle(a, b);
+    expect(cellsOf(a, "open")).toBeGreaterThan(0);
+    expect(await b.engine.conflicts()).toEqual([]);
+    await live(WAIT + 80, 2 * WAIT + 120, a, b);
+    for (const device of [a, b]) expect(["open", "f", "child"].map((pk) => cellsOf(device, pk))).toEqual([0, 0, 0]);
+  });
+
+  it("a device that was away too long starts again, and keeps what it never sent for review", async () => {
+    const { a, b } = await pair();
+    a.at(1, `INSERT INTO notes (id, title, opened) VALUES ('kept', 'one', 1), ('gone', 'x', 0), ('doomed', 'x', 0)`);
+    await settle(a, b);
+    b.at(2, "UPDATE notes SET local_only = 'mine'");
+    b.at(2, "UPDATE notes SET title = 'unsent', opened = opened + 5 WHERE id = 'kept'");
+    b.at(2, "UPDATE notes SET body = 'unsent body' WHERE id = 'gone'");
+    b.at(2, "DELETE FROM notes WHERE id = 'doomed'");
+    b.at(2, "INSERT INTO notes (id, title) VALUES ('new', 'unsent row')");
+    a.at(3, "DELETE FROM notes WHERE id = 'gone'");
+    a.at(3, "UPDATE notes SET title = 'two', opened = opened + 1 WHERE id = 'kept'");
+    await live(3, WAIT + 60, a);
+    expect(cellsOf(a, "gone")).toBe(0);
+
+    b.at(WAIT + 61);
+    const before = await b.engine.siteId();
+    const { pull } = await b.engine.sync();
+    expect(pull.restarted).toEqual({ unsent: (await b.engine.conflicts()).length });
+    expect(await b.engine.siteId()).not.toBe(before);
+    await settle(a, b);
+    const rows = "SELECT id, title, opened FROM notes ORDER BY id";
+    expect(b.rows(rows)).toEqual([["doomed", "x", 0], ["kept", "two", 2]]);
+    expect(a.rows(rows)).toEqual(b.rows(rows));
+    expect(b.rows("SELECT local_only FROM notes WHERE id = 'kept'")).toEqual([["mine"]]);
+    expect(await a.engine.conflicts()).toEqual([]);
+
+    const unsent = await b.engine.conflicts();
+    expect(unsent).toEqual(expect.arrayContaining([
+      expect.objectContaining({ pk: "kept", column: "title", value: "unsent", current: "two", unsent: "value", deleted: false }),
+      expect.objectContaining({ pk: "kept", column: "opened", value: 5n, unsent: "added" }),
+      expect.objectContaining({ pk: "gone", column: "body", value: "unsent body", unsent: "value", deleted: true }),
+      expect.objectContaining({ pk: "new", column: "title", value: "unsent row", unsent: "value", deleted: true }),
+      expect.objectContaining({ pk: "doomed", column: "-", value: null, unsent: "deleted", deleted: false }),
+    ]));
+    for (const conflict of unsent) expect(await b.engine.resolveConflict(conflict)).toBe(true);
+    expect(await b.engine.conflicts()).toEqual([]);
+    expect((await b.engine.sync()).pull.restarted).toBeUndefined();
+  });
+
+  it("flush alone does not send what an expired device holds", async () => {
+    const { a, b } = await pair();
+    b.at(1, "INSERT INTO notes (id, title) VALUES ('late', 'unsent')");
+    await live(1, WAIT, a);
+    b.at(WAIT);
+    await b.engine.flush();
+    await settle(a);
+    expect(a.rows("SELECT * FROM notes")).toEqual([]);
+    expect(await b.engine.conflicts()).toMatchObject([{ pk: "late", value: "unsent" }]);
+  });
+
+  it("changes nothing when an expired device finds storage empty or incomplete", async () => {
+    const { store, a, b } = await pair();
+    b.at(1, "INSERT INTO notes (id, title) VALUES ('late', 'unsent')");
+    await live(1, WAIT, a);
+    b.at(WAIT);
+    const files = new Map(store.files);
+    const intact = () => {
+      expect(b.rows("SELECT id, title FROM notes")).toEqual([["late", "unsent"]]);
+      expect(b.rows("SELECT name FROM folders")).toEqual([["Folder"]]);
+    };
+    for (const key of [...store.files.keys()]) if (key.includes("/sites/")) store.files.delete(key);
+    await expect(b.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    intact();
+    for (const [key, bytes] of files) store.files.set(key, key.includes("/sites/") ? bytes.slice(0, 40) : bytes);
+    await expect(b.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    intact();
+    expect([...store.files.keys()].sort()).toEqual([...files.keys()].sort());
+    for (const [key, bytes] of files) store.files.set(key, bytes);
+    expect((await b.engine.sync()).pull.restarted).toEqual({ unsent: 1 });
+  });
+
+  it("a device used for long before it had storage loses nothing when it joins", async () => {
+    const { store, a, b } = await pair();
+    await live(0, WAIT + 100, a, b);
+    const c = await open(store);
+    c.at(1, "INSERT INTO notes (id, title, body, opened) VALUES ('diary', 'old', 'text', 4)");
+    c.at(2, "UPDATE notes SET body = 'later text'");
+    c.at(WAIT + 100);
+    await settle(c, a, b);
+    for (const device of [a, b, c]) {
+      expect(device.rows("SELECT id, title, body, opened FROM notes")).toEqual([["diary", "old", "later text", 4]]);
+      expect(await device.engine.conflicts()).toEqual([]);
+    }
+  });
+
+  it("a device that first synced with empty storage is not locked out when it returns", async () => {
+    const store = memoryStore();
+    const [a, b] = [await open(store), await open(store)];
+    a.at(0, "INSERT INTO folders VALUES ('f', 'Folder')");
+    await settle(a);
+    await enable(store);
+    const files = new Map(store.files);
+    for (const key of files.keys()) if (key.includes("/sites/")) store.files.delete(key);
+    await settle(b);
+    for (const [key, bytes] of files) store.files.set(key, bytes);
+    b.at(1, "INSERT INTO notes (id, title) VALUES ('n', 'kept')");
+    b.at(WAIT + 50);
+    expect((await b.engine.sync()).pull.restarted).toBeUndefined();
+    const c = await open(store, WAIT + 50);
+    await settle(c);
+    expect(c.rows("SELECT id, title FROM notes")).toEqual([["n", "kept"]]);
+    expect(b.rows("SELECT id FROM folders")).toEqual([["f"]]);
+  });
+
+  it("stays on when storage loses the setting, and cannot be changed", async () => {
+    const { store, a, b } = await pair();
+    await settle(a, b);
+    const key = "byob/v1/policies/dataset.cbor";
+    const setting = store.files.get(key)!;
+    const fresh = memoryStore();
+    await settle(await open(fresh));
+    const other = await open(fresh);
+    other.at(1, "INSERT INTO folders VALUES ('x', 'x')");
+    await settle(other);
+    store.files.set(key, fresh.files.get(key)!);
+    await settle(a);
+    expect(store.files.get(key)).toEqual(setting);
+    const again = await enableForgetting({ store, dataset: "policies", clock: { now: () => ms(50) }, expireAfterMs: 1 });
+    expect(again).toEqual({ expireAfterMs: EXPIRE * 1000, delayMs: DELAY * 1000, since: ms(0) });
+  });
+});

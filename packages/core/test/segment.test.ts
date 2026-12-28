@@ -102,7 +102,7 @@ describe("segment format", () => {
   it("refuses a newer format with its own code", () => {
     const encoded = encodeSegment({ dataset: "ds", site, seq: 1, cells: [] });
     const bytes = encoded.bytes.slice();
-    bytes[5] = 2;
+    bytes[5] = 3;
     expect(() => decodeSegment(bytes, { dataset: "ds", site, name: encoded.name })).toThrow(
       expect.objectContaining({ code: "BYOB_FORMAT_TOO_NEW" }),
     );

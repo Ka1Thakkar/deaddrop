@@ -49,6 +49,12 @@
  * 10. Counters: the contributions add up to every change made, in runs without
  *    a restored backup.
  *
+ * 11. Forgetting deletions (`forgetting`): devices stay away for longer, storage
+ *    and clocks keep to the bounds the setting promises, and the oracle folds
+ *    every file ever written, as if nothing had been forgotten. Devices must
+ *    show the same rows and conflicts, and may lack only deleted rows. Texts
+ *    that a device had not sent when it started again must be listed there.
+ *
  * A restored backup whose own files storage does not list yet keeps its site
  * id, and then two databases write as one site. LWW columns still converge,
  * but counters and version tracking tell writers apart by site, so in those
@@ -62,6 +68,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   ByobError,
   createDataset,
+  enableForgetting,
   datasetRoot,
   rotateKey,
   decodeSegment,
@@ -73,6 +80,8 @@ import {
   parseSegmentName,
   quoteIdentifier,
   type Cell,
+  type FlushResult,
+  type PullResult,
   type Keyring,
   type Schema,
   type SqlValue,
@@ -136,6 +145,8 @@ export interface SimOptions {
   readonly faults?: FaultRates;
   /** Run end-to-end encrypted. Chosen by the seed when absent. */
   readonly encrypted?: boolean;
+  /** Forget deletions, in a run long enough for it. */
+  readonly forgetting?: boolean;
 }
 
 export interface SimResult {
@@ -143,7 +154,7 @@ export interface SimResult {
   readonly ok: boolean;
   readonly failure?: string;
   readonly trace: readonly string[];
-  readonly stats: { readonly segments: number; readonly faults: number; readonly restores: number };
+  readonly stats: { readonly segments: number; readonly faults: number; readonly restores: number; readonly restarts: number; readonly forgotten: number };
 }
 
 interface Device {
@@ -156,6 +167,8 @@ interface Device {
   applied: ReadonlySet<string>;
   /** Its site id when `applied` was read. */
   site: string;
+  /** The site id it took when it last started again. */
+  restartedAs?: string;
   readonly backups: { readonly atStep: number; readonly snapshot: DatabaseSnapshot }[];
 }
 
@@ -194,7 +207,12 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   const counted = new Map<string, bigint>();
   let faults = 0;
   let restores = 0;
+  let restarts = 0;
+  let forgotten = 0;
   let rolledBack = false;
+  const forgetting = options.forgetting ?? false;
+  // The longest a file takes to show everywhere, and twice the clock offset below.
+  const forgetSettings = { delayMs: settleMs + 1_000, expireAfterMs: 8_000 };
   const encrypted = options.encrypted ?? rng.chance(0.5);
   // Encrypted runs set the dataset up as an app would: create it with a
   // passphrase, then rotate once, so devices hold key files' keys k1 and k2.
@@ -207,6 +225,14 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     const rotated = await rotateKey({ store: setup, dataset: DATASET, random: rng, keyring: created.keyring!, passphrase: "sim", kdf });
     keys = rotated.keyring.keys;
     store.faults = options.faults ?? DEFAULT_FAULTS;
+  }
+  if (forgetting) {
+    // Only for as long as `delayMs` may a file stay hidden.
+    store.faults = NO_FAULTS;
+    const setup = store.view("setup", () => true);
+    if (!encrypted) await createDataset({ store: setup, dataset: DATASET, random: rng });
+    await enableForgetting({ store: setup, dataset: DATASET, clock: { now: () => now }, ...forgetSettings });
+    store.faults = { ...(options.faults ?? DEFAULT_FAULTS), listMissChance: 0 };
   }
   const currentKey = new Map<string, string>();
   const keyringFor = (name: string): Keyring | undefined =>
@@ -252,19 +278,19 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     const schema = rng.chance(0.4) ? SIM_SCHEMA : SIM_SCHEMA_NEXT;
     const device: Device = {
       name, database, engine: await open(name, database, schema), online: true, schema,
-      clockOffsetMs: rng.chance(0.5) ? 0 : rng.int(-300_000, 300_000), applied: new Set(), site: "", backups: [],
+      clockOffsetMs: rng.chance(0.5) ? 0 : forgetting ? rng.int(-500, 500) : rng.int(-300_000, 300_000), applied: new Set(), site: "", backups: [],
     };
     devices.push(device);
     return device;
   };
   for (let index = 0; index < deviceCount; index += 1) await addDevice();
 
-  const steps = options.steps ?? 120;
+  const steps = options.steps ?? (forgetting ? 400 : 120);
   try {
     for (let step = 0; step < steps; step += 1) {
       now += rng.int(0, 400);
       if (encrypted && rng.chance(0.03)) forge(step);
-      if (!rolledBack && rng.chance(0.005)) rollBackStorage(step);
+      if (!rolledBack && !forgetting && rng.chance(0.005)) rollBackStorage(step);
       if (devices.length < 6 && rng.chance(0.02)) log(`${step} ${(await addDevice()).name} joins`);
       const device = rng.pick(devices);
       const roll = rng.float();
@@ -292,12 +318,13 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
         device.database = restoreDatabase(backup.snapshot);
         device.engine = await open(device.name, device.database, device.schema);
         device.applied = new Set();
+        tellTime(device);
         restores += 1;
         log(`${step} ${device.name} restore from step ${backup.atStep}`);
       } else if (roll < 0.96) {
         device.online = !device.online;
         log(`${step} ${device.name} ${device.online ? "online" : "offline"}`);
-      } else {
+      } else if (!forgetting) {
         device.clockOffsetMs += rng.int(-120_000, 30_000);
         log(`${step} ${device.name} clock jump to offset ${device.clockOffsetMs}`);
       }
@@ -306,7 +333,17 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     // Heal everything, then sync to a fixpoint.
     store.faults = NO_FAULTS;
     for (const device of devices) device.online = true;
+    if (forgetting) await addDevice();
     await syncToFixpoint();
+    if (forgetting) {
+      // Until the last deletions are old enough, and one device more, which has only storage to go by.
+      for (let round = 0; round < 16; round += 1) {
+        now += settleMs;
+        for (const device of devices) await syncOne(device);
+      }
+      await addDevice();
+      await syncToFixpoint();
+    }
     for (const device of devices) {
       // A put that landed but reported failure leaves a file its writer never
       // recorded. If the writer never saw it either and storage then loses it,
@@ -330,10 +367,10 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       segments = await checkFinalState();
     }
     if (!siteShared()) checkNothingSilentlyLost(await Promise.all(devices.map(async (device) => ({ name: device.name, shown: await shownTexts(device) }))));
-    return { seed: options.seed, ok: true, trace, stats: { segments, faults, restores } };
+    return { seed: options.seed, ok: true, trace, stats: { segments, faults, restores, restarts, forgotten } };
   } catch (error) {
     const failure = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-    return { seed: options.seed, ok: false, failure, trace, stats: { segments: 0, faults, restores } };
+    return { seed: options.seed, ok: false, failure, trace, stats: { segments: 0, faults, restores, restarts, forgotten } };
   } finally {
     for (const device of devices) device.database.close();
   }
@@ -344,8 +381,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       now += settleMs;
       settled = round > 0;
       for (const device of devices) {
-        const result = await device.engine.sync();
-        checkFrontier(device);
+        const result = await syncOne(device);
         if (result.pull.unreadable > 0 || result.pull.tooNew > 0) {
           throw new InvariantViolation(`${device.name} still has unreadable segments after healing`);
         }
@@ -356,6 +392,55 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       }
     }
     if (!settled) throw new InvariantViolation("devices did not reach a fixpoint");
+  }
+
+  async function syncOne(device: Device) {
+    tellTime(device);
+    const result = await device.engine.sync();
+    await noteForgetting(device, result.pull, result.flush);
+    checkFrontier(device);
+    return result;
+  }
+
+  /** The engine goes by the time the triggers see. Runs without forgetting only tell it before an edit. */
+  function tellTime(device: Device): void {
+    if (forgetting) device.database.prepare("UPDATE byob_site SET clock_ms = ? WHERE id = 1").run(deviceClock(device));
+  }
+
+  async function noteForgetting(device: Device, pull?: PullResult, flush?: FlushResult): Promise<void> {
+    forgotten += flush?.forgotten ?? 0;
+    if (pull?.restarted || flush?.restarted) await noteRestart(device);
+  }
+
+  async function noteRestart(device: Device): Promise<void> {
+    if (device.restartedAs === siteOf(device)) return;
+    device.restartedAs = siteOf(device);
+    restarts += 1;
+    device.applied = new Set();
+    // What it had not sent is gone from its rows, but must be listed.
+    const sent = everWritten();
+    const winners = foldCells(sent);
+    for (const witness of witnesses) {
+      if (witness.device !== device.name) continue;
+      const winner = winners.get(cellKey(witness.cell));
+      if (!winner || compareStamps(winner, witness.cell) < 0) witness.lost = true;
+    }
+    const published = new Set(sent.map((cell) => cell.value));
+    const listed = new Set((await device.engine.conflicts()).filter((conflict) => conflict.unsent).map((conflict) => conflict.value));
+    for (const text of written) {
+      if (text.device !== device.name || text.lost || published.has(text.value)) continue;
+      if (!acknowledged.has(text.value) && !listed.has(text.value)) throw new InvariantViolation(`${device.name} started again and dropped text ${text.value}`);
+      text.lost = true;
+    }
+  }
+
+  function everWritten(): Cell[] {
+    const root = `${datasetRoot(DATASET)}/sites/`;
+    return [...store.history].flatMap(([key, bytes]) => {
+      const [site, , name] = key.startsWith(root) ? key.slice(root.length).split("/") : [];
+      if (!site || !name || parseSegmentName(name)?.kind !== "seg") return [];
+      return decodeSegment(bytes, { dataset: DATASET, site, name }, fullKeyring).cells;
+    });
   }
 
   /** Every text in a `preserve` column this device shows its user, as a value or as a conflict, or will once the row stops waiting. */
@@ -372,7 +457,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
         if (!reader.shown.has(value)) throw new InvariantViolation(`${reader.name} lost text ${value}, written by ${device} at step ${step}, without a trace`);
       }
     }
-    if (restores > 0) return;
+    if (restores > 0 || restarts > 0) return;
     for (const device of devices) {
       for (const row of readAll(device.database, "SELECT id, likes FROM items")) {
         const expected = counted.get(String(row["id"])) ?? 0n;
@@ -386,7 +471,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     if (conflicts.length === 0) return;
     const conflict = rng.pick(conflicts);
     await device.engine.resolveConflict(conflict);
-    acknowledged.add(String(conflict.value));
+    if (!conflict.unsent) acknowledged.add(String(conflict.value));
     log(`${step} ${device.name} resolves ${conflict.table}/${String(conflict.pk)}.${conflict.column} ${String(conflict.value)}`);
   }
 
@@ -436,7 +521,8 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       { table: "items", pk, column: "-", hlc, site, value: 1n },
       ...["a", "b", "c"].map((column) => ({ table: "items", pk, column, hlc, site, value: "forged" })),
     ];
-    const kind = rng.int(0, 2);
+    // A file under a key this device does not hold may be real, so an expired device waits for the key.
+    const kind = rng.int(0, forgetting ? 1 : 2);
     const guessed = { current: "k1", keys: { k1: rng.bytes(32) } };
     const unknown = { current: "evil", keys: { evil: rng.bytes(32) } };
     const encoded = encodeSegment({ dataset: DATASET, site, seq: 1, cells },
@@ -540,15 +626,24 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   }
 
   async function runEngine(device: Device, operation: "pull" | "flush" | "sync", step: number): Promise<void> {
+    tellTime(device);
+    const standing = () => device.database.prepare("SELECT site_id, synced_at, (SELECT count(*) FROM byob_dirty) AS dirty FROM byob_site, byob_life").get() as { site_id: string; synced_at: number | null; dirty: number };
+    const before = standing();
     try {
       const result = await device.engine[operation]();
+      await noteForgetting(device, "pull" in result ? result.pull : "applied" in result ? result : undefined, "flush" in result ? result.flush : "cells" in result ? result : undefined);
       log(`${step} ${device.name} ${operation} ${JSON.stringify(result, (_, value) => typeof value === "bigint" ? String(value) : value)}`);
     } catch (error) {
       // A partial read of dataset.cbor or a key file makes flush refuse to write.
       const partialRead = error instanceof ByobError && error.code === "BYOB_FORMAT" && operation !== "pull";
-      if (!(error instanceof SimFault) && !partialRead) throw error;
+      const notReady = error instanceof ByobError && error.code === "BYOB_NOT_READY";
+      if (!(error instanceof SimFault) && !partialRead && !(forgetting && notReady)) throw error;
       faults += 1;
       log(`${step} ${device.name} ${operation} fault: ${error.message}`);
+      // It may have started again before the fault, which leaves nothing pending. A copy that joins keeps what it had.
+      // The next result says so too, but by then there may be new edits.
+      const after = standing();
+      if (after.site_id !== before.site_id && after.synced_at !== before.synced_at && after.dirty === 0) await noteRestart(device);
     }
     checkFrontier(device);
   }
@@ -610,7 +705,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
 
   async function checkFinalState(): Promise<number> {
     const root = `${datasetRoot(DATASET)}/sites/`;
-    const cells: Cell[] = [];
+    const cells: Cell[] = forgetting ? everWritten() : [];
     let segments = 0;
     for (const [key, bytes] of store.allObjects()) {
       if (!key.startsWith(root)) continue;
@@ -618,7 +713,8 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       const parsed = name ? parseSegmentName(name) : undefined;
       if (!site || !parsed || parsed.kind === "snap" || folder !== parsed.kind || forged.has(key)) continue;
       try {
-        cells.push(...decodeSegment(bytes, { dataset: DATASET, site, name: name! }, fullKeyring).cells);
+        const decoded = decodeSegment(bytes, { dataset: DATASET, site, name: name! }, fullKeyring).cells;
+        if (!forgetting) cells.push(...decoded);
         segments += 1;
       } catch (error) {
         if (!(error instanceof ByobError)) throw error;
@@ -650,17 +746,31 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       conflicts: expectedConflicts(schema, cells),
     }]));
 
+    // Written once its writer had to know that the parent is deleted, so by then the parent may be
+    // forgotten. A row that names no parent the device knows is hidden, except where it was written.
+    const heardWithin = BigInt(forgetSettings.expireAfterMs + forgetSettings.delayMs) << 16n;
+    const lateChildren = !forgetting ? [] : [...winners.values()].filter((cell) => {
+      const parent = cell.table === "notes" && cell.column === "item" ? winners.get(cellKey({ table: "items", pk: cell.value, column: "-" })) : undefined;
+      return parent?.value === 0n && cell.hlc > parent.hlc + heardWithin;
+    }).map((cell) => `${canonicalValue(cell.pk)}|`);
+    const isLate = (table: string, row: string) => table === "notes" && lateChildren.some((child) => row.startsWith(child));
+
     for (const device of devices) {
-      const { rows: expectedRows, orphans, cells: expectedCells, losers: expectedLosers, conflicts: expectedList } = expected.get(device.schema)!;
+      const { rows: expectedRows, orphans, cells: allCells, losers: allLosers, conflicts: expectedList } = expected.get(device.schema)!;
       const dirty = device.database.prepare("SELECT count(*) AS n FROM byob_dirty").get() as { n: number };
       if (dirty.n !== 0) throw new InvariantViolation(`${device.name} still has ${dirty.n} pending cells`);
       const held = readAll(device.database, "SELECT tbl, pk, col, hlc, site, value FROM byob_cells").map(toCell);
       const actualCells = held.filter((cell) => !cell.column.includes("!")).map(canonicalCell).sort();
+      const rowOf = (key: string) => key.split("\u0000").slice(0, 2).join("\u0000");
+      const heldRows = new Set(actualCells.map(rowOf));
+      /** Rows it forgot: only deleted ones may go. */
+      const gone = new Set(forgetting ? [...winners.values()].filter((cell) => cell.column === "-" && cell.value === 0n).map((cell) => rowOf(cellKey(cell))).filter((row) => !heldRows.has(row)) : []);
+      const [expectedCells, expectedLosers] = [allCells, allLosers].map((keys) => keys.filter((key) => !gone.has(rowOf(key)))) as [string[], string[]];
       const heldLosers = losers(device.schema, held);
       if (!siteShared() && heldLosers.join("\n") !== expectedLosers.join("\n")) {
         throw new InvariantViolation(`${device.name} holds other losing values than the oracle:\n  got      ${heldLosers.join(" ; ")}\n  expected ${expectedLosers.join(" ; ")}`);
       }
-      const listed = (await device.engine.conflicts()).map((conflict) =>
+      const listed = (await device.engine.conflicts()).filter((conflict) => !conflict.unsent).map((conflict) =>
         [conflict.table, canonicalValue(conflict.pk), conflict.column, canonicalValue(conflict.value)].join("/")).sort();
       if (!siteShared() && listed.join("\n") !== expectedList.join("\n")) {
         throw new InvariantViolation(`${device.name} lists other conflicts than the oracle:\n  got      ${listed.join(" ; ")}\n  expected ${expectedList.join(" ; ")}`);
@@ -673,8 +783,8 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       for (const [table, spec] of Object.entries(comparable(device.schema))) {
         const columns = [spec.pk, ...Object.keys(spec.columns)].map(quoteIdentifier).join(", ");
         const actual = readAll(device.database, `SELECT ${columns} FROM ${quoteIdentifier(table)}`)
-          .map((row) => canonicalRow(Object.values(row))).filter((row) => !orphans[table]!.includes(row)).sort();
-        const expected = expectedRows[table] ?? [];
+          .map((row) => canonicalRow(Object.values(row))).filter((row) => !orphans[table]!.includes(row) && !isLate(table, row)).sort();
+        const expected = (expectedRows[table] ?? []).filter((row) => !isLate(table, row));
         if (actual.join("\n") !== expected.join("\n")) {
           throw new InvariantViolation(`${device.name} table ${table} differs from the oracle:\n  got      ${actual.join(" ; ")}\n  expected ${expected.join(" ; ")}`);
         }

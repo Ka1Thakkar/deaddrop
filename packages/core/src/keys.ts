@@ -22,7 +22,7 @@ import { compareBytes, decodeCbor, encodeCbor, type CborValue } from "./cbor.ts"
 import { KEY_LENGTH, NONCE_LENGTH, validateKeyring, type Keyring } from "./crypto.ts";
 import { ByobError } from "./errors.ts";
 import type { BlobStore, Random } from "./ports.ts";
-import { FORMAT_VERSION } from "./segment.ts";
+import { BASE_FORMAT_VERSION, FORMAT_VERSION } from "./segment.ts";
 
 /** Argon2id cost: memory in KiB, iterations, parallelism. */
 export interface KdfParams {
@@ -43,6 +43,18 @@ const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 export interface DatasetInfo {
   readonly encrypted: boolean;
+  /** Set once the dataset forgets deletions: see `enableForgetting`. */
+  readonly forgetting?: Forgetting;
+}
+
+/** How a dataset forgets deletions, the same for every device. Times in ms. */
+export interface Forgetting {
+  /** A device that has not completed a sync for this long starts again from storage. */
+  readonly expireAfterMs: number;
+  /** The longest that storage takes to show a file to every device, plus how far apart their clocks may be. */
+  readonly delayMs: number;
+  /** When it was turned on. */
+  readonly since: number;
 }
 
 export function datasetRoot(dataset: string): string {
@@ -54,7 +66,11 @@ export function datasetMarkerKey(dataset: string): string {
 }
 
 export function datasetMarkerBytes(dataset: string, info: DatasetInfo): Uint8Array {
-  return encodeCbor({ dataset, encrypted: info.encrypted, format: BigInt(FORMAT_VERSION) });
+  const { encrypted, forgetting } = info;
+  // Apps that only know format 1 refuse to write to a dataset that forgets.
+  if (!forgetting) return encodeCbor({ dataset, encrypted, format: BigInt(BASE_FORMAT_VERSION) });
+  const times = { delay: BigInt(forgetting.delayMs), expire: BigInt(forgetting.expireAfterMs), since: BigInt(forgetting.since) };
+  return encodeCbor({ dataset, encrypted, forget: times, format: BigInt(FORMAT_VERSION) });
 }
 
 /**
@@ -69,7 +85,14 @@ export function parseDatasetMarker(bytes: Uint8Array, dataset: string): DatasetI
   if (value["format"] > BigInt(FORMAT_VERSION)) throw new ByobError("BYOB_FORMAT_TOO_NEW", "Dataset format is newer than this build");
   const encrypted = value["encrypted"] ?? false;
   if (typeof encrypted !== "boolean") throw new ByobError("BYOB_FORMAT", "dataset.cbor is malformed");
-  return { encrypted };
+  const forgetting = value["forget"];
+  if (forgetting === undefined) return { encrypted };
+  const time = (name: string) => {
+    const field = isRecord(forgetting) ? forgetting[name] : undefined;
+    if (typeof field !== "bigint" || field < 1n || field > BigInt(Number.MAX_SAFE_INTEGER)) throw new ByobError("BYOB_FORMAT", "dataset.cbor is malformed");
+    return Number(field);
+  };
+  return { encrypted, forgetting: { expireAfterMs: time("expire"), delayMs: time("delay"), since: time("since") } };
 }
 
 /** What storage says about a dataset, or `undefined` if it does not exist (or is not visible yet). */

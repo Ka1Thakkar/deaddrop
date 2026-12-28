@@ -1,10 +1,13 @@
-/** Review of the values that `lww({ preserve: true })` columns kept. */
+/**
+ * Review of the values that `lww({ preserve: true })` columns kept, and of
+ * changes this device could not send because it was away too long.
+ */
 
 import { hlcPhysical } from "./hlc.ts";
 import type { SqlDriver, SqlValue } from "./ports.ts";
-import { EXISTS_COLUMN, isVersionOf, policyName, quoteText, runOf, settleVersions, tickAfter, versionColumn, type Schema } from "./schema.ts";
+import { EXISTS_COLUMN, isVersionOf, policyName, quoteIdentifier, quoteText, runOf, settleVersions, tickAfter, versionColumn, type Schema } from "./schema.ts";
 
-/** A value that lost to a concurrent edit, or whose row was deleted concurrently. */
+/** A value that lost to a concurrent edit, or whose row was deleted concurrently; or an unsent change. */
 export interface Conflict {
   readonly table: string;
   readonly pk: SqlValue;
@@ -17,6 +20,17 @@ export interface Conflict {
   readonly deleted: boolean;
   /** When the losing value was written, in ms, by its writer's hybrid clock. */
   readonly writtenAt: number;
+  /**
+   * Set for a change, of any column, that this device had not sent when it
+   * started again from storage (see `enableForgetting`). Only this device
+   * lists it, and it is not applied. To apply it, make the change again.
+   *
+   * - `value`: `value` was written to the column.
+   * - `added`: `value` was added to the counter.
+   * - `inserted`: the row was added, and no column of it is listed. `column` is `-`.
+   * - `deleted`: the row was deleted. `column` is `-`.
+   */
+  readonly unsent?: "value" | "added" | "inserted" | "deleted";
 }
 
 /** The current value of a deleted row, if whoever deleted it had not seen it. */
@@ -59,10 +73,31 @@ export async function listConflicts(db: SqlDriver, schema: Schema): Promise<Conf
       }
     }
   }
-  return conflicts;
+  return [...conflicts, ...(await listUnsent(db, schema))];
 }
 
-/** Mark a conflict as dealt with. Call inside a transaction. Returns whether it was still open. */
+async function listUnsent(db: SqlDriver, schema: Schema): Promise<Conflict[]> {
+  const listed: Conflict[] = [];
+  for (const row of await db.all("SELECT tbl, pk, col, kind, value, hlc FROM byob_unsent ORDER BY id")) {
+    const table = String(row["tbl"]);
+    const column = String(row["col"]);
+    const pk = row["pk"]!;
+    const spec = Object.hasOwn(schema, table) ? schema[table] : undefined;
+    const shown = spec && Object.hasOwn(spec.columns, column) ? quoteIdentifier(column) : "NULL";
+    const [held] = spec ? await db.all(`SELECT ${shown} AS current FROM ${quoteIdentifier(table)} WHERE ${quoteIdentifier(spec.pk)} = ?`, [pk]) : [];
+    listed.push({
+      table, pk, column, value: row["value"] ?? null, current: held?.["current"] ?? null, deleted: !held,
+      writtenAt: hlcPhysical(row["hlc"] as bigint), unsent: String(row["kind"]) as NonNullable<Conflict["unsent"]>,
+    });
+  }
+  return listed;
+}
+
+/** Returns whether it was still listed. */
+export async function settleUnsent(db: SqlDriver, { table, pk, column, value }: Pick<Conflict, "table" | "pk" | "column" | "value">): Promise<boolean> {
+  return (await db.run("DELETE FROM byob_unsent WHERE tbl = ? AND pk = ? AND col = ? AND value IS ?", [table, pk, column, value])).changes > 0;
+}
+
 // Staged, because statements name the same value in several places and not
 // every driver binds numbered parameters.
 const SETTLING_TABLE_SQL = `CREATE TEMP TABLE IF NOT EXISTS byob_settling (pk NOT NULL, value);
@@ -70,6 +105,7 @@ const SETTLING_TABLE_SQL = `CREATE TEMP TABLE IF NOT EXISTS byob_settling (pk NO
 const PK = "(SELECT pk FROM temp.byob_settling)";
 const VALUE = "(SELECT value FROM temp.byob_settling)";
 
+/** Mark a conflict as dealt with. Call inside a transaction. Returns whether it was still open. */
 export async function settleConflict(db: SqlDriver, conflict: Pick<Conflict, "table" | "pk" | "column" | "value">): Promise<boolean> {
   const { table, pk, column, value } = conflict;
   const open = `EXISTS (SELECT 1 FROM byob_cells WHERE tbl = ${quoteText(table)} AND pk = ${PK} AND ${isVersionOf("col", column)} AND value IS ${VALUE})`;

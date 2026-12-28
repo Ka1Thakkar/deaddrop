@@ -22,6 +22,12 @@ export type ByobErrorCode =
   | "BYOB_UNLOCK"
   /** A keyring's key differs from the key storage knows under that id. */
   | "BYOB_KEY_MISMATCH"
+  /**
+   * This device must start from storage, as a new one or because it was away too
+   * long, but storage does not hold everything readable yet. Nothing was
+   * changed: sync again later.
+   */
+  | "BYOB_NOT_READY"
   /** The dataset is encrypted and this device has no keyring, or the reverse. */
   | "BYOB_ENCRYPTION_MISMATCH"
   /** Storage refused the credentials, or they lack permission. */
