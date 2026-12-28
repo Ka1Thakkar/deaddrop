@@ -57,7 +57,8 @@ newest wins.
 
 If changes to a row arrive before the row itself, and the app then inserts that
 row, they add up as well: right after the insert, the column already shows the
-sum, not just the value inserted.
+sum, not just the value inserted. Do not put a `CHECK` on the column: a
+sum that breaks it makes the insert, or the next pull, fail.
 
 ## `custom(resolver)`
 
@@ -84,8 +85,8 @@ not there yet. A row whose parent never arrives shows only on devices that
 wrote it or already had it.
 
 If the app inserts a row that is waiting, the two merge like rows inserted on
-two devices. Counters and `custom` columns show the merged value after the next
-pull.
+two devices. Counters show the sum at once, and `custom` columns the resolver's
+choice after the next pull.
 
 ## Changing the schema
 

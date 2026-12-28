@@ -51,6 +51,9 @@ describe("custom(resolver)", () => {
     store.files.delete(creation![0]);
     await c.engine.pull();
     c.at(20, "INSERT INTO daily VALUES ('mon', 'late', 0)");
+    // Nor when the app writes again before it was shown that value.
+    c.at(21, "UPDATE daily SET quote = 'later'");
+    c.at(22, "INSERT OR REPLACE INTO daily VALUES ('mon', 'latest', 0)");
     store.files.set(...creation!);
     await settle(a, b, c);
     for (const device of [a, b, c]) expect(device.rows("SELECT quote FROM daily")).toEqual([["early"]]);

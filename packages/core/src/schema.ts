@@ -307,8 +307,9 @@ CREATE TABLE IF NOT EXISTS byob_parked (
 ) WITHOUT ROWID;
 -- Live rows this device has not shown: the row they belong to has not arrived,
 -- or, with an empty parent_tbl, a required column has no value. If the app
--- inserts such a row itself, columns whose policy combines values still have to
--- take in the rest: the row then names itself as parent until the next pull.
+-- inserts such a row itself, or one of which only later changes had arrived, a
+-- custom column still has to take in the other values: the row then names
+-- itself as parent until the next pull.
 CREATE TABLE IF NOT EXISTS byob_waiting (
   tbl TEXT NOT NULL,
   pk NOT NULL,
@@ -422,20 +423,21 @@ function captureColumn(table: string, pkExpr: string, column: string, policy: Co
   const known = `EXISTS (SELECT 1 FROM byob_cells e WHERE e.tbl = ${quoteText(table)} AND e.pk = ${pkExpr} AND e.col = '${EXISTS_COLUMN}')`;
   if (policy.kind === "counter") {
     const own = `${quoteText(`${column}+`)} || site_id`;
+    const sum = counterSum(table, pkExpr, column);
     // A row inserted again after a deletion starts from the value inserted, not on top of the old count.
-    // One inserted over a hidden row adds to it, and replaces only what was inserted here.
-    const replaced = `CASE WHEN ${hidden} OR NOT ${known} THEN 0
-      WHEN ${waits()} THEN coalesce((SELECT k.value FROM byob_cells k WHERE k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND k.col = ${own}), 0)
-      ELSE ${counterSum(table, pkExpr, column)} END`;
-    const delta = `NEW.${name} - ${statement === "update" ? `OLD.${name}` : replaced}`;
+    // One the user was not shown adds to it.
+    const delta = `NEW.${name} - ${statement === "update" ? `OLD.${name}` : `CASE WHEN ${hidden} OR NOT ${known} THEN 0 ELSE ${sum} END`}`;
+    // Showing the recorded count (see showCounts) is no change to it.
+    const counts = statement === "update" ? `${condition} AND NOT (NEW.${name} = ${sum} AND OLD.${name} <> ${sum})` : condition;
     return [
       `SELECT RAISE(ABORT, 'byob-sync: a counter column must hold an integer') WHERE typeof(NEW.${name}) <> 'integer';`,
       `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
-        SELECT ${quoteText(table)}, ${pkExpr}, ${own}, hlc, site_id, ${delta} FROM byob_site WHERE id = 1 AND ${condition}
+        SELECT ${quoteText(table)}, ${pkExpr}, ${own}, hlc, site_id, ${delta} FROM byob_site WHERE id = 1 AND ${counts}
         ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = byob_cells.value + excluded.value;`,
       `SELECT RAISE(ABORT, 'byob-sync: counter out of range') FROM byob_site s JOIN byob_cells k ON k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND k.col = ${quoteText(`${column}+`)} || s.site_id
         WHERE s.id = 1 AND (typeof(k.value) <> 'integer' OR k.value NOT BETWEEN -${MAX_CONTRIBUTION} AND ${MAX_CONTRIBUTION});`,
-      `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT ${quoteText(table)}, ${pkExpr}, ${own} FROM byob_site WHERE id = 1 AND ${condition};`,
+      `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT ${quoteText(table)}, ${pkExpr}, ${own} FROM byob_site s WHERE id = 1 AND ${condition}
+        AND EXISTS (SELECT 1 FROM byob_cells k WHERE k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND k.col = ${own} AND k.hlc = s.hlc);`,
     ];
   }
   const write = [
@@ -471,25 +473,26 @@ function captureColumn(table: string, pkExpr: string, column: string, policy: Co
   ];
 }
 
-/** Show counts that arrived before the row the app now inserted. Not a local change, so without capture. */
+/** Show counts that arrived before the row the app now inserted, or while it was hidden. */
 function showCounts(table: string, spec: TableSpec, pkExpr: string): string[] {
-  const counters = Object.entries(spec.columns).filter(([, policy]) => policy.kind === "counter").map(([column]) => column);
+  const counters = Object.entries(spec.columns).filter(([, policy]) => policy.kind === "counter").map(([column]) => [quoteIdentifier(column), counterSum(table, pkExpr, column)] as const);
   if (counters.length === 0) return [];
-  const differs = counters.map((column) => `${quoteIdentifier(column)} <> ${counterSum(table, pkExpr, column)}`).join(" OR ");
-  return [
-    `UPDATE byob_site SET capture = 0 WHERE id = 1;`,
-    `UPDATE ${quoteIdentifier(table)} SET ${counters.map((column) => `${quoteIdentifier(column)} = ${counterSum(table, pkExpr, column)}`).join(", ")}
-      WHERE ${quoteIdentifier(spec.pk)} = ${pkExpr} AND (${differs})
-        AND NOT EXISTS (SELECT 1 FROM byob_cells e WHERE e.tbl = ${quoteText(table)} AND e.pk = ${pkExpr} AND e.col = '${EXISTS_COLUMN}');`,
-    `UPDATE byob_site SET capture = 1 WHERE id = 1;`,
-  ];
+  return [`UPDATE ${quoteIdentifier(table)} SET ${counters.map(([name, sum]) => `${name} = ${sum}`).join(", ")}
+    WHERE ${quoteIdentifier(spec.pk)} = ${pkExpr} AND (${counters.map(([name, sum]) => `${name} <> ${sum}`).join(" OR ")});`];
 }
 
-/** The app inserted a row that may have been waiting. See `byob_waiting`. */
-function nowShown(table: string, spec: TableSpec, pkExpr: string): string {
-  const row = `WHERE tbl = ${quoteText(table)} AND pk = ${pkExpr}`;
-  const combines = Object.values(spec.columns).some((policy) => policy.kind === "custom" || policy.kind === "counter");
-  return combines ? `UPDATE byob_waiting SET parent_tbl = tbl, parent_pk = pk ${row};` : `DELETE FROM byob_waiting ${row};`;
+/** The app inserted a row of which it may not have been shown everything. See `byob_waiting`. Before the existence cell is written. */
+function nowShown(table: string, spec: TableSpec, pkExpr: string): string[] {
+  const row = `tbl = ${quoteText(table)} AND pk = ${pkExpr}`;
+  if (!Object.values(spec.columns).some((policy) => policy.kind === "custom")) return [`DELETE FROM byob_waiting WHERE ${row};`];
+  return [
+    `UPDATE byob_waiting SET parent_tbl = tbl, parent_pk = pk WHERE ${row};`,
+    `INSERT INTO byob_waiting (tbl, pk, parent_tbl, parent_pk)
+      SELECT ${quoteText(table)}, ${pkExpr}, ${quoteText(table)}, ${pkExpr}
+      WHERE NOT EXISTS (SELECT 1 FROM byob_cells WHERE ${row} AND col = '${EXISTS_COLUMN}')
+        AND EXISTS (SELECT 1 FROM byob_cells WHERE ${row} AND site <> ${ME})
+      ON CONFLICT (tbl, pk) DO NOTHING;`,
+  ];
 }
 
 function changed(column: string): string {
@@ -503,7 +506,7 @@ function triggerNames(table: string): readonly string[] {
 
 /** Drop and recreate the capture triggers so they always match the registration. */
 export function triggersSql(table: string, spec: TableSpec, shapes: Readonly<Record<string, ColumnShape>> = {}): string {
-  const canWait = spec.parent !== undefined || Object.values(shapes).some((shape) => shape.required);
+  const canWait = mayWait(spec, shapes);
   const t = quoteIdentifier(table);
   const pk = quoteIdentifier(spec.pk);
   const columns = Object.entries(spec.columns);
@@ -513,10 +516,10 @@ export function triggersSql(table: string, spec: TableSpec, shapes: Readonly<Rec
     STAMP_SQL,
     ...columns.flatMap(([column, policy]) => captureColumn(table, newPk, column, policy, "insert", canWait)),
     ...showCounts(table, spec, newPk),
-    // Last: the columns above look at whether the row existed before.
+    ...(canWait ? nowShown(table, spec, newPk) : []),
+    // Last: everything above looks at whether the row existed before.
     upsertCell(table, newPk, EXISTS_COLUMN, "1"),
     markDirty(table, newPk, EXISTS_COLUMN),
-    ...(canWait ? [nowShown(table, spec, newPk)] : []),
   ];
   const updateBody = [
     `SELECT RAISE(ABORT, 'byob-sync: the primary key of a synced row cannot change') WHERE OLD.${pk} IS NOT NEW.${pk};`,
@@ -546,6 +549,11 @@ export interface ColumnShape {
 }
 
 export type TableShapes = Readonly<Record<string, Readonly<Record<string, ColumnShape>>>>;
+
+/** Whether rows of a table can be in `byob_waiting`. */
+export function mayWait(spec: TableSpec, shapes: Readonly<Record<string, ColumnShape>>): boolean {
+  return spec.parent !== undefined || Object.values(shapes).some((shape) => shape.required) || Object.values(spec.columns).some((policy) => policy.kind === "custom");
+}
 
 /** The cells that give `column` its present value in the app table, stamped with the site's clock `s`. */
 function initialCells(table: string, column: string, policy: ColumnPolicy): { col: string; value: string; condition?: string }[] {
