@@ -409,7 +409,9 @@ function keepUnseen(table: string, pkExpr: string, column: string, condition: st
 /**
  * Capture one column's new value; `condition` says whether it changed.
  * `canWait`: rows of this table can be in `byob_waiting`. Inserting over one is
- * a concurrent insert: the user was not shown what is there.
+ * a concurrent insert: the user was not shown what is there. So is inserting a
+ * row without an existence cell, when files with later changes to it arrived
+ * before the one that created it.
  */
 function captureColumn(table: string, pkExpr: string, column: string, policy: ColumnPolicy, statement: "insert" | "update", canWait: boolean): string[] {
   const condition = statement === "update" ? changed(column) : "1";
@@ -417,14 +419,15 @@ function captureColumn(table: string, pkExpr: string, column: string, policy: Co
   const waits = (which = "") => (canWait ? `EXISTS (SELECT 1 FROM byob_waiting q WHERE q.tbl = ${quoteText(table)} AND q.pk = ${pkExpr}${which})` : "0");
   const insertedHere = ` AND q.parent_tbl = ${quoteText(table)} AND q.parent_pk = ${pkExpr}`;
   const hidden = `(${waits()} AND NOT ${waits(insertedHere)})`;
+  const known = `EXISTS (SELECT 1 FROM byob_cells e WHERE e.tbl = ${quoteText(table)} AND e.pk = ${pkExpr} AND e.col = '${EXISTS_COLUMN}')`;
   if (policy.kind === "counter") {
     const own = `${quoteText(`${column}+`)} || site_id`;
     // A row inserted again after a deletion starts from the value inserted, not on top of the old count.
     // One inserted over a hidden row adds to it, and replaces only what was inserted here.
-    const replaced = `CASE WHEN ${hidden} THEN 0
+    const replaced = `CASE WHEN ${hidden} OR NOT ${known} THEN 0
       WHEN ${waits()} THEN coalesce((SELECT k.value FROM byob_cells k WHERE k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND k.col = ${own}), 0)
       ELSE ${counterSum(table, pkExpr, column)} END`;
-    const delta = `NEW.${name} - ${statement === "update" ? `OLD.${name}` : canWait ? replaced : counterSum(table, pkExpr, column)}`;
+    const delta = `NEW.${name} - ${statement === "update" ? `OLD.${name}` : replaced}`;
     return [
       `SELECT RAISE(ABORT, 'byob-sync: a counter column must hold an integer') WHERE typeof(NEW.${name}) <> 'integer';`,
       `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
@@ -451,11 +454,12 @@ function captureColumn(table: string, pkExpr: string, column: string, policy: Co
   // Whether the user had seen the current value, and the other live ones. A
   // custom column shows the resolver's choice only once the row stops waiting.
   const custom = policy.kind === "custom";
-  const seen = statement === "update" ? `w.site <> ${ME} AND ${condition}` : custom ? `(w.site = ${ME} OR NOT ${waits()})` : visible;
-  const seenOthers = custom ? `${condition} AND NOT ${waits()}` : `value IS ${current} AND ${statement === "update" ? condition : visible}`;
-  const unseen = custom ? (canWait ? `NOT ${seen}` : undefined) : `NOT ${visible}`;
+  const shown = statement === "update" ? `NOT ${waits()}` : `(${known} AND NOT ${waits()})`;
+  const seen = statement === "update" ? `w.site <> ${ME} AND ${condition}` : custom ? `(w.site = ${ME} OR ${shown})` : visible;
+  const seenOthers = custom ? `${condition} AND ${shown}` : `value IS ${current} AND ${statement === "update" ? condition : visible}`;
+  const unseen = `NOT ${custom ? seen : visible}`;
   return [
-    ...(statement === "insert" && unseen ? keepUnseen(table, pkExpr, column, unseen) : []),
+    ...(statement === "insert" ? keepUnseen(table, pkExpr, column, unseen) : []),
     supersede(table, pkExpr, column, seen),
     ...settleVersions(table, pkExpr, column, seenOthers),
     `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
@@ -464,6 +468,20 @@ function captureColumn(table: string, pkExpr: string, column: string, policy: Co
         value = CASE WHEN ${continues} THEN byob_cells.value ELSE excluded.value END;`,
     markDirty(table, pkExpr, runColumn(column), condition),
     ...write,
+  ];
+}
+
+/** Show counts that arrived before the row the app now inserted. Not a local change, so without capture. */
+function showCounts(table: string, spec: TableSpec, pkExpr: string): string[] {
+  const counters = Object.entries(spec.columns).filter(([, policy]) => policy.kind === "counter").map(([column]) => column);
+  if (counters.length === 0) return [];
+  const differs = counters.map((column) => `${quoteIdentifier(column)} <> ${counterSum(table, pkExpr, column)}`).join(" OR ");
+  return [
+    `UPDATE byob_site SET capture = 0 WHERE id = 1;`,
+    `UPDATE ${quoteIdentifier(table)} SET ${counters.map((column) => `${quoteIdentifier(column)} = ${counterSum(table, pkExpr, column)}`).join(", ")}
+      WHERE ${quoteIdentifier(spec.pk)} = ${pkExpr} AND (${differs})
+        AND NOT EXISTS (SELECT 1 FROM byob_cells e WHERE e.tbl = ${quoteText(table)} AND e.pk = ${pkExpr} AND e.col = '${EXISTS_COLUMN}');`,
+    `UPDATE byob_site SET capture = 1 WHERE id = 1;`,
   ];
 }
 
@@ -494,6 +512,7 @@ export function triggersSql(table: string, spec: TableSpec, shapes: Readonly<Rec
   const insertBody = [
     STAMP_SQL,
     ...columns.flatMap(([column, policy]) => captureColumn(table, newPk, column, policy, "insert", canWait)),
+    ...showCounts(table, spec, newPk),
     // Last: the columns above look at whether the row existed before.
     upsertCell(table, newPk, EXISTS_COLUMN, "1"),
     markDirty(table, newPk, EXISTS_COLUMN),

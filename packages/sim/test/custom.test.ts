@@ -38,6 +38,24 @@ describe("custom(resolver)", () => {
     for (const device of [a, b]) expect(device.rows("SELECT quote FROM daily")).toEqual([["changed my mind"]]);
   });
 
+  it("does not replace a value that arrived before the row it belongs to", async () => {
+    const store = memoryStore();
+    const [a, b, c] = [await openDevice(store, EARLIEST, DDL), await openDevice(store, EARLIEST, DDL), await openDevice(store, EARLIEST, DDL)];
+    a.at(1, "INSERT INTO daily VALUES ('mon', 'first', 0)");
+    await a.engine.sync();
+    const [creation] = [...store.files].filter(([key]) => key.endsWith(".seg"));
+    await b.engine.sync();
+    b.at(10, "UPDATE daily SET quote = 'early'");
+    await b.engine.sync();
+    // c gets b's file first, so it does not know the row exists.
+    store.files.delete(creation![0]);
+    await c.engine.pull();
+    c.at(20, "INSERT INTO daily VALUES ('mon', 'late', 0)");
+    store.files.set(...creation!);
+    await settle(a, b, c);
+    for (const device of [a, b, c]) expect(device.rows("SELECT quote FROM daily")).toEqual([["early"]]);
+  });
+
   it("converges even when the resolver is neither commutative nor associative", async () => {
     const first: Resolver = (a) => a;
     const odd: Resolver = (a, b) => (String(a.value).length % 2 ? b : a);
