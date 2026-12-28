@@ -38,6 +38,7 @@ import {
 
 export interface MergePlan {
   readonly schema: Schema;
+  readonly shapes: TableShapes;
   /** The merge script, leaving out tables that nothing staged can change: SQLite compiles all of it every time. */
   sqlFor(staged: ReadonlySet<string>): string;
 }
@@ -46,6 +47,7 @@ export function mergePlan(schema: Schema, hooks: TestHooks = {}, shapes: TableSh
   const scripts = new Map<string, string>();
   return {
     schema,
+    shapes,
     sqlFor(staged) {
       const tables = Object.keys(schema).filter((table) => {
         const parent = schema[table]!.parent?.table;
@@ -295,12 +297,14 @@ export async function releaseWaiting(db: SqlDriver, plan: MergePlan): Promise<Re
   return projectAgain(db, plan, ARRIVED_PARENTS);
 }
 
+const RECHECKED_TABLE_SQL = `CREATE TEMP TABLE IF NOT EXISTS byob_rechecked (tbl TEXT NOT NULL, pk NOT NULL);
+  DELETE FROM temp.byob_rechecked;`;
+
 /** After an upgrade, which may have dropped the reason: project every waiting row again. Call inside a transaction. */
 export async function recheckWaiting(db: SqlDriver, plan: MergePlan): Promise<ResolverErrors> {
   if ((await db.all("SELECT 1 FROM byob_waiting LIMIT 1")).length === 0) return new Map();
   // The projection clears only the entries of tables that still have a reason to wait.
-  await db.exec(`CREATE TEMP TABLE IF NOT EXISTS byob_rechecked (tbl TEXT NOT NULL, pk NOT NULL);
-    DELETE FROM temp.byob_rechecked;
+  await db.exec(`${RECHECKED_TABLE_SQL}
     INSERT INTO temp.byob_rechecked SELECT tbl, pk FROM byob_waiting WHERE tbl IN (${Object.keys(plan.schema).map(quoteText).join(", ")});
     DELETE FROM byob_waiting WHERE (tbl, pk) IN (SELECT tbl, pk FROM temp.byob_rechecked);`);
   return projectAgain(db, plan, "SELECT tbl, pk FROM temp.byob_rechecked");
@@ -315,6 +319,32 @@ async function projectAgain(db: SqlDriver, plan: MergePlan, rows: string): Promi
 
 export async function parentsArrived(db: SqlDriver): Promise<boolean> {
   return (await db.all(`${ARRIVED_PARENTS} LIMIT 1`)).length > 0;
+}
+
+/**
+ * After `byob_cells` was replaced: take rows out of the app tables that a new
+ * device would not show, because they are not live, or miss a required value.
+ * Call inside a transaction.
+ */
+export async function sweepRows(db: SqlDriver, plan: MergePlan): Promise<ResolverErrors> {
+  const cell = (table: string, pk: string, column: string) => `EXISTS (SELECT 1 FROM byob_cells c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${pk} AND c.col = ${quoteText(column)}`;
+  const tables = Object.entries(plan.schema).map(([table, spec]) => {
+    const pk = `${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)}`;
+    const required = Object.keys(spec.columns).filter((column) => plan.shapes[table]?.[column]?.required);
+    const incomplete = required.map((column) => `NOT ${cell(table, pk, column)})`).join(" OR ") || "0";
+    return { table, pk, live: `${cell(table, pk, EXISTS_COLUMN)} AND c.value = 1)`, incomplete };
+  });
+  await execCaptureOff(db, [
+    ...CAPTURE_OFF,
+    RECHECKED_TABLE_SQL,
+    ...tables.flatMap(({ table, pk, live, incomplete }) => [
+      `INSERT INTO temp.byob_rechecked SELECT ${quoteText(table)}, ${pk} FROM ${quoteIdentifier(table)} WHERE ${live} AND (${incomplete});`,
+      `DELETE FROM ${quoteIdentifier(table)} WHERE NOT ${live} OR ${incomplete};`,
+    ]),
+    ...CAPTURE_ON,
+  ].join("\n"));
+  // Now that they are not shown, this makes them wait.
+  return projectAgain(db, plan, "SELECT tbl, pk FROM temp.byob_rechecked");
 }
 
 async function execCaptureOff(db: SqlDriver, sql: string): Promise<void> {

@@ -62,7 +62,7 @@ describe("validateTarget", () => {
 
   it("fails with BYOB_FORMAT_TOO_NEW for a dataset written by a newer format", async () => {
     const store = memory();
-    await store.put("byob/v1/notes/dataset.cbor", encodeCbor({ dataset: "notes", format: 2n }));
+    await store.put("byob/v1/notes/dataset.cbor", encodeCbor({ dataset: "notes", format: 3n }));
     expect(await code(validateTarget({ store, random: counter(), dataset: "notes" }))).toBe("BYOB_FORMAT_TOO_NEW");
   });
 });

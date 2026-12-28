@@ -20,7 +20,7 @@
  */
 
 import { validateKeyring, type Keyring } from "./crypto.ts";
-import { checkKeyring, datasetMarkerBytes, datasetMarkerKey, datasetRoot, parseDatasetMarker } from "./keys.ts";
+import { checkKeyring, datasetMarkerBytes, datasetMarkerKey, datasetRoot, parseDatasetMarker, type Forgetting } from "./keys.ts";
 import { ByobError, type ByobErrorCode } from "./errors.ts";
 import { forEachLimit, parseKey, type ParsedKey } from "./files.ts";
 import type { BlobStore, Clock, Random, SqlDriver, SqlRow, SqlValue } from "./ports.ts";
@@ -28,6 +28,7 @@ import {
   BYOB_TABLES_SQL,
   EXISTS_COLUMN,
   INCOMING_TABLE_SQL,
+  NOW_MS_SQL,
   STAMP_SQL,
   backfillColumnSql,
   backfillSql,
@@ -46,8 +47,9 @@ import {
   type TableSpec,
   type TestHooks,
 } from "./schema.ts";
-import { listConflicts, settleConflict, type Conflict } from "./conflicts.ts";
-import { foldSql, mergeIncoming, mergePlan, parentsArrived, recheckWaiting, releaseWaiting, type MergePlan, type ResolverErrors } from "./merge.ts";
+import { listConflicts, settleConflict, settleUnsent, type Conflict } from "./conflicts.ts";
+import { DEFAULT_DELAY_MS, FORGET_ALL_SQL, KEEP_UNSENT_SQL, PRUNE_UNSENT_SQL, dropOwnSql, forgetRows, forgottenOwn, raiseStampsSql, refuseSql, stampAt, waitMs } from "./forget.ts";
+import { foldSql, mergeIncoming, mergePlan, parentsArrived, recheckWaiting, releaseWaiting, sweepRows, type MergePlan, type ResolverErrors } from "./merge.ts";
 import { encodeCbor } from "./cbor.ts";
 import { MAX_SEGMENT_BYTES, decodeSegment, encodeSegment, toHex, type Cell, type Segment } from "./segment.ts";
 
@@ -130,9 +132,28 @@ export interface PullResult {
   readonly resolverErrors?: readonly ByobError[];
   /** Set when this database was found to be a restored or cloned copy and took a new site id. */
   readonly newSiteId?: string;
+  /**
+   * Set when this device had not completed a sync for too long, in a dataset
+   * that forgets deletions, and so started again from storage. How many of its
+   * changes had not been sent: `conflicts()` lists them.
+   */
+  readonly restarted?: { readonly unsent: number };
+}
+
+/** What a pull ran into. `blocked`: files not merged that may still be, so the pull is not complete. */
+interface Counts {
+  applied: number;
+  unreadable: number;
+  tooNew: number;
+  rejected: number;
+  vanished: number;
+  blocked: number;
 }
 
 const REJECTED_CODES: ReadonlySet<ByobErrorCode> = new Set(["BYOB_PLAINTEXT", "BYOB_KEY_REQUIRED", "BYOB_KEY_UNKNOWN", "BYOB_DECRYPT"]);
+
+/** Not written by a device of this dataset, whatever happens next. */
+const FORGED_CODES: ReadonlySet<ByobErrorCode> = new Set(["BYOB_PLAINTEXT", "BYOB_DECRYPT"]);
 
 export interface FlushResult {
   readonly cells: number;
@@ -147,6 +168,10 @@ export interface FlushResult {
   readonly snapshot?: string;
   /** Files of this site deleted because a checkpoint or snapshot old enough replaces them. */
   readonly deleted?: number;
+  /** Deleted rows forgotten: see `enableForgetting`. */
+  readonly forgotten?: number;
+  /** Set when this device first had to start again from storage: see `PullResult.restarted`. */
+  readonly restarted?: PullResult["restarted"];
 }
 
 const DATASET_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -297,6 +322,12 @@ export class SyncEngine {
   #checkedFor: string | undefined;
   /** Overlapping calls take turns: a sync the user asked for and one from a loop, say. */
   readonly #oneAtATime = taskQueue();
+  /** When the last pull began, if it merged everything there was. */
+  #pulledAt: number | undefined;
+  /** That this device started again, until a call that succeeds has said so. */
+  #restarted: PullResult["restarted"];
+  /** Why the last pull could not read whether the dataset forgets deletions. */
+  #settingsError: ByobError | undefined;
 
   /** Use `openSync`, which prepares the database first. */
   constructor(options: SyncOptions, plan: MergePlan, resolverErrors: ResolverErrors = new Map()) {
@@ -314,15 +345,17 @@ export class SyncEngine {
   /** Pull, then flush, listing storage once for both. */
   async sync(): Promise<{ readonly pull: PullResult; readonly flush: FlushResult }> {
     return this.#oneAtATime(async () => {
-      const { result: pull, keys } = await this.#pull();
+      const { result, keys } = await this.#pull();
       const flush = await this.#flush(keys);
-      return { pull, flush };
+      return { pull: this.#withRestart(result), flush };
     });
   }
 
   /**
    * Values that `lww({ preserve: true })` columns kept for review, because
-   * they lost to a concurrent edit or their row was deleted concurrently.
+   * they lost to a concurrent edit or their row was deleted concurrently. And
+   * changes of any column that this device could not send, because it was away
+   * too long: see `Conflict.unsent`.
    */
   async conflicts(): Promise<Conflict[]> {
     return listConflicts(this.#options.db, this.#options.schema);
@@ -336,6 +369,7 @@ export class SyncEngine {
    */
   async resolveConflict(conflict: Pick<Conflict, "table" | "pk" | "column" | "value">): Promise<boolean> {
     const { db, schema } = this.#options;
+    if (await db.transaction(() => settleUnsent(db, conflict))) return true;
     const spec = Object.hasOwn(schema, conflict.table) ? schema[conflict.table] : undefined;
     const policy = spec && Object.hasOwn(spec.columns, conflict.column) ? spec.columns[conflict.column] : undefined;
     if (!policy || policyName(policy) !== "preserve") {
@@ -350,13 +384,17 @@ export class SyncEngine {
    * segments.
    */
   async pull(): Promise<PullResult> {
-    return this.#oneAtATime(async () => (await this.#pull()).result);
+    return this.#oneAtATime(async () => this.#withRestart((await this.#pull()).result));
   }
 
   async #pull(): Promise<{ result: PullResult; keys: readonly string[] }> {
     const { db, store } = this.#options;
     const sitesPrefix = `${this.#root}/sites/`;
-    const keys = await store.list(sitesPrefix);
+    this.#pulledAt = undefined;
+    const startedAt = await this.#now();
+    const [keys, forgetting] = await Promise.all([store.list(sitesPrefix), this.#forgetting()]);
+    const standing = forgetting ? await this.#standing(forgetting, startedAt) : "member";
+    if (standing === "expired") return { result: await this.#startAgain(keys, startedAt), keys };
     // Before merging: what a copy wrote under the old site id must not meet
     // what the original wrote under it since.
     const newSiteId = await this.#rotateIfCopied(keys);
@@ -365,12 +403,9 @@ export class SyncEngine {
       .map((key) => parseKey(sitesPrefix, key))
       .filter((candidate): candidate is ParsedKey => candidate !== undefined && !applied.has(candidate.key))
       .sort((a, b) => (a.site < b.site ? -1 : a.site > b.site ? 1 : a.seq - b.seq));
-    const counts: { applied: number; unreadable: number; tooNew: number; rejected: number; vanished: number; snapshot?: string } =
-      { applied: 0, unreadable: 0, tooNew: 0, rejected: 0, vanished: 0 };
-    if (applied.size === 0) {
-      const snapshot = await this.#bootstrap(candidates, applied, counts);
-      if (snapshot) counts.snapshot = snapshot;
-    }
+    const counts: Counts = { applied: 0, unreadable: 0, tooNew: 0, rejected: 0, vanished: 0, blocked: 0 };
+    const joining = standing === "new" ? { raiseTo: startedAt - forgetting!.expireAfterMs, at: startedAt } : undefined;
+    const snapshot = applied.size === 0 || joining ? await this.#bootstrap(candidates, applied, counts, joining) : undefined;
     // Fetch and verify up to FETCH_CONCURRENCY files ahead, but apply them
     // one at a time, in order: checkpoints first, then the segments they
     // do not cover.
@@ -395,9 +430,116 @@ export class SyncEngine {
       });
     }
     counts.vanished = await this.#reconcileApplied(keys, applied);
+    return { result: this.#pulled(startedAt, counts, { ...(snapshot ? { snapshot } : {}), ...(newSiteId ? { newSiteId } : {}) }), keys };
+  }
+
+  /** The result of a pull that began at `startedAt`. */
+  #pulled(startedAt: number, { blocked, ...counts }: Counts, more: Partial<PullResult>): PullResult {
+    if (blocked === 0) this.#pulledAt = startedAt;
     const resolverErrors = [...this.#resolverErrors.values()];
     this.#resolverErrors.clear();
-    return { result: { ...counts, ...(resolverErrors.length > 0 ? { resolverErrors } : {}), ...(newSiteId ? { newSiteId } : {}) }, keys };
+    return { ...counts, ...(resolverErrors.length > 0 ? { resolverErrors } : {}), ...more };
+  }
+
+  /** The time the capture triggers go by. */
+  async #now(): Promise<number> {
+    return Number((await this.#options.db.all(`SELECT ${NOW_MS_SQL} AS now FROM byob_site WHERE id = 1`))[0]!["now"]);
+  }
+
+  async #life(): Promise<{ syncedAt?: number; floor?: number; forgetting?: Forgetting }> {
+    const [row] = await this.#options.db.all("SELECT synced_at, floor, expire_ms, delay_ms, since FROM byob_life WHERE id = 1");
+    const { synced_at: syncedAt, floor, expire_ms: expire, delay_ms: delay, since } = row!;
+    return {
+      ...(syncedAt !== null ? { syncedAt: Number(syncedAt) } : {}),
+      ...(floor !== null ? { floor: Number(floor) } : {}),
+      ...(expire !== null ? { forgetting: { expireAfterMs: Number(expire), delayMs: Number(delay), since: Number(since) } } : {}),
+    };
+  }
+
+  /**
+   * How this dataset forgets deletions, if it does. Every device that knows
+   * puts it back when storage lost it: a new device that does not see
+   * `dataset.cbor` yet may have written another.
+   */
+  async #forgetting(): Promise<Forgetting | undefined> {
+    const { db, store, dataset } = this.#options;
+    this.#settingsError = undefined;
+    const known = (await this.#life()).forgetting;
+    const marker = await store.get(datasetMarkerKey(dataset));
+    if (!marker) return known;
+    try {
+      const info = parseDatasetMarker(marker, dataset);
+      const { forgetting } = info;
+      if (!forgetting && known) await store.put(datasetMarkerKey(dataset), datasetMarkerBytes(dataset, { ...info, forgetting: known }));
+      if (!forgetting || known) return known;
+      await db.run("UPDATE byob_life SET expire_ms = ?, delay_ms = ?, since = ? WHERE id = 1", [forgetting.expireAfterMs, forgetting.delayMs, forgetting.since].map(BigInt));
+      return forgetting;
+    } catch (error) {
+      if (!(error instanceof ByobError)) throw error;
+      // Reading on is harmless. Writing is not, if this device should have expired.
+      if (!known) this.#settingsError = error;
+      return known;
+    }
+  }
+
+  /**
+   * In a dataset that forgets deletions: is this device up to date enough to
+   * merge and write (`member`), was nothing it holds ever sent or received (`new`), or was it away too long, so that it may hold deleted rows (`expired`)?
+   */
+  async #standing({ expireAfterMs }: Forgetting, now: number): Promise<"member" | "new" | "expired"> {
+    const { db } = this.#options;
+    const { syncedAt, floor } = await this.#life();
+    if (syncedAt !== undefined && now - syncedAt <= expireAfterMs) {
+      if (floor === undefined) await db.run("UPDATE byob_life SET floor = 0 WHERE id = 1");
+      return "member";
+    }
+    // It was away too long, never completed a sync, or none since the app was updated.
+    const [known] = await db.all(`SELECT EXISTS (SELECT 1 FROM byob_applied)
+      OR EXISTS (SELECT 1 FROM byob_cells c WHERE NOT EXISTS (SELECT 1 FROM byob_dirty d WHERE d.tbl = c.tbl AND d.pk = c.pk AND d.col = c.col)) AS any`);
+    return known!["any"] === 0n ? "new" : "expired";
+  }
+
+  /**
+   * This device was away too long: replace all it holds by what storage holds,
+   * in one transaction, as a new site. Nothing it had not sent is sent; that
+   * is kept for review. Reads everything into memory first, so that a file
+   * that is missing or unreadable changes nothing.
+   */
+  async #startAgain(keys: readonly string[], startedAt: number): Promise<PullResult> {
+    const { db, random } = this.#options;
+    const sitesPrefix = `${this.#root}/sites/`;
+    const candidates = keys.map((key) => parseKey(sitesPrefix, key)).filter((candidate) => candidate !== undefined);
+    const counts: Counts = { applied: 0, unreadable: 0, tooNew: 0, rejected: 0, vanished: 0, blocked: 0 };
+    const start = await this.#readSnapshot(candidates, counts);
+    const done = new Set(start?.covered);
+    const files: { key: string; segment: Segment; covered: readonly string[] }[] = [];
+    for (const kind of ["ckpt", "seg"] as const) {
+      const wanted = candidates.filter((candidate) => candidate.kind === kind && !done.has(candidate.key));
+      await inOrder(wanted, FETCH_CONCURRENCY, (candidate) => this.#read(candidate, counts), async ({ key, site }, segment) => {
+        if (!segment) return;
+        const covered = (segment.covers ?? []).map((name) => `${sitesPrefix}${site}/seg/${name}`);
+        files.push({ key, segment, covered });
+        for (const coveredKey of covered) done.add(coveredKey);
+      });
+    }
+    if (counts.blocked > 0 || (!start && files.length === 0)) {
+      throw new ByobError("BYOB_NOT_READY", `This device was away too long and must start again from storage, which ${counts.blocked > 0 ? `has ${counts.blocked} files it cannot read yet` : "is empty"}`);
+    }
+    const newSiteId = newId(random);
+    const unsent = await db.transaction(async () => {
+      await db.exec(`${KEEP_UNSENT_SQL}\n${FORGET_ALL_SQL}`);
+      await db.run("UPDATE byob_site SET site_id = ?, last_seq = 0, own_seq = 0, snap_seq = 0, snap_applied = applied_total WHERE id = 1", [newSiteId]);
+      await db.run("UPDATE byob_life SET floor = NULL, synced_at = ? WHERE id = 1", [BigInt(startedAt)]);
+      if (start) await this.#merge(start.segment, start.key, start.covered);
+      await db.run("UPDATE byob_life SET floor = ? WHERE id = 1", [BigInt(start?.segment.floor ?? 0)]);
+      for (const { segment, key, covered } of files) await this.#merge(segment, key, covered);
+      collect(this.#resolverErrors, await sweepRows(db, this.#plan));
+      await db.exec(PRUNE_UNSENT_SQL);
+      return Number((await db.all("SELECT count(*) AS n FROM byob_unsent"))[0]!["n"]);
+    });
+    this.#restarted = { unsent };
+    counts.applied = files.length + (start ? 1 : 0);
+    return this.#pulled(startedAt, counts, { ...(start ? { snapshot: start.key } : {}), newSiteId });
   }
 
   /**
@@ -461,22 +603,57 @@ export class SyncEngine {
   }
 
   /**
-   * A database that has applied nothing yet starts from the first readable
-   * snapshot, newest seq first, and records its frontier as applied.
+   * A database that has applied nothing yet starts from a snapshot, and
+   * records its frontier as applied. In a dataset that forgets deletions it
+   * also takes over the snapshot's floor (`joining`).
    */
-  async #bootstrap(candidates: readonly ParsedKey[], applied: Set<string>, counts: { applied: number; unreadable: number; tooNew: number; rejected: number }): Promise<string | undefined> {
+  async #bootstrap(candidates: readonly ParsedKey[], applied: Set<string>, counts: Counts, joining?: { raiseTo: number; at: number }): Promise<string | undefined> {
+    const { db } = this.#options;
+    const start = await this.#readSnapshot(candidates, counts);
+    if (!start && !joining) return undefined;
+    await db.transaction(async () => {
+      if (joining) {
+        await db.run("UPDATE byob_life SET floor = NULL WHERE id = 1");
+        await db.exec(raiseStampsSql(Math.max(0, joining.raiseTo)));
+      }
+      if (start) await this.#merge(start.segment, start.key, start.covered);
+      if (joining) await db.run("UPDATE byob_life SET floor = ?, synced_at = ? WHERE id = 1", [start?.segment.floor ?? 0, joining.at].map(BigInt));
+    });
+    if (!start) return undefined;
+    for (const key of [start.key, ...start.covered]) applied.add(key);
+    counts.applied += 1;
+    return start.key;
+  }
+
+  /**
+   * The first readable snapshot, highest floor first, then newest. One with a
+   * floor may not be passed over while it could still become readable: others
+   * may have stopped publishing the deletions that only it accounts for.
+   */
+  async #readSnapshot(candidates: readonly ParsedKey[], counts: Counts): Promise<{ key: string; segment: Segment; covered: readonly string[] } | undefined> {
     const sitesPrefix = `${this.#root}/sites/`;
-    const snapshots = candidates.filter((candidate) => candidate.kind === "snap").sort((a, b) => b.seq - a.seq || (a.key < b.key ? -1 : 1));
+    const snapshots = candidates.filter((candidate) => candidate.kind === "snap")
+      .sort((a, b) => (b.floor ?? -1) - (a.floor ?? -1) || b.seq - a.seq || (a.key < b.key ? -1 : 1));
     for (const snapshot of snapshots) {
+      const before = counts.blocked;
       const segment = await this.#read(snapshot, counts);
-      if (!segment) continue;
-      const frontier = (segment.frontier ?? []).map((entry) => sitesPrefix + entry);
-      await this.#apply(segment, snapshot.key, frontier);
-      for (const key of [snapshot.key, ...frontier]) applied.add(key);
-      counts.applied += 1;
-      return snapshot.key;
+      if (segment) return { key: snapshot.key, segment, covered: (segment.frontier ?? []).map((entry) => sitesPrefix + entry) };
+      if (snapshot.floor !== undefined && counts.blocked > before) {
+        throw new ByobError("BYOB_NOT_READY", `The snapshot a new device must start from cannot be read yet: ${snapshot.key}`);
+      }
+      // Without a floor it is only a shortcut.
+      counts.blocked = before;
     }
     return undefined;
+  }
+
+  /** Has this file been unreadable for longer than storage takes to show one? Then it will stay so, for everyone. */
+  async #isBroken(key: string): Promise<boolean> {
+    const { db } = this.#options;
+    const now = await this.#now();
+    await db.run("INSERT OR IGNORE INTO byob_unreadable (key, at) VALUES (?, ?)", [key, BigInt(now)]);
+    const [row] = await db.all("SELECT at FROM byob_unreadable WHERE key = ?", [key]);
+    return now - Number(row!["at"]) > ((await this.#life()).forgetting?.delayMs ?? DEFAULT_DELAY_MS);
   }
 
   /**
@@ -484,7 +661,7 @@ export class SyncEngine {
    * and return undefined. A failed fetch is thrown: storage refused or broke,
    * so the sync must fail, not pass as one with a file missing.
    */
-  async #read(candidate: ParsedKey, counts: { unreadable: number; tooNew: number; rejected: number }): Promise<Segment | undefined> {
+  async #read(candidate: ParsedKey, counts: Counts): Promise<Segment | undefined> {
     const { db, store, dataset } = this.#options;
     const bytes = await store.get(candidate.key);
     try {
@@ -501,6 +678,7 @@ export class SyncEngine {
       return segment;
     } catch (error) {
       if (!(error instanceof ByobError)) throw error;
+      if (!FORGED_CODES.has(error.code) && !(error.code === "BYOB_FORMAT" && (await this.#isBroken(candidate.key)))) counts.blocked += 1;
       if (error.code === "BYOB_FORMAT_TOO_NEW") {
         counts.tooNew += 1;
       } else if (REJECTED_CODES.has(error.code)) {
@@ -517,20 +695,25 @@ export class SyncEngine {
 
   /** Merge one segment or checkpoint in one transaction, recording it and the segments it covers as applied. */
   async #apply(segment: Segment, key: string, covered: readonly string[] = []): Promise<void> {
+    await this.#options.db.transaction(() => this.#merge(segment, key, covered));
+  }
+
+  async #merge(segment: Segment, key: string, covered: readonly string[]): Promise<void> {
     const { db } = this.#options;
-    await db.transaction(async () => {
-      await db.exec(INCOMING_TABLE_SQL);
-      for (let offset = 0; offset < segment.cells.length; offset += 100) {
-        const chunk = segment.cells.slice(offset, offset + 100);
-        await db.run(
-          `INSERT INTO temp.byob_incoming (tbl, pk, col, hlc, site, value) VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?)").join(", ")}`,
-          chunk.flatMap((cell) => [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value]),
-        );
-      }
-      collect(this.#resolverErrors, await mergeIncoming(db, this.#plan));
-      await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [key]);
-      for (const coveredKey of covered) await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [coveredKey]);
-    });
+    await db.exec(INCOMING_TABLE_SQL);
+    for (let offset = 0; offset < segment.cells.length; offset += 100) {
+      const chunk = segment.cells.slice(offset, offset + 100);
+      await db.run(
+        `INSERT INTO temp.byob_incoming (tbl, pk, col, hlc, site, value) VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?)").join(", ")}`,
+        chunk.flatMap((cell) => [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value]),
+      );
+    }
+    const { floor } = await this.#life();
+    if (floor && !this.#options.testHooks?.refuseNothing) await db.exec(refuseSql(floor));
+    collect(this.#resolverErrors, await mergeIncoming(db, this.#plan));
+    await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [key]);
+    for (const coveredKey of covered) await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [coveredKey]);
+    await db.run("DELETE FROM byob_unreadable WHERE key = ?", [key]);
   }
 
   /**
@@ -539,19 +722,32 @@ export class SyncEngine {
    * files that an old enough checkpoint covers.
    */
   async flush(): Promise<FlushResult> {
-    return this.#oneAtATime(() => this.#flush());
+    return this.#oneAtATime(async () => this.#withRestart(await this.#flush()));
+  }
+
+  #withRestart<T extends PullResult | FlushResult>(result: T): T {
+    const restarted = this.#restarted;
+    this.#restarted = undefined;
+    return restarted ? { ...result, restarted } : result;
   }
 
   /** `listing`: the keys a pull just listed under `sites/`, reused for restore detection. */
   async #flush(listing?: readonly string[]): Promise<FlushResult> {
+    if (!listing) {
+      // A device that was away too long, or is new, must start from storage before it writes.
+      const forgetting = await this.#forgetting();
+      if (forgetting && (await this.#standing(forgetting, await this.#now())) !== "member") listing = (await this.#pull()).keys;
+    }
+    if (this.#settingsError) throw this.#settingsError;
     const { newSiteId, lost } = await this.#detectRestore(listing);
-    const { cells, oversized } = await this.#pendingCells();
+    const { cells, oversized, more } = await this.#pendingCells();
     let segment: string | undefined;
     if (cells.length > 0) segment = await this.#writeSegment(cells);
     const checkpoint = await this.#maybeCheckpoint(lost.length > 0);
     if (lost.length > 0 && !checkpoint) await this.#requeueOwn(lost);
     const snapshot = await this.#maybeSnapshot();
     const deleted = await this.#compact();
+    const forgotten = oversized > 0 || more ? 0 : await this.#completed();
     return {
       cells: cells.length,
       ...(oversized > 0 ? { oversized } : {}),
@@ -560,7 +756,31 @@ export class SyncEngine {
       ...(checkpoint ? { checkpoint } : {}),
       ...(snapshot ? { snapshot } : {}),
       ...(deleted > 0 ? { deleted } : {}),
+      ...(forgotten > 0 ? { forgotten } : {}),
     };
+  }
+
+  /**
+   * After a flush that sent everything: if the pull before it merged
+   * everything, that was a completed sync. Then raise the floor, and forget
+   * the deleted rows below it.
+   */
+  async #completed(): Promise<number> {
+    const { db, schema } = this.#options;
+    const at = this.#pulledAt;
+    if (at === undefined) return 0;
+    this.#pulledAt = undefined;
+    await db.run("UPDATE byob_life SET synced_at = max(coalesce(synced_at, 0), ?) WHERE id = 1", [BigInt(at)]);
+    const { floor = 0, forgetting } = await this.#life();
+    // Not at once: a device may not see yet that it was turned on.
+    if (!forgetting || at < forgetting.since + forgetting.delayMs) return 0;
+    const next = at - waitMs(forgetting);
+    // It costs a look at every deleted row, so not at every sync.
+    if (next < floor + forgetting.delayMs / 8) return 0;
+    return db.transaction(async () => {
+      await db.run("UPDATE byob_life SET floor = ? WHERE id = 1", [BigInt(next)]);
+      return forgetRows(db, schema, next);
+    });
   }
 
   async #writeSegment(cells: readonly Cell[]): Promise<string> {
@@ -626,6 +846,11 @@ export class SyncEngine {
     // exist; its cells stayed pending, so the checkpoint need not hold them.
     const written = (await db.all("SELECT key FROM byob_written WHERE landed = 1 ORDER BY key")).map((r) => String(r["key"]));
     const covers = written.filter((key) => key.startsWith(segPrefix)).map((key) => key.slice(segPrefix.length));
+    const { forgetting } = await this.#life();
+    if (forgetting) {
+      const [visible] = await db.all("SELECT max(floor) AS floor FROM byob_floors WHERE at <= ?", [BigInt((await this.#now()) - forgetting.delayMs)]);
+      if (visible!["floor"] !== null) await db.exec(dropOwnSql(Number(visible!["floor"])));
+    }
     const cells = (await db.all("SELECT tbl, pk, col, hlc, site, value FROM byob_own ORDER BY tbl, pk, col")).map(toCell);
     const encoded = encodeSegment({ dataset, site, seq, cells, covers }, keyring ? { keyring, random } : undefined, "ckpt");
     // Too large for readers: skip it. Segments stay uncompacted, which is safe.
@@ -656,7 +881,7 @@ export class SyncEngine {
     const [due] = await db.all(
       `SELECT applied_total - snap_applied AS fresh, (SELECT count(*) FROM byob_dirty) AS dirty FROM byob_site WHERE id = 1`,
     );
-    if (Number(due!["fresh"]) < every || Number(due!["dirty"]) > 0) return undefined;
+    if (Number(due!["dirty"]) > 0 || (Number(due!["fresh"]) < every && !(await this.#mustAnnounceFloor()))) return undefined;
     await this.#checkDataset();
     const sitesPrefix = `${this.#root}/sites/`;
     // One read transaction, so app writes cannot slip in between the cells
@@ -667,7 +892,8 @@ export class SyncEngine {
       const cells = (await db.all(`SELECT tbl, pk, col, hlc, site, value FROM byob_cells
         UNION SELECT tbl, pk, col, hlc, site, value FROM byob_parked ORDER BY tbl, pk, col, site`)).map(toCell);
       const appliedKeys = (await db.all("SELECT key FROM byob_applied ORDER BY key")).map((row) => String(row["key"]));
-      return { site: String(site["site_id"]), cells, appliedKeys, appliedTotal: Number(site["applied_total"]) };
+      const { floor, forgetting } = await this.#life();
+      return { site: String(site["site_id"]), cells, appliedKeys, appliedTotal: Number(site["applied_total"]), ...(forgetting && floor ? { floor } : {}) };
     });
     if (!taken) return undefined;
     let sources = taken.appliedKeys;
@@ -678,7 +904,7 @@ export class SyncEngine {
       .sort();
     const [row] = await db.all("UPDATE byob_site SET snap_seq = snap_seq + 1 WHERE id = 1 RETURNING snap_seq");
     const seq = Number(row!["snap_seq"]);
-    const encoded = encodeSegment({ dataset, site: taken.site, seq, cells: taken.cells, frontier }, keyring ? { keyring, random } : undefined, "snap");
+    const encoded = encodeSegment({ dataset, site: taken.site, seq, cells: taken.cells, frontier, ...(taken.floor === undefined ? {} : { floor: taken.floor }) }, keyring ? { keyring, random } : undefined, "snap");
     // Snapshots are only an optimisation: skip one readers would refuse.
     if (encoded.bytes.length > this.#maxBytes) return undefined;
     const key = `${sitesPrefix}${taken.site}/snap/${encoded.name}`;
@@ -686,8 +912,17 @@ export class SyncEngine {
     await db.transaction(async () => {
       await db.run("INSERT OR REPLACE INTO byob_snaps (key, seq, at) VALUES (?, ?, ?)", [key, seq, clock ? clock.now() : null]);
       await db.run("UPDATE byob_site SET snap_applied = ? WHERE id = 1", [taken.appliedTotal]);
+      if (taken.floor !== undefined) await db.run(`INSERT OR REPLACE INTO byob_floors (key, floor, at) SELECT ?, ?, ${NOW_MS_SQL} FROM byob_site WHERE id = 1`, [key, BigInt(taken.floor)]);
     });
     return key;
+  }
+
+  /** Does this site still publish forgotten cells that no snapshot of its own accounts for? */
+  async #mustAnnounceFloor(): Promise<boolean> {
+    const { floor } = await this.#life();
+    if (!floor) return false;
+    const [announced] = await this.#options.db.all("SELECT coalesce(max(floor), 0) AS floor FROM byob_floors");
+    return (await this.#options.db.all(`SELECT 1 FROM byob_own o WHERE o.hlc >= ${stampAt(Number(announced!["floor"]))} AND ${forgottenOwn(floor)} LIMIT 1`)).length > 0;
   }
 
   /**
@@ -699,7 +934,9 @@ export class SyncEngine {
   async #compact(): Promise<number> {
     const { clock } = this.#options;
     if (!clock) return 0;
-    const cutoff = clock.now() - (this.#options.compactAfterMs ?? DEFAULT_COMPACT_AFTER_MS);
+    // A device that sees neither the old files nor the new one would take its sync for complete.
+    const { forgetting } = await this.#life();
+    const cutoff = clock.now() - Math.max(this.#options.compactAfterMs ?? DEFAULT_COMPACT_AFTER_MS, forgetting?.delayMs ?? 0);
     return (await this.#compactCheckpoints(cutoff)) + (await this.#compactSnapshots(cutoff));
   }
 
@@ -793,6 +1030,7 @@ export class SyncEngine {
       await db.run("DELETE FROM byob_ckpts");
       await db.run("DELETE FROM byob_written");
       await db.run("DELETE FROM byob_snaps");
+      await db.run("DELETE FROM byob_floors");
       await db.run("DELETE FROM byob_republished");
       // This copy may have merged files it never recorded writing. What it
       // just moved to the new id undid that, so read the old id's files again.
@@ -905,7 +1143,7 @@ export class SyncEngine {
    * fit the cell limit and an estimated byte budget. A row too large for any
    * segment is skipped and counted, and stays pending.
    */
-  async #pendingCells(): Promise<{ cells: Cell[]; oversized: number }> {
+  async #pendingCells(): Promise<{ cells: Cell[]; oversized: number; more: boolean }> {
     const { db } = this.#options;
     const cellLimit = this.#options.maxCellsPerSegment ?? DEFAULT_MAX_CELLS;
     // Leave room for the header, the trailing hash, and in sealed files the
@@ -937,11 +1175,11 @@ export class SyncEngine {
           oversized += 1;
           continue;
         }
-        if (cells.length > 0 && (cells.length + row.length > cellLimit || bytes + rowBytes > byteBudget)) return { cells, oversized };
+        if (cells.length > 0 && (cells.length + row.length > cellLimit || bytes + rowBytes > byteBudget)) return { cells, oversized, more: true };
         cells.push(...row);
         bytes += rowBytes;
       }
-      if (!full) return { cells, oversized };
+      if (!full) return { cells, oversized, more: false };
       cursor = rows.at(-1)?.at(-1);
       if (!cursor) throw new ByobError("BYOB_INVARIANT", "A row has more cells than a page holds");
     }

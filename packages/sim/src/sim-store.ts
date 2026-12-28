@@ -66,6 +66,8 @@ interface StoredObject {
 
 export class SimStore {
   readonly #objects = new Map<string, StoredObject>();
+  /** Every file devices ever wrote, also those deleted since. */
+  readonly history = new Map<string, Uint8Array>();
   /** Keys whose put landed but reported failure to the writer. */
   readonly landedButFailed = new Set<string>();
   /** The names of every segment that ever landed, by site and seq. A site that writes alone never uses a seq twice. */
@@ -101,6 +103,7 @@ export class SimStore {
         const [, slot] = /^(.*\/seg\/\d+)-[^/]*\.seg$/.exec(key) ?? [];
         if (slot) this.segmentNames.set(slot, (this.segmentNames.get(slot) ?? new Set()).add(key));
         this.#write(key, bytes.slice(), observer);
+        this.history.set(key, bytes.slice());
         if (this.#rng.chance(this.faults.strayFileChance)) {
           // A stray file sits beside the real one and never replaces it.
           const stray = this.#rng.chance(0.5) && key.endsWith(".seg")
