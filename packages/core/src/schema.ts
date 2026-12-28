@@ -123,6 +123,14 @@ export interface TestHooks {
   readonly settleHidden?: boolean;
   /** Merge cells from before the floor. */
   readonly refuseNothing?: boolean;
+  /** Let a device that was away too long carry on. */
+  readonly neverExpire?: boolean;
+  /** Forget deletions without waiting. */
+  readonly forgetEarly?: boolean;
+  /** Start again without keeping what was not sent. */
+  readonly dropUnsent?: boolean;
+  /** Stop publishing forgotten deletions without a snapshot that accounts for them. */
+  readonly skipFloor?: boolean;
 }
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;

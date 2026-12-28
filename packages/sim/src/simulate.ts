@@ -211,6 +211,8 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   let forgotten = 0;
   let rolledBack = false;
   const forgetting = options.forgetting ?? false;
+  // With more rows, more of them stay deleted for long enough.
+  const ids = forgetting ? Array.from({ length: 14 }, (_, index) => `k${index}`) : KEYS;
   // The longest a file takes to show everywhere, and twice the clock offset below.
   const forgetSettings = { delayMs: settleMs + 1_000, expireAfterMs: 8_000 };
   const encrypted = options.encrypted ?? rng.chance(0.5);
@@ -233,6 +235,8 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     if (!encrypted) await createDataset({ store: setup, dataset: DATASET, random: rng });
     await enableForgetting({ store: setup, dataset: DATASET, clock: { now: () => now }, ...forgetSettings });
     store.faults = { ...(options.faults ?? DEFAULT_FAULTS), listMissChance: 0 };
+    // A device that does not see the setting yet could write over it, and nobody else knows it either.
+    now += settleMs;
   }
   const currentKey = new Map<string, string>();
   const keyringFor = (name: string): Keyring | undefined =>
@@ -515,7 +519,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   /** Storage forges a segment that would win every cell it touches if it were merged. */
   function forge(step: number): void {
     const site = Array.from(rng.bytes(16), (byte) => byte.toString(16).padStart(2, "0")).join("");
-    const pk = rng.pick(KEYS);
+    const pk = rng.pick(ids);
     const hlc = 1n << 62n;
     const cells: Cell[] = [
       { table: "items", pk, column: "-", hlc, site, value: 1n },
@@ -546,7 +550,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     const table = roll < 0.6 ? "items" : roll < 0.8 || !schema["notes"] ? "tags" : "notes";
     const spec = schema[table]!;
     const columns = Object.keys(spec.columns);
-    const pk = rng.pick(KEYS);
+    const pk = rng.pick(ids);
     const [before] = readAll(database, `SELECT * FROM ${table} WHERE id = '${pk}'`);
     const exists = before !== undefined;
     const texts = columns.filter((column) => { const policy = spec.columns[column]!; return policy.kind === "lww" && policy.preserve; });
@@ -564,7 +568,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       if (column === "likes") return ((before?.["likes"] as bigint | undefined) ?? 0n) + BigInt(rng.int(-3, 5));
       if (column === "item") {
         const items = readAll(database, "SELECT id FROM items ORDER BY id");
-        if (rng.chance(0.15)) return rng.pick([...KEYS, "nowhere"]);
+        if (rng.chance(0.15)) return rng.pick([...ids, "nowhere"]);
         return items.length > 0 && rng.chance(0.8) ? rng.pick(items)["id"]! : null;
       }
       if (column === "kind") return `kind-${rng.int(0, 3)}`;
