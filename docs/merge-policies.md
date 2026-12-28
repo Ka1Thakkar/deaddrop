@@ -55,6 +55,10 @@ If two devices insert the same row, their starting values add up. A value your
 migration fills in counts once, however many devices run the migration: the
 newest wins.
 
+If changes to a row arrive before the row itself, and the app then inserts that
+row, they add up as well: right after the insert, the column already shows the
+sum, not just the value inserted.
+
 ## `custom(resolver)`
 
 The resolver gets two concurrent values, `{ value, writtenAt, site }`, and

@@ -515,11 +515,14 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       const contribution = () => (columns.includes("likes")
         ? readAll(database, `SELECT coalesce(sum(value), 0) AS n FROM byob_cells WHERE tbl = 'items' AND pk = '${pk}' AND col LIKE 'likes+%'`)[0]!["n"] as bigint : 0n);
       const start = contribution();
+      // An insert replaces the count of a row that was known here, and adds to one that was not.
+      const known = readAll(database, `SELECT 1 FROM byob_cells WHERE tbl = 'items' AND pk = '${pk}' AND col = '-'`).length > 0;
+      const inserted = statement.sql.startsWith("INSERT") && columns.includes("likes") ? statement.params[1 + columns.indexOf("likes")] as bigint : undefined;
       database.prepare(statement.sql).run(...statement.params);
       const [after] = columns.includes("likes") ? readAll(database, `SELECT likes FROM items WHERE id = '${pk}'`) : [];
       // What the app sees must equal what will be synced, whatever the statement did.
       if (after && after["likes"] !== contribution()) throw new InvariantViolation(`${device.name} shows ${String(after["likes"])} likes for ${pk}, but recorded ${contribution()}`);
-      counted.set(pk, (counted.get(pk) ?? 0n) + contribution() - start);
+      counted.set(pk, (counted.get(pk) ?? 0n) + (inserted === undefined ? contribution() - start : inserted - (known ? start : 0n)));
       recordWitnesses(device, table, pk, step);
     }
     log(`${step} ${device.name} edit ${statements.map((statement) => statement.sql.split(" ")[0]).join("+")} ${table}/${pk}`);
