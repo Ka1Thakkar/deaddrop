@@ -1,7 +1,7 @@
 /** Deletions are forgotten once no device can bring them back, and a device that could is made to start again. */
 
 import { describe, expect, it } from "vitest";
-import { counter, custom, enableForgetting, lww, type Schema } from "@byob-sync/core";
+import { counter, custom, enableForgetting, lww, type BlobStore, type Schema, type TestHooks } from "@byob-sync/core";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const SCHEMA: Schema = {
@@ -22,9 +22,9 @@ const ms = (seconds: number) => 1_000_000 + seconds * 1000;
 type Store = ReturnType<typeof memoryStore>;
 type Device = Awaited<ReturnType<typeof openDevice>>;
 
-async function open(store: Store, now = 0) {
+async function open(store: BlobStore, now = 0, testHooks: TestHooks = {}) {
   let time = now;
-  const device = await openDevice(store, SCHEMA, DDL, { checkpointEvery: 1, snapshotEvery: 1_000, compactAfterMs: 0, clock: { now: () => ms(time) } });
+  const device = await openDevice(store, SCHEMA, DDL, { checkpointEvery: 1, snapshotEvery: 1_000, compactAfterMs: 0, testHooks, clock: { now: () => ms(time) } });
   const { at: run } = device;
   const at = (seconds: number, sql = "SELECT 1") => { time = seconds; run(seconds, sql); };
   at(now);
@@ -52,6 +52,7 @@ async function pair() {
 }
 
 const cellsOf = (device: Device, pk: string) => Number(device.rows(`SELECT count(*) FROM byob_cells WHERE pk = '${pk}'`)[0]![0]);
+const siteOf = (device: Device) => String(device.rows("SELECT site_id FROM byob_site")[0]![0]);
 const inStorage = (store: Store, text: string) => [...store.files.values()].some((bytes) => Buffer.from(bytes).includes(text));
 
 describe("forgetting deletions", () => {
@@ -107,6 +108,44 @@ describe("forgetting deletions", () => {
     await live(WAIT + 80, 2 * WAIT + 120, a, b);
     for (const device of [a, b]) expect(["open", "f", "child"].map((pk) => cellsOf(device, pk))).toEqual([0, 0, 0]);
   });
+
+  /** `gone` was written by a device that never came back, so its file still says that the row exists. */
+  async function deadWriter(hooks: TestHooks) {
+    const store = memoryStore();
+    const [a, dead] = [await open(store, 0, hooks), await open(store)];
+    dead.at(0, "INSERT INTO folders VALUES ('gone', 'back again')");
+    await settle(dead, a);
+    await enable(store);
+    a.at(1, "DELETE FROM folders");
+    return { store, a, dead: await dead.engine.siteId() };
+  }
+
+  for (const refuseNothing of [false, true]) {
+    it(`an old file read again ${refuseNothing ? "would bring a forgotten row back if nothing were refused" : "does not bring a forgotten row back"}`, async () => {
+      const { a, dead } = await deadWriter({ refuseNothing });
+      await live(1, WAIT + 40, a);
+      expect(cellsOf(a, "gone")).toBe(0);
+      a.database.exec(`DELETE FROM byob_applied WHERE key LIKE '%${dead}%'`);
+      await settle(a);
+      expect(a.rows("SELECT id FROM folders")).toEqual(refuseNothing ? [["gone"]] : []);
+    });
+  }
+
+  for (const skipFloor of [false, true]) {
+    it(`a new device ${skipFloor ? "would show a forgotten row if no snapshot accounted for it" : "does not show a forgotten row that an old file still holds"}`, async () => {
+      const { store, a } = await deadWriter({ skipFloor });
+      await live(1, WAIT + 40, a);
+      for (const now of [WAIT + 60, WAIT + 80, WAIT + 100]) {
+        a.at(now, `INSERT INTO folders VALUES ('new${now}', 'New')`);
+        await settle(a);
+      }
+      const deletions = [...store.files].filter(([key, bytes]) => /(seg|ckpt)$/.test(key) && key.includes(siteOf(a)) && Buffer.from(bytes).includes("gone"));
+      expect(deletions).toEqual([]);
+      const c = await open(store, WAIT + 100);
+      await settle(c);
+      expect(c.rows("SELECT id FROM folders WHERE id = 'gone'")).toEqual(skipFloor ? [["gone"]] : []);
+    });
+  }
 
   it("a device that was away too long starts again, and keeps what it never sent for review", async () => {
     const { a, b } = await pair();

@@ -489,7 +489,7 @@ export class SyncEngine {
   async #standing({ expireAfterMs }: Forgetting, now: number): Promise<"member" | "new" | "expired"> {
     const { db } = this.#options;
     const { syncedAt, floor } = await this.#life();
-    if (syncedAt !== undefined && now - syncedAt <= expireAfterMs) {
+    if (syncedAt !== undefined && (now - syncedAt <= expireAfterMs || this.#options.testHooks?.neverExpire)) {
       if (floor === undefined) await db.run("UPDATE byob_life SET floor = 0 WHERE id = 1");
       return "member";
     }
@@ -527,7 +527,7 @@ export class SyncEngine {
     }
     const newSiteId = newId(random);
     const unsent = await db.transaction(async () => {
-      await db.exec(`${KEEP_UNSENT_SQL}\n${FORGET_ALL_SQL}`);
+      await db.exec(`${this.#options.testHooks?.dropUnsent ? "" : KEEP_UNSENT_SQL}\n${FORGET_ALL_SQL}`);
       await db.run("UPDATE byob_site SET site_id = ?, last_seq = 0, own_seq = 0, snap_seq = 0, snap_applied = applied_total WHERE id = 1", [newSiteId]);
       await db.run("UPDATE byob_life SET floor = NULL, synced_at = ? WHERE id = 1", [BigInt(startedAt)]);
       if (start) await this.#merge(start.segment, start.key, start.covered);
@@ -774,7 +774,7 @@ export class SyncEngine {
     const { floor = 0, forgetting } = await this.#life();
     // Not at once: a device may not see yet that it was turned on.
     if (!forgetting || at < forgetting.since + forgetting.delayMs) return 0;
-    const next = at - waitMs(forgetting);
+    const next = at - (this.#options.testHooks?.forgetEarly ? 0 : waitMs(forgetting));
     // It costs a look at every deleted row, so not at every sync.
     if (next < floor + forgetting.delayMs / 8) return 0;
     return db.transaction(async () => {
@@ -848,7 +848,8 @@ export class SyncEngine {
     const covers = written.filter((key) => key.startsWith(segPrefix)).map((key) => key.slice(segPrefix.length));
     const { forgetting } = await this.#life();
     if (forgetting) {
-      const [visible] = await db.all("SELECT max(floor) AS floor FROM byob_floors WHERE at <= ?", [BigInt((await this.#now()) - forgetting.delayMs)]);
+      const [visible] = this.#options.testHooks?.skipFloor ? await db.all("SELECT floor FROM byob_life WHERE id = 1")
+        : await db.all("SELECT max(floor) AS floor FROM byob_floors WHERE at <= ?", [BigInt((await this.#now()) - forgetting.delayMs)]);
       if (visible!["floor"] !== null) await db.exec(dropOwnSql(Number(visible!["floor"])));
     }
     const cells = (await db.all("SELECT tbl, pk, col, hlc, site, value FROM byob_own ORDER BY tbl, pk, col")).map(toCell);
@@ -920,7 +921,7 @@ export class SyncEngine {
   /** Does this site still publish forgotten cells that no snapshot of its own accounts for? */
   async #mustAnnounceFloor(): Promise<boolean> {
     const { floor } = await this.#life();
-    if (!floor) return false;
+    if (!floor || this.#options.testHooks?.skipFloor) return false;
     const [announced] = await this.#options.db.all("SELECT coalesce(max(floor), 0) AS floor FROM byob_floors");
     return (await this.#options.db.all(`SELECT 1 FROM byob_own o WHERE o.hlc >= ${stampAt(Number(announced!["floor"]))} AND ${forgottenOwn(floor)} LIMIT 1`)).length > 0;
   }
