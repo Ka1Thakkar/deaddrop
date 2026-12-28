@@ -3,12 +3,16 @@ import { runSeeds, simulate } from "@byob-sync/sim";
 
 /**
  * `BYOB_SEED=<n>` replays one seed with its trace; `BYOB_SEEDS=<n>` changes the
- * budget (default 10,000).
+ * budget (default 10,000). `BYOB_FORGET_SEED` and `BYOB_FORGET_SEEDS` (default
+ * 300) do the same for datasets that forget deletions, whose runs are longer.
  */
 const replay = process.env["BYOB_SEED"];
 const budget = Number(process.env["BYOB_SEEDS"] ?? 10_000);
+const forgetReplay = process.env["BYOB_FORGET_SEED"];
+const forgetBudget = Number(process.env["BYOB_FORGET_SEEDS"] ?? 300);
 
 describe("deterministic simulation", () => {
+  if (forgetReplay !== undefined && replay === undefined) return;
   if (replay !== undefined) {
     it(`replays seed ${replay}`, async () => {
       const result = await simulate({ seed: Number(replay) });
@@ -40,6 +44,36 @@ describe("deterministic simulation", () => {
   for (const hook of ["ignoreSiteTiebreak", "skipHlcObserve", "markUnreadableApplied", "acceptPlaintext", "compactUncovered", "snapshotClaimsListed", "skipRepair", "pruneUnexplained", "dropParked", "skipConflictPublish", "staleOrphans", "settleHidden"] as const) {
     it(`catches the injected bug ${hook}`, async () => {
       const run = await runSeeds(1, Math.min(budget, 2_000), { hooks: { [hook]: true }, stopOnFailure: true });
+      expect(run.failures.length).toBeGreaterThan(0);
+    });
+  }
+});
+
+describe("deterministic simulation of forgetting deletions", () => {
+  if (replay !== undefined && forgetReplay === undefined) return;
+  if (forgetReplay !== undefined) {
+    it(`replays seed ${forgetReplay}`, async () => {
+      const result = await simulate({ seed: Number(forgetReplay), forgetting: true });
+      if (!result.ok) console.log(result.trace.join("\n"));
+      expect(result.failure).toBeUndefined();
+    });
+    return;
+  }
+
+  const part = Math.ceil(forgetBudget / 6);
+  for (let first = 1; first <= forgetBudget; first += part) it(`converges on seeds ${first} to ${Math.min(first + part - 1, forgetBudget)}`, async () => {
+    const count = Math.min(part, forgetBudget - first + 1);
+    const run = await runSeeds(first, count, { forgetting: true });
+    expect(run.ran).toBe(count);
+    const report = run.failures.slice(0, 3).map((failure) =>
+      `seed ${failure.seed}: ${failure.failure}\n  replay: BYOB_FORGET_SEED=${failure.seed} npx vitest run packages/sim/test/simulation.test.ts\n  ${failure.trace.slice(-12).join("\n  ")}`);
+    expect(report).toEqual([]);
+  });
+
+  // The others are too rare here: forgetting.test.ts breaks each rule on purpose.
+  for (const hook of ["neverExpire", "forgetEarly", "dropUnsent"] as const) {
+    it(`catches the injected bug ${hook}`, async () => {
+      const run = await runSeeds(1, Math.min(forgetBudget, 100), { hooks: { [hook]: true }, forgetting: true, stopOnFailure: true });
       expect(run.failures.length).toBeGreaterThan(0);
     });
   }

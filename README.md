@@ -11,6 +11,9 @@ Each column has a [merge policy](docs/merge-policies.md): the newest value wins,
 the losing text is kept for review, changes add up, or your own function decides.
 Devices may run different versions of the app's schema.
 
+Deletions are remembered forever, unless you let the dataset
+[forget old ones](docs/forgetting-deletions.md).
+
 ## Storage adapters
 
 | Package | Target | Tested against |

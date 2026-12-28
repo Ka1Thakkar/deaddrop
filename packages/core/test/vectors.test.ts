@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  createDataset, datasetRoot, decodeCbor, decodeSegment, encodeSegment, toHex, unlockWithPassphrase, unlockWithRecoveryCode,
+  createDataset, datasetRoot, enableForgetting, decodeCbor, decodeSegment, encodeSegment, toHex, unlockWithPassphrase, unlockWithRecoveryCode,
   type BlobStore, type Cell, type Random,
 } from "@byob-sync/core";
 
@@ -102,5 +102,34 @@ describe("format v1 test vectors", () => {
     const key = created.keyring!.keys["k1"];
     expect((await unlockWithPassphrase(store, "ds", "correct horse")).keys["k1"]).toEqual(key);
     expect((await unlockWithRecoveryCode(store, "ds", created.recoveryCode!)).keys["k1"]).toEqual(key);
+  });
+});
+
+/** Format v2 is only written to datasets that forget deletions: the marker, and snapshots with a floor. */
+describe("format v2 test vectors", () => {
+  const floor = 1_700_000_000_000;
+  const snapshot = { dataset: "ds", site, seq: 1, cells, frontier, floor };
+  const plain = encodeSegment(snapshot, undefined, "snap");
+  const sealed = encodeSegment(snapshot, { keyring, random: counter() }, "snap");
+
+  it("encodes every v2 file to the committed bytes", async () => {
+    const { store } = await createdDataset();
+    await enableForgetting({ store, dataset: "ds", clock: { now: () => 1_800_000_000_000 } });
+    const marker = (await store.get(`${datasetRoot("ds")}/dataset.cbor`))!;
+    expect(decodeCbor(marker)).toEqual({
+      dataset: "ds", encrypted: true, format: 2n,
+      forget: { delay: 604_800_000n, expire: 7_776_000_000n, since: 1_800_000_000_000n },
+    });
+    const vectors = Object.fromEntries(Object.entries({ snapshot: plain, sealedSnapshot: sealed }).map(([label, file]) => [label, { name: file.name, hex: toHex(file.bytes) }]));
+    const note = "Key bytes 00..1f and nonce bytes 00..17 for sealedSnapshot. Inputs in packages/core/test/vectors.test.ts.";
+    await expect(`${JSON.stringify({ note, ...vectors, datasetCbor: toHex(marker) }, null, 2)}\n`).toMatchFileSnapshot("../../../testdata/files-v2.json");
+  });
+
+  it("says version 2 in the header, names the floor, and decodes back", () => {
+    for (const [file, kind, keys] of [[plain, 5, undefined], [sealed, 6, keyring]] as const) {
+      expect(toHex(file.bytes.subarray(0, 7))).toBe(`42594f4200020${kind}`);
+      expect(file.name).toMatch(/^000000000001-[0-9a-f]{16}-001700000000000\.snap$/);
+      expect(decodeSegment(file.bytes, { dataset: "ds", site, name: file.name }, keys)).toEqual(snapshot);
+    }
   });
 });

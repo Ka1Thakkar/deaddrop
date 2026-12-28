@@ -1,7 +1,7 @@
 /** Deletions are forgotten once no device can bring them back, and a device that could is made to start again. */
 
 import { describe, expect, it } from "vitest";
-import { counter, custom, enableForgetting, lww, type BlobStore, type Schema, type TestHooks } from "@byob-sync/core";
+import { copyDataset, counter, custom, enableForgetting, lww, type BlobStore, type Schema, type TestHooks } from "@byob-sync/core";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const SCHEMA: Schema = {
@@ -56,6 +56,23 @@ const siteOf = (device: Device) => String(device.rows("SELECT site_id FROM byob_
 const inStorage = (store: Store, text: string) => [...store.files.values()].some((bytes) => Buffer.from(bytes).includes(text));
 
 describe("forgetting deletions", () => {
+  it("goes on after a move to other storage", async () => {
+    const { store, a, b } = await pair();
+    a.at(1, "INSERT INTO notes (id, title) VALUES ('gone', 'title')");
+    await settle(a, b);
+    b.at(2, "DELETE FROM notes");
+    await live(2, WAIT + 60, a, b);
+    const other = memoryStore();
+    const report = await copyDataset({ from: store, to: other, dataset: "policies" });
+    expect(report).toMatchObject({ copied: store.files.size - 1, damaged: [], unconfirmed: [] });
+    expect([...other.files].sort()).toEqual([...store.files].sort());
+    expect([...other.files.keys()].some((key) => /-\d{15}\.snap$/.test(key))).toBe(true);
+    const c = await open(other, WAIT + 60);
+    await settle(c);
+    expect(c.rows("SELECT id FROM folders")).toEqual([["f"]]);
+    expect(cellsOf(c, "gone")).toBe(0);
+  });
+
   it("is off unless the dataset turns it on", async () => {
     const store = memoryStore();
     const a = await open(store);

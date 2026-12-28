@@ -25,6 +25,9 @@ new storage. Unlock the new storage on it with the new storage's passphrase and
 open its database with that keyring: it then writes its own changes again. Keep
 the old storage until every device has done so.
 
+If the dataset [forgets old deletions](forgetting-deletions.md), finish all three
+steps within its `delayMs`, 7 days by default.
+
 Do not open or create a dataset in the new storage before the first copy has
 finished. Do not point a device at new, empty storage without copying. It would write only
 what it wrote itself, not what it received from other devices.
