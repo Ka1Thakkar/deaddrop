@@ -31,8 +31,8 @@
  * 6. NOTHING DEPENDS ON IT. A row is forgotten only whole: when it is deleted,
  *    every cell of it is at or below the floor, no text of it is up for
  *    review, nobody counted in it, and no live row names it as its parent.
- * 7. NOR DID IT CHANGE LATELY. Nothing about the row changed on this device
- *    since the floor. A text settled just now looks old, by the time of its
+ * 7. NOR WAS IT SETTLED LATELY. No text of the row was settled, as far as this
+ *    device knows, since the floor. Such a text looks old, by the time of its
  *    mark, but others have yet to hear of it.
  */
 
@@ -56,7 +56,7 @@ export interface ModelHooks {
   readonly forgetCounted?: boolean;
   readonly forgetTexts?: boolean;
   readonly forgetParents?: boolean;
-  readonly forgetChanged?: boolean;
+  readonly forgetSettled?: boolean;
 }
 
 /**
@@ -99,8 +99,8 @@ interface Database {
   announced: { floor: number; at: number }[];
   /** Rows the app shows. A child stays once it is shown, whatever becomes of its parent. */
   shown: Set<string>;
-  /** When each row last changed here, by this device's clock. */
-  changed: Map<string, number>;
+  /** When a mark for each row last arrived or was made here, by this device's clock. */
+  settled: Map<string, number>;
 }
 
 interface ModelDevice {
@@ -120,6 +120,7 @@ export interface ModelResult {
 }
 
 const id = (row: string, column: string) => `${row}|${column}`;
+const isMark = (cell: Cell) => cell.column.startsWith("t!") && cell.value === null;
 const lostName = (text: Cell) => `t!${text.time}.${text.site}`;
 const newer = (a: Cell, b: Cell | undefined) => !b || a.time > b.time || (a.time === b.time && a.site > b.site);
 const copy = (database: Database): Database => structuredClone(database);
@@ -186,7 +187,7 @@ export function runDeletionModel(seed: number, hooks: ModelHooks = {}): ModelRes
   let [forgotten, expired, reviewed, refused] = [0, 0, 0, 0];
 
   const blank = (at: number): Database => ({
-    site: nextSite++, cells: new Map(), pending: new Map(), own: new Map(), applied: new Set(), clock: 0, syncedAt: at, floor: 0, announced: [], shown: new Set(), changed: new Map(),
+    site: nextSite++, cells: new Map(), pending: new Map(), own: new Map(), applied: new Set(), clock: 0, syncedAt: at, floor: 0, announced: [], shown: new Set(), settled: new Map(),
   });
   const devices: ModelDevice[] = [];
   const join = () => {
@@ -224,7 +225,7 @@ export function runDeletionModel(seed: number, hooks: ModelHooks = {}): ModelRes
     const row = rng.pick(rows);
     const time = Math.max(Math.floor(database.clock) + 1, now + device.skew);
     database.clock = time;
-    const write = (cell: Cell) => { cells.set(id(cell.row, cell.column), cell); pending.set(id(cell.row, cell.column), cell); database.changed.set(cell.row, now + device.skew); };
+    const write = (cell: Cell) => { cells.set(id(cell.row, cell.column), cell); pending.set(id(cell.row, cell.column), cell); if (isMark(cell)) database.settled.set(cell.row, now + device.skew); };
     const set = (column: string, value: Cell["value"]) => write({ row, column, time, site: database.site, value });
     /** Just after the text it settles, under that text's site: whoever settles it writes the same. */
     const settle = (text: Cell) => write({ ...text, column: lostName(text), time: Math.floor(text.time) + 0.5, value: null });
@@ -262,13 +263,12 @@ export function runDeletionModel(seed: number, hooks: ModelHooks = {}): ModelRes
       database.clock = Math.max(database.clock, cell.time);
       if (cell.time <= database.floor && !hooks.refuseNothing) {
         const heldRow = get(cells, cell.row, "-") !== undefined;
-        const mark = cell.column.startsWith("t!") && cell.value === null;
-        if (hooks.refuseUnheldOnly ? !heldRow : !(mark && heldRow && !hooks.refuseMarks)) {
+        if (hooks.refuseUnheldOnly ? !heldRow : !(isMark(cell) && heldRow && !hooks.refuseMarks)) {
           refused += 1;
           continue;
         }
       }
-      if (newer(cell, get(cells, cell.row, cell.column))) database.changed.set(cell.row, clock);
+      if (isMark(cell) && newer(cell, get(cells, cell.row, cell.column))) database.settled.set(cell.row, clock);
       const lost = fold(cells, cell);
       // This site's next text replaces the lost one in its files, so publish it by name.
       if (lost?.site === database.site) database.pending.set(id(lost.row, lost.column), lost);
@@ -278,8 +278,8 @@ export function runDeletionModel(seed: number, hooks: ModelHooks = {}): ModelRes
   }
 
   /** Does nothing depend on this row any more? */
-  function forgettable({ cells, changed }: Database, row: string, floor: number): boolean {
-    if (!hooks.forgetChanged && (changed.get(row) ?? 0) > floor) return false;
+  function forgettable({ cells, settled }: Database, row: string, floor: number): boolean {
+    if (!hooks.forgetSettled && (settled.get(row) ?? 0) > floor) return false;
     const exists = get(cells, row, "-");
     if (exists?.value !== 0 || exists.time > floor) return false;
     if (ofRow(cells, row).some((cell) => cell.time > floor)) return false;

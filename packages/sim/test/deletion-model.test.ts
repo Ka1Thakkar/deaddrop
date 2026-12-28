@@ -29,7 +29,7 @@ test.each<ModelHooks>([
   { forgetCounted: true },
   { forgetTexts: true },
   { forgetParents: true },
-  { forgetChanged: true },
+  { forgetSettled: true },
 ])("the model notices a missing rule: %o", { timeout: 60_000 }, (hooks) => {
   let seed = 0;
   while (seed < SEEDS && !runDeletionModel(seed, hooks).failure) seed += 1;
