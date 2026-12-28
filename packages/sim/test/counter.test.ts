@@ -55,6 +55,33 @@ describe("counter()", () => {
     for (const device of [a, b, c]) expect(device.rows("SELECT likes FROM posts")).toEqual([[3]]);
   });
 
+  it("keeps recording when showing those counts fails, and records what the app's own triggers write", async () => {
+    const schema: Schema = { ...SCHEMA, log: { pk: "id", columns: { note: lww() } } };
+    for (const failing of [true, false]) {
+      const store = memoryStore();
+      const ddl = `${DDL}; CREATE TABLE log (id TEXT PRIMARY KEY, note)`;
+      const [a, b, c] = [await openDevice(store, schema, ddl), await openDevice(store, schema, ddl), await openDevice(store, schema, ddl)];
+      a.at(1, "INSERT INTO posts VALUES ('p', 't', 1)");
+      await a.engine.sync();
+      const [creation] = [...store.files].filter(([key]) => key.endsWith(".seg"));
+      await b.engine.sync();
+      b.at(2, "UPDATE posts SET likes = likes + 1");
+      await b.engine.sync();
+      store.files.delete(creation![0]);
+      await c.engine.pull();
+      c.database.exec(`CREATE TRIGGER app AFTER UPDATE ON posts BEGIN ${failing ? "SELECT RAISE(FAIL, 'no')" : "INSERT INTO log VALUES ('l', 'seen')"}; END`);
+      const insert = () => c.at(3, "INSERT INTO posts VALUES ('p', 't', 1)");
+      if (failing) expect(insert).toThrow("no");
+      else insert();
+      c.database.exec("DROP TRIGGER app");
+      c.at(4, "INSERT INTO posts VALUES ('q', 't', 5)");
+      store.files.set(...creation!);
+      await settle(a, b, c);
+      expect(a.rows("SELECT likes FROM posts WHERE id = 'q'")).toEqual([[5]]);
+      expect(a.rows("SELECT note FROM log")).toEqual(failing ? [] : [["seen"]]);
+    }
+  });
+
   it("refuses values that are not integers, and columns that do not default to 0", async () => {
     const store = memoryStore();
     const a = await openDevice(store, SCHEMA, DDL);

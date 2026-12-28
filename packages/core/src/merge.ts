@@ -20,6 +20,7 @@ import {
   counterSum,
   isContributionTo,
   isVersionOf,
+  mayWait,
   quoteIdentifier,
   quoteText,
   runColumn,
@@ -232,7 +233,7 @@ function projectTable(table: string, spec: TableSpec, shapes: Readonly<Record<st
   const live = `FROM (${touched}) r
       CROSS JOIN byob_cells e ON e.tbl = ${tableText} AND e.pk = r.pk AND e.col = '${EXISTS_COLUMN}' AND e.value = 1`;
   const required = Object.keys(spec.columns).filter((column) => shapes[column]?.required);
-  const waits = spec.parent !== undefined || required.length > 0;
+  const waits = mayWait(spec, shapes);
   const notShown = hooks.staleOrphans ? "1" : `NOT EXISTS (SELECT 1 FROM ${t} s WHERE s.${pk} = r.pk)`;
   if (waits) statements.push(`DELETE FROM byob_waiting WHERE tbl = ${tableText} AND pk IN (${touched});`);
   if (spec.parent) {

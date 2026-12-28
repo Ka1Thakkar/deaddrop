@@ -82,11 +82,13 @@ describe("inserting over a row this device does not show yet", () => {
   it("still does when the new row is edited and replaced before the next pull", async () => {
     const { old, fresh } = await hidden();
     fresh.at(5, "INSERT INTO days VALUES ('mon', 'one', 'late', 3, 'k')");
+    // The count is shown at once, so what replaces the row replaces all of it.
+    expect(fresh.rows("SELECT opened FROM days")).toEqual([[5]]);
     fresh.at(6, "UPDATE days SET body = 'two', pick = 'later', opened = opened + 1");
     fresh.at(7, "INSERT OR REPLACE INTO days VALUES ('mon', 'three', 'latest', 5, 'k')");
     await settle(fresh, old);
     for (const device of [old, fresh]) {
-      expect(device.rows("SELECT body, pick, opened FROM days")).toEqual([["three", "early", 7]]);
+      expect(device.rows("SELECT body, pick, opened FROM days")).toEqual([["three", "early", 5]]);
       expect(await conflicts(device)).toEqual(["written on the old app"]);
     }
     fresh.at(20, "UPDATE days SET pick = 'decided'");
