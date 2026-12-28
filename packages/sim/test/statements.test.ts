@@ -41,3 +41,13 @@ describe("a write to a row", () => {
     }
   }
 });
+
+describe("a row without a primary key", () => {
+  for (const clause of ["", "OR IGNORE ", "OR REPLACE ", "OR FAIL "]) {
+    it(`is refused by INSERT ${clause}`.trim(), async () => {
+      const a = await openDevice(memoryStore(), SCHEMA, DDL);
+      expect(() => a.at(1, `INSERT ${clause}INTO notes (title) VALUES ('lost')`)).toThrow("a synced row needs a primary key");
+      expect(a.rows("SELECT * FROM notes")).toEqual([]);
+    });
+  }
+});

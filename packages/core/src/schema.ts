@@ -519,6 +519,8 @@ export function triggersSql(table: string, spec: TableSpec, shapes: Readonly<Rec
   const [insertName, updateName, deleteName] = triggerNames(table);
   const newPk = `NEW.${pk}`;
   const insertBody = [
+    // INSERT OR IGNORE would otherwise keep the row and skip its cells.
+    `SELECT RAISE(ABORT, 'byob-sync: a synced row needs a primary key') WHERE ${newPk} IS NULL;`,
     STAMP_SQL,
     ...columns.flatMap(([column, policy]) => captureColumn(table, newPk, column, policy, "insert", canWait)),
     ...showCounts(table, spec, newPk),
