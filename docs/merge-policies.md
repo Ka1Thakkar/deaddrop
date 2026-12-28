@@ -109,6 +109,8 @@ Devices may run different versions of the app.
 
 ## Limits
 
+- Every synced row needs a primary key. An insert without one is refused, also
+  with `INSERT OR IGNORE`.
 - No uniqueness beyond the primary key, and no rules across rows, such as
   "balance at least 0".
 - Conflicts and counters tell devices apart by site id. A restored backup
