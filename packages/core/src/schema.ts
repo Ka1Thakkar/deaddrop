@@ -357,9 +357,15 @@ function upsertCell(table: string, pkExpr: string, column: string, valueExpr: st
     ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = excluded.value;`;
 }
 
+/**
+ * For every insert into byob_dirty from a trigger. Not `INSERT OR IGNORE`: the
+ * conflict clause of the app's own statement, an upsert say, overrides that.
+ */
+const ONCE = "ON CONFLICT (tbl, pk, col) DO NOTHING";
+
 function markDirty(table: string, pkExpr: string, column: string, condition = ""): string {
-  return `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col)
-    SELECT ${quoteText(table)}, ${pkExpr}, ${quoteText(column)}${condition ? ` WHERE ${condition}` : ""};`;
+  return `INSERT INTO byob_dirty (tbl, pk, col)
+    SELECT ${quoteText(table)}, ${pkExpr}, ${quoteText(column)} WHERE ${condition || "true"} ${ONCE};`;
 }
 
 const ME = "(SELECT site_id FROM byob_site WHERE id = 1)";
@@ -378,14 +384,14 @@ function supersede(table: string, pkExpr: string, column: string, condition: str
   return `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
     SELECT w.tbl, w.pk, ${name}, ${tickAfter("w.hlc")}, w.site, NULL ${from}
     ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = NULL WHERE excluded.hlc > byob_cells.hlc;
-  INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${from};`;
+  INSERT INTO byob_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${from} ${ONCE};`;
 }
 
 /** Settle the live conflicts of one column that `condition`, over `byob_cells`, picks. */
 export function settleVersions(table: string, pkExpr: string, column: string, condition: string): string[] {
   const where = `WHERE tbl = ${quoteText(table)} AND pk = ${pkExpr} AND ${isVersionOf("col", column)} AND value IS NOT NULL AND ${condition}`;
   return [
-    `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT tbl, pk, col FROM byob_cells ${where};`,
+    `INSERT INTO byob_dirty (tbl, pk, col) SELECT tbl, pk, col FROM byob_cells ${where} ${ONCE};`,
     `UPDATE byob_cells SET hlc = ${tickAfter("hlc")}, value = NULL ${where};`,
   ];
 }
@@ -402,8 +408,8 @@ function keepUnseen(table: string, pkExpr: string, column: string, condition: st
     `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
       SELECT w.tbl, w.pk, ${name}, w.hlc, w.site, w.value ${from}
       ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = excluded.value WHERE excluded.hlc > byob_cells.hlc;`,
-    `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${from}
-      AND EXISTS (SELECT 1 FROM byob_cells k WHERE k.tbl = w.tbl AND k.pk = w.pk AND k.col = ${name} AND k.hlc = w.hlc);`,
+    `INSERT INTO byob_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${from}
+      AND EXISTS (SELECT 1 FROM byob_cells k WHERE k.tbl = w.tbl AND k.pk = w.pk AND k.col = ${name} AND k.hlc = w.hlc) ${ONCE};`,
   ];
 }
 
@@ -436,8 +442,8 @@ function captureColumn(table: string, pkExpr: string, column: string, policy: Co
         ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = byob_cells.value + excluded.value;`,
       `SELECT RAISE(ABORT, 'byob-sync: counter out of range') FROM byob_site s JOIN byob_cells k ON k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND k.col = ${quoteText(`${column}+`)} || s.site_id
         WHERE s.id = 1 AND (typeof(k.value) <> 'integer' OR k.value NOT BETWEEN -${MAX_CONTRIBUTION} AND ${MAX_CONTRIBUTION});`,
-      `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT ${quoteText(table)}, ${pkExpr}, ${own} FROM byob_site s WHERE id = 1 AND ${condition}
-        AND EXISTS (SELECT 1 FROM byob_cells k WHERE k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND k.col = ${own} AND k.hlc = s.hlc);`,
+      `INSERT INTO byob_dirty (tbl, pk, col) SELECT ${quoteText(table)}, ${pkExpr}, ${own} FROM byob_site s WHERE id = 1 AND ${condition}
+        AND EXISTS (SELECT 1 FROM byob_cells k WHERE k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND k.col = ${own} AND k.hlc = s.hlc) ${ONCE};`,
     ];
   }
   const write = [
