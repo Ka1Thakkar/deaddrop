@@ -1,0 +1,43 @@
+/** Every way SQL can write a row must be recorded, whether or not the row has changes that still wait to be synced. */
+
+import { describe, expect, it } from "vitest";
+import { counter, custom, lww, type Schema } from "@byob-sync/core";
+import { memoryStore, openDevice, settle } from "./devices.ts";
+
+const SCHEMA: Schema = {
+  notes: { pk: "id", columns: { title: lww(), body: lww({ preserve: true }), pick: custom((a, b) => (a.writtenAt <= b.writtenAt ? a : b)), opened: counter() } },
+};
+const DDL = "CREATE TABLE notes (id TEXT PRIMARY KEY, title, body, pick, opened INTEGER NOT NULL DEFAULT 0)";
+const ROW = "VALUES ('n', 'new', 'new', 'new', 5)";
+const SET = "title = 'new', body = 'new', pick = 'new', opened = 5";
+
+const STATEMENTS = [
+  `INSERT INTO notes ${ROW} ON CONFLICT (id) DO UPDATE SET title = excluded.title, body = excluded.body, pick = excluded.pick, opened = excluded.opened`,
+  `INSERT OR REPLACE INTO notes ${ROW}`,
+  ...["", "OR FAIL ", "OR ABORT ", "OR ROLLBACK ", "OR REPLACE ", "OR IGNORE "].map((clause) => `UPDATE ${clause}notes SET ${SET}`),
+];
+
+describe("a write to a row", () => {
+  for (const statement of STATEMENTS) {
+    for (const seenElsewhere of [false, true]) {
+      it(`${statement.split(" VALUES")[0]!.slice(0, 40)}${statement.includes("ON CONFLICT") ? " ON CONFLICT DO UPDATE" : ""}, ${seenElsewhere ? "after another device's edit" : "never synced"}`, async () => {
+        const store = memoryStore();
+        const [a, b] = [await openDevice(store, SCHEMA, DDL), await openDevice(store, SCHEMA, DDL)];
+        a.at(1, "INSERT INTO notes VALUES ('n', 'old', 'old', 'old', 1)");
+        if (seenElsewhere) {
+          await settle(a, b);
+          b.at(2, "UPDATE notes SET title = 'b', body = 'b', pick = 'b', opened = opened + 1");
+          await settle(a, b);
+          a.at(3, "UPDATE notes SET title = 'a', body = 'a', pick = 'a', opened = opened + 1");
+        }
+        a.at(4, statement);
+        a.at(5, statement);
+        await settle(a, b);
+        for (const device of [a, b]) {
+          expect(device.rows("SELECT * FROM notes")).toEqual([["n", "new", "new", "new", 5]]);
+          expect(await device.engine.conflicts()).toEqual([]);
+        }
+      });
+    }
+  }
+});
