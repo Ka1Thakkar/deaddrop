@@ -1,6 +1,6 @@
-# byob-sync storage format, version 1
+# byob-sync storage format, versions 1 and 2
 
-Status: **frozen** (14 December 2026). Covers plaintext and end-to-end
+Status of version 1: **frozen** (14 December 2026). Covers plaintext and end-to-end
 encrypted segments, key files, checkpoints, compaction, bootstrap snapshots
 and lost-file repair.
 
@@ -9,9 +9,14 @@ bodies, encryption, key files and `dataset.cbor` below, pinned by the test
 vectors at the end. Any change that alters bytes on disk, or that a v1 reader
 would misread, needs format version 2. Device behaviour that writes the same
 v1 files (when to checkpoint, compact or snapshot, how lost files are
-noticed) may still improve without a version change. Not covered yet, and
-each to come in a later version: tombstone garbage collection, and splitting
-checkpoints and snapshots that outgrow one file.
+noticed) may still improve without a version change. Not covered yet, and to
+come in a later version: splitting checkpoints and snapshots that outgrow one
+file.
+
+Version 2 is only written to datasets that
+[forget old deletions](#forgetting-deletions), and is not frozen yet. It
+changes two files: `dataset.cbor`, and snapshots with a floor. Everything else
+is version 1 there too.
 
 ## Assumptions about storage
 
@@ -31,6 +36,7 @@ byob/v1/<dataset>/keys/<keyId>.cbor
 byob/v1/<dataset>/sites/<siteId>/seg/<seq:012>-<hash16>.seg
 byob/v1/<dataset>/sites/<siteId>/ckpt/<seq:012>-<hash16>.ckpt
 byob/v1/<dataset>/sites/<siteId>/snap/<seq:012>-<hash16>.snap
+byob/v1/<dataset>/sites/<siteId>/snap/<seq:012>-<hash16>-<floor:015>.snap   (version 2)
 ```
 
 - `dataset` matches `[A-Za-z0-9_-]{1,64}`. Every device that shares data uses
@@ -60,7 +66,7 @@ byob/v1/<dataset>/sites/<siteId>/snap/<seq:012>-<hash16>.snap
 | Field | Value |
 |---|---|
 | magic | `42 59 4f 42` |
-| formatVersion | `1` |
+| formatVersion | `1`, or `2` for a snapshot with a floor |
 | kind | `1`/`2` segment, `3`/`4` checkpoint, `5`/`6` snapshot (plaintext/sealed) |
 | bodyLength | length of `body` in bytes |
 | body | deterministic CBOR, below |
@@ -70,7 +76,7 @@ Body: a CBOR map with text keys in deterministic order:
 
 ```text
 { "cells": [cell, …], "covers"?: [name, …], "dataset": text,
-  "frontier"?: [entry, …], "seq": uint, "site": text }
+  "floor"?: uint, "frontier"?: [entry, …], "seq": uint, "site": text }
 cell = [table: text, pk: value, column: text, hlc: uint, site: text, value: value]
 value = null | int | float64 | text | bytes
 ```
@@ -112,7 +118,8 @@ it as not yet readable and retries on a later pull:
    and a sealed body opens.
 5. The body decodes under strict deterministic CBOR (shortest-form integers,
    definite lengths, sorted unique map keys, no trailing bytes, depth ≤ 16).
-6. The body's `dataset`, `site` and `seq` match the path it was read from.
+6. The body's `dataset`, `site`, `seq` and `floor`, if any, match the path it
+   was read from.
 7. Every cell is a six-element array of the types above, with a non-empty
    table and column, a non-null pk, a 32-hex-character site, and, for an
    existence cell (`column = "-"`), the value `0` or `1`. Every `covers`
@@ -298,7 +305,8 @@ nothing about segment seqs.
   segments as usual. A device that has synced before never reads snapshots.
 - **Compaction.** Once a device's newest snapshot is past the grace period
   and reads back intact, the device deletes its own older snapshots.
-- Snapshots are an optimisation. Deleting every snapshot loses nothing.
+- Without a floor (see [Forgetting deletions](#forgetting-deletions)),
+  snapshots are an optimisation, and deleting every one loses nothing.
 - **Forgetting applied files.** After a pull, a device forgets an applied
   file that storage no longer lists when a checkpoint of the same site with
   an equal or higher seq is both applied and still listed. Compaction only
@@ -307,6 +315,55 @@ nothing about segment seqs.
   merging it again changes nothing. A frontier therefore lists about as many
   files as storage holds, not every file ever applied. A file that a
   bootstrapping device finds outside the frontier is simply applied again.
+
+## Forgetting deletions
+
+A deletion is a row whose existence cell is `0`. It must be kept while any
+device may still write what it knew of the row. A dataset can opt in to
+forgetting it after that ([for app developers](forgetting-deletions.md)).
+`packages/sim/src/deletion-model.ts` explains why each rule below is needed.
+
+`dataset.cbor` then is `{"dataset": <id>, "encrypted": bool, "forget":
+{"delay": uint, "expire": uint, "since": uint}, "format": 2}`, in ms. Apps that
+only know version 1 refuse to write to it. The first setting a device sees is
+the one it keeps, and it writes it back if `dataset.cbor` lost it.
+
+- **Completed sync.** A device completes a sync when it has merged every file
+  listed, or found it forged or unreadable for longer than `delay`, and then
+  published every local change. The sync counts from when its pull began.
+- **Expiry.** A device that has not completed a sync for `expire` neither merges
+  nor writes. It reads the snapshot with the highest floor and every other
+  checkpoint and segment, and then, in one transaction, puts aside its unsent
+  changes, drops everything it knew, takes a new site id and merges what it
+  read. If storage holds no such file, or one that may still become readable, it
+  changes nothing and fails with `BYOB_NOT_READY`.
+- **Floor.** From `since + delay` on, after a completed sync that began at `t`,
+  a device's floor is `t − (2 × (expire + delay) + delay)`. It never goes down.
+  Every deletion from before it is known to every device that may write.
+- **Forgetting.** A device drops all cells of a deleted row when all of them are
+  from before its floor, none was settled since (a `!` cell that became NULL),
+  none is pending, no count in it is other than 0, none of its values is up for
+  review, and no live row names it as its parent. It forgets nothing while it
+  holds cells of tables or columns it does not know.
+- **Refusing.** A device with a floor ignores cells from before it, except a
+  NULL `!` cell of a row it holds. It knew them all, so what it does not hold was
+  forgotten.
+- **Snapshots with a floor.** A device with a floor writes it in its snapshots,
+  as `"floor"` in the body and in the name. Such a file has formatVersion 2. Its
+  frontier may name files that still hold forgotten cells.
+- **Leaving cells out.** A site leaves its forgotten cells out of its
+  checkpoints only up to the floor of a snapshot it wrote at least `delay` ago.
+  If none accounts for them, it writes one, whatever `snapshotEvery` says. So
+  snapshots with a floor are **not** optional: without them a new device could
+  show a row whose deletion is gone.
+- **Joining.** A device that never sent or received anything starts from the
+  readable snapshot with the highest floor, then the highest seq, and takes over
+  its floor. If one with a floor may still become readable, it waits
+  (`BYOB_NOT_READY`). It first raises the stamps of what it wrote before to at
+  least `now − expire`, as others would refuse older ones.
+
+This relies on two things that nothing else in this format does: storage shows a
+file to every device within `delay`, and clocks differ by no more than that.
 
 ## Restore and clone detection
 
@@ -373,5 +430,8 @@ vanished; other devices never receive them.
   taken from a counter `00, 01, 02, …` and Argon2id m = 8, t = 1, p = 1, with
   its passphrase, recovery code and key (inputs in
   `packages/core/test/vectors.test.ts`).
+
+- `testdata/files-v2.json`: that dataset's `dataset.cbor` once it forgets
+  deletions, and the snapshot above with a floor, plaintext and sealed (kind 6).
 
 An independent implementation should produce the same bytes.
