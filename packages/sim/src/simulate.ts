@@ -665,8 +665,8 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       const dropped = parse(key);
       if (!dropped) throw new InvariantViolation(`${device.name} forgot applied file ${key}`);
       if (dropped.kind === "snap") continue;
-      // A copy that took a new site id reads the files of its old one again.
-      if (device.site !== siteOf(device) && dropped.site === device.site) continue;
+      // A copy that took a new site id reads every file again that is still there.
+      if (device.site !== siteOf(device) && store.allObjects().has(key)) continue;
       const explained = [...applied].some((other) => {
         const checkpoint = parse(other);
         return other !== key && checkpoint?.kind === "ckpt" && checkpoint.site === dropped.site && checkpoint.seq >= dropped.seq;

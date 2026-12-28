@@ -1008,11 +1008,11 @@ export class SyncEngine {
    * If storage holds a segment or checkpoint from this site with a higher
    * seq than this database ever reserved, this database is a restored backup
    * or a clone. Writing on as the same site would reuse seqs and stamps, so
-   * take a new site id, and start a fresh own-log. Everything local is kept
-   * and the old site's files are pulled like any other site's.
+   * take a new site id, and start a fresh own-log. Everything local is kept,
+   * and every file that storage still holds is read again.
    */
   async #rotateIfCopied(keys: readonly string[]): Promise<string | undefined> {
-    const { db, random } = this.#options;
+    const { db, store, random } = this.#options;
     const site = await this.#site();
     const siteId = String(site["site_id"]);
     let highest = 0;
@@ -1023,7 +1023,12 @@ export class SyncEngine {
     }
     if (highest <= Number(site["last_seq"])) return undefined;
     const fresh = newId(random);
-    const prefix = `${this.#root}/sites/${siteId}`;
+    const again = new Set(keys);
+    // A listing can miss files. Those that are gone stay on record, to be reported as vanished.
+    const unlisted = (await db.all("SELECT key FROM byob_applied")).map((row) => String(row["key"])).filter((key) => !again.has(key));
+    await forEachLimit(unlisted, FETCH_CONCURRENCY, async (key) => {
+      if ((await store.get(key)) !== undefined) again.add(key);
+    });
     await db.transaction(async () => {
       await db.run("UPDATE byob_site SET site_id = ?, last_seq = 0, own_seq = 0 WHERE id = 1 AND site_id = ?", [fresh, siteId]);
       await this.#adoptPending(siteId, fresh);
@@ -1033,9 +1038,10 @@ export class SyncEngine {
       await db.run("DELETE FROM byob_snaps");
       await db.run("DELETE FROM byob_floors");
       await db.run("DELETE FROM byob_republished");
-      // This copy may have merged files it never recorded writing. What it
-      // just moved to the new id undid that, so read the old id's files again.
-      await db.run("DELETE FROM byob_applied WHERE key >= ? AND key < ?", [`${prefix}/`, `${prefix}0`]);
+      // This copy may have merged files it never recorded writing, which
+      // moving values to the new id undid. And a value of any site from the
+      // same time as one of those may win from the new id, though not from the old.
+      for (const key of again) await db.run("DELETE FROM byob_applied WHERE key = ?", [key]);
     });
     return fresh;
   }

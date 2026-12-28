@@ -222,6 +222,31 @@ describe("lww({ preserve: true })", () => {
     for (const device of [restored, a, b]) expect(await values(device)).toEqual([]);
   });
 
+  it("a copy restored twice agrees on two texts written at the same time, whatever its new site ids", async () => {
+    const siteIds = (byte: number) => ({ random: { bytes: (length: number) => new Uint8Array(length).fill(byte) } });
+    const store = memoryStore();
+    const a = await openDevice(store, SCHEMA, DDL, siteIds(0xaa));
+    const b = await openDevice(store, SCHEMA, DDL, siteIds(0xbb));
+    a.at(1, "INSERT INTO notes VALUES ('n', 't', 'base')");
+    await settle(a, b);
+    a.at(10, "UPDATE notes SET body = 'from a'");
+    b.at(10, "UPDATE notes SET body = 'from b'");
+    const first = snapshotDatabase(a.database);
+    await settle(a, b);
+
+    // Under this id its text wins. It publishes another row, but not yet that text.
+    const once = await openDevice(store, SCHEMA, "", { ...siteIds(0xcc), maxCellsPerSegment: 1 }, restoreDatabase(first));
+    await once.engine.pull();
+    const second = snapshotDatabase(once.database);
+    once.at(20, "INSERT INTO notes VALUES ('a', 't', 'x')");
+    await once.engine.flush();
+
+    // Under this one it loses.
+    const twice = await openDevice(store, SCHEMA, "", siteIds(0x11), restoreDatabase(second));
+    await settle(twice, a, b);
+    for (const device of [a, b, twice]) expect(device.rows("SELECT body FROM notes WHERE id = 'n'")).toEqual([["from b"]]);
+  });
+
   it("a restored copy's unpublished text does not beat text written after it", async () => {
     const { store, a, b } = await pair();
     a.at(10, "UPDATE notes SET body = 'pending', title = 'pending title'");

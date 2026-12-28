@@ -299,10 +299,11 @@ nothing about segment seqs.
   files have been applied since its last one, and only when no local change
   is pending, so the cells contain nothing that is not already in storage.
   The cells and the frontier are read in one transaction.
-- **Reading.** Only a database that has applied nothing yet uses a snapshot.
+- **Reading.** Only a database that has applied nothing yet, or that just took
+  a new site id after a restore, uses a snapshot.
   It applies the first readable one, highest seq first, records it and every
   frontier entry as applied, and then pulls the remaining checkpoints and
-  segments as usual. A device that has synced before never reads snapshots.
+  segments as usual. Other devices never read snapshots.
 - **Compaction.** Once a device's newest snapshot is past the grace period
   and reads back intact, the device deletes its own older snapshots.
 - Without a floor (see [Forgetting deletions](#forgetting-deletions)),
@@ -376,7 +377,8 @@ last-writer-wins columns do not depend on it (see checkpoint reading above), but
 counters and conflicts tell writers apart by site, and do (see the limits in
 [merge policies](merge-policies.md)). It runs before a pull merges anything, and
 moves the counter changes and values the copy had not published yet to the new
-site id. Values keep their `hlc`. A site reserves a seq in a committed transaction **before** it writes
+site id. Values keep their `hlc`, so one that won a tie by site id may now lose
+it: the copy reads every file again that storage still holds. A site reserves a seq in a committed transaction **before** it writes
 the segment, so a crash can never make it reuse a seq.
 
 ## Lost files
