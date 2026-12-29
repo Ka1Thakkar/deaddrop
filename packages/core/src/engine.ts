@@ -33,11 +33,13 @@ import {
   backfillSql,
   isContributionTo,
   policyName,
+  quoteIdentifier,
   quoteText,
   runColumn,
   runOf,
   tickAfter,
   tracksVersions,
+  triggerNames,
   triggersSql,
   validateSchema,
   versionColumn,
@@ -264,6 +266,13 @@ async function readTableShape(db: SqlDriver, table: string, spec: TableSpec): Pr
   const keyType = String(keyColumns[0]?.["type"] ?? "").toUpperCase();
   if (keyColumns.length !== 1 || keyColumns[0]!["name"] !== pk || (keyType !== "TEXT" && keyType !== "BLOB")) {
     throw new ByobError("BYOB_SCHEMA", `Table ${table} needs a single TEXT or BLOB primary key named ${pk}`);
+  }
+  // SQLite allows NULL in these keys. Such a row can never sync, and the triggers refuse to change or delete it.
+  const [keyless] = await db.all(`SELECT count(*) AS n FROM ${quoteIdentifier(table)} WHERE ${quoteIdentifier(pk)} IS NULL`);
+  if (keyless!["n"] !== 0n) {
+    const triggers = triggerNames(table).map((name) => `DROP TRIGGER IF EXISTS ${name};`).join(" ");
+    throw new ByobError("BYOB_SCHEMA", `Table ${table} has ${keyless!["n"]} rows without a primary key (${pk} is NULL). `
+      + `In one transaction, run ${triggers} and give those rows a key or delete them. Then call openSync again, which creates the triggers again`);
   }
   const names = new Set(info.map((row) => row["name"]));
   for (const column of columns) {
