@@ -189,10 +189,10 @@ export function decodeSegment(
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = view.getUint16(4);
-  if (version > FORMAT_VERSION) throw new ByobError("BYOB_FORMAT_TOO_NEW", `Segment format ${version} is newer than this build`);
+  const tooNew = version > FORMAT_VERSION;
   const kind = view.getUint8(6);
   const [plainKind, sealedKind] = KIND_BYTES[parsedName.kind];
-  if (version !== (parsedName.floor === undefined ? BASE_FORMAT_VERSION : FORMAT_VERSION) || (kind !== plainKind && kind !== sealedKind)) {
+  if (!tooNew && version !== (parsedName.floor === undefined ? BASE_FORMAT_VERSION : FORMAT_VERSION) || (!tooNew && kind !== plainKind && kind !== sealedKind)) {
     throw new ByobError("BYOB_FORMAT", "Unsupported version, or a kind that does not match the file name");
   }
   const bodyLength = view.getUint32(7);
@@ -206,6 +206,8 @@ export function decodeSegment(
   if (toHex(hash.subarray(0, 8)) !== parsedName.hashPrefix) {
     throw new ByobError("BYOB_FORMAT", "Segment hash does not match its name");
   }
+  // Only now: a damaged file must not pass for a newer one, which is waited for.
+  if (tooNew) throw new ByobError("BYOB_FORMAT_TOO_NEW", `Segment format ${version} is newer than this build`);
   let body = bytes.subarray(HEADER_LENGTH, HEADER_LENGTH + bodyLength);
   if (kind === plainKind && keyring) {
     throw new ByobError("BYOB_PLAINTEXT", "Plaintext segment in a dataset read with a key");

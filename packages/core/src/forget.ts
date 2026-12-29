@@ -82,7 +82,8 @@ export function refuseSql(floor: number): string {
 /**
  * Forget the deleted rows from before `floor` on which nothing depends: the
  * whole row is that old, has no count, no value up for review, no live row that
- * names it as its parent, and nothing of it was settled since. Call inside a
+ * names it as its parent, nor one changed since, which a write still on its way
+ * may bring back, and nothing of it was settled since. Call inside a
  * transaction. Returns how many.
  */
 export async function forgetRows(db: SqlDriver, schema: Schema, floor: number): Promise<number> {
@@ -107,8 +108,8 @@ export async function forgetRows(db: SqlDriver, schema: Schema, floor: number): 
     if (!spec.parent) continue;
     const parent = quoteText(spec.parent.table);
     await db.exec(`DELETE FROM temp.byob_forget WHERE tbl = ${parent} AND EXISTS (SELECT 1 FROM temp.byob_forget WHERE tbl = ${parent})
-      AND pk IN (SELECT p.value FROM byob_cells p JOIN byob_cells e ON e.tbl = p.tbl AND e.pk = p.pk AND e.col = '${EXISTS_COLUMN}' AND e.value = 1
-        WHERE p.tbl = ${quoteText(table)} AND p.col = ${quoteText(spec.parent.column)} AND p.value IS NOT NULL);`);
+      AND pk IN (SELECT p.value FROM byob_cells p WHERE p.tbl = ${quoteText(table)} AND p.col = ${quoteText(spec.parent.column)} AND p.value IS NOT NULL
+        AND EXISTS (SELECT 1 FROM byob_cells e WHERE e.tbl = p.tbl AND e.pk = p.pk AND (e.hlc >= ${stamp} OR (e.col = '${EXISTS_COLUMN}' AND e.value = 1))));`);
   }
   const [found] = await db.all("SELECT count(*) AS n FROM temp.byob_forget");
   await db.exec(`DELETE FROM byob_cells WHERE (tbl, pk) IN (SELECT tbl, pk FROM temp.byob_forget);
@@ -144,6 +145,12 @@ export const PRUNE_UNSENT_SQL = (() => {
     OR (u.kind = 'inserted' AND (${alive} OR EXISTS (SELECT 1 FROM byob_unsent v WHERE v.tbl = u.tbl AND v.pk = u.pk AND v.kind IN ('value', 'added'))))
     OR (u.kind = 'value' AND ${alive} AND EXISTS (SELECT 1 FROM byob_cells c WHERE c.tbl = u.tbl AND c.pk = u.pk AND c.col = u.col AND c.value IS u.value));`;
 })();
+
+/** Before a device starts again: rows of tables it does not register now, which it cannot check yet. */
+export function keepStaleSql(schema: Schema): string {
+  return `INSERT OR IGNORE INTO byob_stale (tbl, pk) SELECT tbl, pk FROM byob_cells
+    WHERE col = '${EXISTS_COLUMN}' AND tbl NOT IN (${Object.keys(schema).map(quoteText).join(", ")});`;
+}
 
 /** Everything a database knows of its dataset, except what the user has yet to review. */
 export const FORGET_ALL_SQL = ["cells", "dirty", "own", "applied", "ckpts", "written", "snaps", "floors", "republished", "vanished", "waiting", "parked", "settled", "unreadable"]

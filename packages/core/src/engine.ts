@@ -49,7 +49,7 @@ import {
   type TestHooks,
 } from "./schema.ts";
 import { listConflicts, settleConflict, settleUnsent, type Conflict } from "./conflicts.ts";
-import { DEFAULT_DELAY_MS, FORGET_ALL_SQL, KEEP_UNSENT_SQL, PRUNE_UNSENT_SQL, dropOwnSql, forgetRows, forgottenOwn, raiseStampsSql, refuseSql, stampAt, waitMs } from "./forget.ts";
+import { DEFAULT_DELAY_MS, FORGET_ALL_SQL, KEEP_UNSENT_SQL, PRUNE_UNSENT_SQL, dropOwnSql, forgetRows, forgottenOwn, keepStaleSql, raiseStampsSql, refuseSql, stampAt, waitMs } from "./forget.ts";
 import { foldSql, mergeIncoming, mergePlan, parentsArrived, recheckWaiting, releaseWaiting, sweepRows, type MergePlan, type ResolverErrors } from "./merge.ts";
 import { encodeCbor } from "./cbor.ts";
 import { MAX_SEGMENT_BYTES, decodeSegment, encodeSegment, toHex, type Cell, type Segment } from "./segment.ts";
@@ -213,7 +213,11 @@ export async function openSync(options: SyncOptions): Promise<SyncEngine> {
   let plan: MergePlan | undefined;
   const resolverErrors = new Map<string, ByobError>();
   await db.transaction(async () => {
+    const upgraded = (await db.all("SELECT 1 FROM sqlite_master WHERE name = 'byob_cells'")).length > 0
+      && (await db.all("SELECT 1 FROM sqlite_master WHERE name = 'byob_settled'")).length === 0;
     await db.exec(BYOB_TABLES_SQL);
+    // An earlier version did not record when: it may have been just now.
+    if (upgraded) await db.exec(`INSERT INTO byob_settled (tbl, pk, at) SELECT DISTINCT tbl, pk, (SELECT ${NOW_MS_SQL} FROM byob_site WHERE id = 1) FROM byob_cells WHERE instr(col, '!') > 0 AND value IS NULL;`);
     const [site] = await db.all("SELECT dataset FROM byob_site WHERE id = 1");
     if (site && site["dataset"] !== options.dataset) {
       throw new ByobError("BYOB_DATASET", "This database already syncs a different dataset");
@@ -232,6 +236,12 @@ export async function openSync(options: SyncOptions): Promise<SyncEngine> {
       for (const column of added.get(table) ?? []) await db.exec(backfillColumnSql(table, spec, column, shapes[table]![column]!));
     }
     if (added.size > 0) collect(resolverErrors, await mergeParked(db, plan, added));
+    const registered = `tbl IN (${Object.keys(schema).map(quoteText).join(", ")})`;
+    if ((await db.all(`SELECT 1 FROM byob_stale WHERE ${registered} LIMIT 1`)).length > 0) {
+      // What storage held of these tables was parked and is merged now.
+      collect(resolverErrors, await sweepRows(db, plan));
+      await db.exec(`DELETE FROM byob_stale WHERE ${registered};`);
+    }
     collect(resolverErrors, await recheckWaiting(db, plan));
   });
   return new SyncEngine(options, plan!, resolverErrors);
@@ -343,6 +353,8 @@ export class SyncEngine {
   #restarted: PullResult["restarted"];
   /** Why the last pull could not read whether the dataset forgets deletions. */
   #settingsError: ByobError | undefined;
+  /** Storage lost the snapshot that accounts for forgotten deletions. */
+  #floorLost = false;
 
   /** Use `openSync`, which prepares the database first. */
   constructor(options: SyncOptions, plan: MergePlan, resolverErrors: ResolverErrors = new Map()) {
@@ -399,7 +411,12 @@ export class SyncEngine {
    * segments.
    */
   async pull(): Promise<PullResult> {
-    return this.#oneAtATime(async () => this.#withRestart((await this.#pull()).result));
+    return this.#oneAtATime(async () => {
+      const { result } = await this.#pull();
+      // With nothing to send, that was a completed sync.
+      if (this.#pulledAt !== undefined && (await this.#options.db.all("SELECT 1 FROM byob_dirty LIMIT 1")).length === 0) await this.#noteSync(this.#pulledAt);
+      return this.#withRestart(result);
+    });
   }
 
   async #pull(): Promise<{ result: PullResult; keys: readonly string[] }> {
@@ -445,6 +462,7 @@ export class SyncEngine {
       });
     }
     counts.vanished = await this.#reconcileApplied(keys, applied);
+    if (forgetting) await this.#noteFloorLoss(keys);
     return { result: this.#pulled(startedAt, counts, { ...(snapshot ? { snapshot } : {}), ...(newSiteId ? { newSiteId } : {}) }), keys };
   }
 
@@ -461,12 +479,15 @@ export class SyncEngine {
     return Number((await this.#options.db.all(`SELECT ${NOW_MS_SQL} AS now FROM byob_site WHERE id = 1`))[0]!["now"]);
   }
 
-  async #life(): Promise<{ syncedAt?: number; floor?: number; forgetting?: Forgetting }> {
-    const [row] = await this.#options.db.all("SELECT synced_at, floor, expire_ms, delay_ms, since FROM byob_life WHERE id = 1");
-    const { synced_at: syncedAt, floor, expire_ms: expire, delay_ms: delay, since } = row!;
+  /** `encrypted`: what the dataset said along with the settings. */
+  async #life(): Promise<{ syncedAt?: number; floor?: number; forgetting?: Forgetting; encrypted?: boolean; announced?: string }> {
+    const [row] = await this.#options.db.all("SELECT synced_at, floor, expire_ms, delay_ms, since, encrypted, announced FROM byob_life WHERE id = 1");
+    const { synced_at: syncedAt, floor, expire_ms: expire, delay_ms: delay, since, encrypted, announced } = row!;
     return {
       ...(syncedAt !== null ? { syncedAt: Number(syncedAt) } : {}),
       ...(floor !== null ? { floor: Number(floor) } : {}),
+      ...(announced !== null ? { announced: String(announced) } : {}),
+      ...(encrypted !== null ? { encrypted: encrypted === 1n } : {}),
       ...(expire !== null ? { forgetting: { expireAfterMs: Number(expire), delayMs: Number(delay), since: Number(since) } } : {}),
     };
   }
@@ -479,15 +500,18 @@ export class SyncEngine {
   async #forgetting(): Promise<Forgetting | undefined> {
     const { db, store, dataset } = this.#options;
     this.#settingsError = undefined;
-    const known = (await this.#life()).forgetting;
+    const { forgetting: known, encrypted } = await this.#life();
     const marker = await store.get(datasetMarkerKey(dataset));
-    if (!marker) return known;
+    if (!marker) {
+      if (known) await store.put(datasetMarkerKey(dataset), datasetMarkerBytes(dataset, { encrypted: encrypted!, forgetting: known }));
+      return known;
+    }
     try {
       const info = parseDatasetMarker(marker, dataset);
       const { forgetting } = info;
       if (!forgetting && known) await store.put(datasetMarkerKey(dataset), datasetMarkerBytes(dataset, { ...info, forgetting: known }));
       if (!forgetting || known) return known;
-      await db.run("UPDATE byob_life SET expire_ms = ?, delay_ms = ?, since = ? WHERE id = 1", [forgetting.expireAfterMs, forgetting.delayMs, forgetting.since].map(BigInt));
+      await db.run("UPDATE byob_life SET expire_ms = ?, delay_ms = ?, since = ?, encrypted = ? WHERE id = 1", [forgetting.expireAfterMs, forgetting.delayMs, forgetting.since, info.encrypted ? 1 : 0].map(BigInt));
       return forgetting;
     } catch (error) {
       if (!(error instanceof ByobError)) throw error;
@@ -542,7 +566,7 @@ export class SyncEngine {
     }
     const newSiteId = newId(random);
     const unsent = await db.transaction(async () => {
-      await db.exec(`${this.#options.testHooks?.dropUnsent ? "" : KEEP_UNSENT_SQL}\n${FORGET_ALL_SQL}`);
+      await db.exec(`${this.#options.testHooks?.dropUnsent ? "" : KEEP_UNSENT_SQL}\n${keepStaleSql(this.#options.schema)}\n${FORGET_ALL_SQL}`);
       await db.run("UPDATE byob_site SET site_id = ?, last_seq = 0, own_seq = 0, snap_seq = 0, snap_applied = applied_total WHERE id = 1", [newSiteId]);
       await db.run("UPDATE byob_life SET floor = NULL, synced_at = ? WHERE id = 1", [BigInt(startedAt)]);
       if (start) await this.#merge(start.segment, start.key, start.covered);
@@ -619,8 +643,8 @@ export class SyncEngine {
 
   /**
    * A database that has applied nothing yet starts from a snapshot, and
-   * records its frontier as applied. In a dataset that forgets deletions it
-   * also takes over the snapshot's floor (`joining`).
+   * records its frontier as applied. It also takes over the snapshot's floor,
+   * even if it does not see yet that the dataset forgets deletions (`joining`).
    */
   async #bootstrap(candidates: readonly ParsedKey[], applied: Set<string>, counts: Counts, joining?: { raiseTo: number; at: number }): Promise<string | undefined> {
     const { db } = this.#options;
@@ -632,7 +656,8 @@ export class SyncEngine {
         await db.exec(raiseStampsSql(Math.max(0, joining.raiseTo)));
       }
       if (start) await this.#merge(start.segment, start.key, start.covered);
-      if (joining) await db.run("UPDATE byob_life SET floor = ?, synced_at = ? WHERE id = 1", [start?.segment.floor ?? 0, joining.at].map(BigInt));
+      if (joining) await db.run("UPDATE byob_life SET floor = 0, synced_at = ? WHERE id = 1", [BigInt(joining.at)]);
+      if (start?.segment.floor !== undefined) await db.run("UPDATE byob_life SET floor = max(coalesce(floor, 0), ?) WHERE id = 1", [BigInt(start.segment.floor)]);
     });
     if (!start) return undefined;
     for (const key of [start.key, ...start.covered]) applied.add(key);
@@ -660,6 +685,13 @@ export class SyncEngine {
       counts.blocked = before;
     }
     return undefined;
+  }
+
+  /** Will this file, which failed with `code`, never be readable, on any device? */
+  async #isHopeless(code: ByobErrorCode, key: string): Promise<boolean> {
+    if (FORGED_CODES.has(code)) return true;
+    if (code === "BYOB_KEY_REQUIRED") return (await this.#life()).encrypted === false;
+    return code === "BYOB_FORMAT" && this.#isBroken(key);
   }
 
   /** Has this file been unreadable for longer than storage takes to show one? Then it will stay so, for everyone. */
@@ -693,7 +725,7 @@ export class SyncEngine {
       return segment;
     } catch (error) {
       if (!(error instanceof ByobError)) throw error;
-      if (!FORGED_CODES.has(error.code) && !(error.code === "BYOB_FORMAT" && (await this.#isBroken(candidate.key)))) counts.blocked += 1;
+      if (!(await this.#isHopeless(error.code, candidate.key))) counts.blocked += 1;
       if (error.code === "BYOB_FORMAT_TOO_NEW") {
         counts.tooNew += 1;
       } else if (REJECTED_CODES.has(error.code)) {
@@ -753,16 +785,17 @@ export class SyncEngine {
       const forgetting = await this.#forgetting();
       if (forgetting && (await this.#standing(forgetting, await this.#now())) !== "member") listing = (await this.#pull()).keys;
     }
-    if (this.#settingsError) throw this.#settingsError;
     const { newSiteId, lost } = await this.#detectRestore(listing);
     const { cells, oversized, more } = await this.#pendingCells();
+    if (this.#settingsError && cells.length > 0) throw this.#settingsError;
     let segment: string | undefined;
     if (cells.length > 0) segment = await this.#writeSegment(cells);
     const checkpoint = await this.#maybeCheckpoint(lost.length > 0);
     if (lost.length > 0 && !checkpoint) await this.#requeueOwn(lost);
     const snapshot = await this.#maybeSnapshot();
     const deleted = await this.#compact();
-    const forgotten = oversized > 0 || more ? 0 : await this.#completed();
+    // A row too large to send must not make a device that syncs all the time start again.
+    const forgotten = more ? 0 : await this.#completed();
     return {
       cells: cells.length,
       ...(oversized > 0 ? { oversized } : {}),
@@ -776,7 +809,7 @@ export class SyncEngine {
   }
 
   /**
-   * After a flush that sent everything: if the pull before it merged
+   * After a flush that sent everything it can: if the pull before it merged
    * everything, that was a completed sync. Then raise the floor, and forget
    * the deleted rows below it.
    */
@@ -785,7 +818,7 @@ export class SyncEngine {
     const at = this.#pulledAt;
     if (at === undefined) return 0;
     this.#pulledAt = undefined;
-    await db.run("UPDATE byob_life SET synced_at = max(coalesce(synced_at, 0), ?) WHERE id = 1", [BigInt(at)]);
+    await this.#noteSync(at);
     const { floor = 0, forgetting } = await this.#life();
     // Not at once: a device may not see yet that it was turned on.
     if (!forgetting || at < forgetting.since + forgetting.delayMs) return 0;
@@ -796,6 +829,13 @@ export class SyncEngine {
       await db.run("UPDATE byob_life SET floor = ? WHERE id = 1", [BigInt(next)]);
       return forgetRows(db, schema, next);
     });
+  }
+
+  /** This device was up to date at `at`. Not written at every sync: an earlier time only makes it expire a little sooner. */
+  async #noteSync(at: number): Promise<void> {
+    const { syncedAt, forgetting } = await this.#life();
+    if (syncedAt !== undefined && at < syncedAt + (forgetting ? forgetting.delayMs / 8 : 3_600_000)) return;
+    await this.#options.db.run("UPDATE byob_life SET synced_at = ? WHERE id = 1", [BigInt(at)]);
   }
 
   async #writeSegment(cells: readonly Cell[]): Promise<string> {
@@ -863,9 +903,8 @@ export class SyncEngine {
     const covers = written.filter((key) => key.startsWith(segPrefix)).map((key) => key.slice(segPrefix.length));
     const { forgetting } = await this.#life();
     if (forgetting) {
-      const [visible] = this.#options.testHooks?.skipFloor ? await db.all("SELECT floor FROM byob_life WHERE id = 1")
-        : await db.all("SELECT max(floor) AS floor FROM byob_floors WHERE at <= ?", [BigInt((await this.#now()) - forgetting.delayMs)]);
-      if (visible!["floor"] !== null) await db.exec(dropOwnSql(Number(visible!["floor"])));
+      const visible = await this.#visibleFloor(forgetting);
+      if (visible !== undefined) await db.exec(dropOwnSql(visible));
     }
     const cells = (await db.all("SELECT tbl, pk, col, hlc, site, value FROM byob_own ORDER BY tbl, pk, col")).map(toCell);
     const encoded = encodeSegment({ dataset, site, seq, cells, covers }, keyring ? { keyring, random } : undefined, "ckpt");
@@ -928,17 +967,54 @@ export class SyncEngine {
     await db.transaction(async () => {
       await db.run("INSERT OR REPLACE INTO byob_snaps (key, seq, at) VALUES (?, ?, ?)", [key, seq, clock ? clock.now() : null]);
       await db.run("UPDATE byob_site SET snap_applied = ? WHERE id = 1", [taken.appliedTotal]);
+      if (taken.floor !== undefined) this.#floorLost = false;
       if (taken.floor !== undefined) await db.run(`INSERT OR REPLACE INTO byob_floors (key, floor, at) SELECT ?, ?, ${NOW_MS_SQL} FROM byob_site WHERE id = 1`, [key, BigInt(taken.floor)]);
     });
     return key;
   }
 
-  /** Does this site still publish forgotten cells that no snapshot of its own accounts for? */
+  /** The highest floor of a snapshot this site wrote that every device can see, if there is anything to leave out for it. */
+  async #visibleFloor({ delayMs }: Forgetting): Promise<number | undefined> {
+    const { db } = this.#options;
+    if (this.#options.testHooks?.skipFloor) return (await this.#life()).floor;
+    for (const row of await db.all("SELECT key, floor FROM byob_floors WHERE at <= ? ORDER BY floor DESC", [BigInt((await this.#now()) - delayMs)])) {
+      const floor = Number(row["floor"]);
+      if ((await db.all(`SELECT 1 FROM byob_own o WHERE ${forgottenOwn(floor)} LIMIT 1`)).length === 0) return undefined;
+      if (await this.#readsBack(String(row["key"]))) return floor;
+      // It never landed whole, or is gone. The next snapshot announces the floor again.
+      await db.run("DELETE FROM byob_floors WHERE key = ?", [row["key"]!]);
+    }
+    return undefined;
+  }
+
+  /**
+   * After a pull: did storage lose the snapshot with the highest floor? Sites
+   * no longer publish the deletions it accounts for, so any device must replace it.
+   */
+  async #noteFloorLoss(keys: readonly string[]): Promise<void> {
+    const { db, store } = this.#options;
+    this.#floorLost = false;
+    const { announced } = await this.#life();
+    const known = announced === undefined ? undefined : parseKey(`${this.#root}/sites/`, announced);
+    let best: ParsedKey | undefined;
+    for (const key of keys) {
+      const parsed = parseKey(`${this.#root}/sites/`, key);
+      if (parsed?.floor !== undefined && parsed.floor > (best?.floor ?? -1)) best = parsed;
+    }
+    if (best && best.floor! >= (known?.floor ?? 0)) {
+      if (best.key !== announced) await db.run("UPDATE byob_life SET announced = ? WHERE id = 1", [best.key]);
+    } else if (known) {
+      this.#floorLost = (await store.get(known.key)) === undefined;
+    }
+  }
+
+  /** Does this site still publish forgotten cells that no snapshot of its own accounts for, or did storage lose the one that did? */
   async #mustAnnounceFloor(): Promise<boolean> {
-    const { floor } = await this.#life();
+    const { floor, announced } = await this.#life();
     if (!floor || this.#options.testHooks?.skipFloor) return false;
-    const [announced] = await this.#options.db.all("SELECT coalesce(max(floor), 0) AS floor FROM byob_floors");
-    return (await this.#options.db.all(`SELECT 1 FROM byob_own o WHERE o.hlc >= ${stampAt(Number(announced!["floor"]))} AND ${forgottenOwn(floor)} LIMIT 1`)).length > 0;
+    if (this.#floorLost && floor >= (parseKey(`${this.#root}/sites/`, announced!)?.floor ?? 0)) return true;
+    const [own] = await this.#options.db.all("SELECT coalesce(max(floor), 0) AS floor FROM byob_floors");
+    return (await this.#options.db.all(`SELECT 1 FROM byob_own o WHERE o.hlc >= ${stampAt(Number(own!["floor"]))} AND ${forgottenOwn(floor)} LIMIT 1`)).length > 0;
   }
 
   /**
@@ -1222,7 +1298,8 @@ export class SyncEngine {
     const marker = await store.get(datasetMarkerKey(dataset));
     if (!marker) {
       // Deterministic contents: concurrent first writers with the same setting write identical bytes.
-      await store.put(datasetMarkerKey(dataset), datasetMarkerBytes(dataset, { encrypted: keyring !== undefined }));
+      const { forgetting } = await this.#life();
+      await store.put(datasetMarkerKey(dataset), datasetMarkerBytes(dataset, { encrypted: keyring !== undefined, ...(forgetting ? { forgetting } : {}) }));
     } else if (parseDatasetMarker(marker, dataset).encrypted !== (keyring !== undefined)) {
       throw new ByobError("BYOB_ENCRYPTION_MISMATCH", keyring
         ? "This dataset is not encrypted, but a keyring was given"

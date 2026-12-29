@@ -350,7 +350,10 @@ CREATE TABLE IF NOT EXISTS byob_life (
   floor INTEGER,
   expire_ms INTEGER,
   delay_ms INTEGER,
-  since INTEGER
+  since INTEGER,
+  encrypted INTEGER,
+  -- The snapshot with the highest floor seen in storage, to notice its loss.
+  announced TEXT
 );
 INSERT OR IGNORE INTO byob_life (id) VALUES (1);
 -- The floor of each snapshot this site wrote, and when.
@@ -363,6 +366,13 @@ CREATE TABLE IF NOT EXISTS byob_floors (
 CREATE TABLE IF NOT EXISTS byob_unreadable (
   key TEXT PRIMARY KEY,
   at INTEGER NOT NULL
+) WITHOUT ROWID;
+-- Rows of tables this app version does not register, from before this device
+-- started again. Whether they still exist is known once an upgrade registers them.
+CREATE TABLE IF NOT EXISTS byob_stale (
+  tbl TEXT NOT NULL,
+  pk NOT NULL,
+  PRIMARY KEY (tbl, pk)
 ) WITHOUT ROWID;
 -- When a mark that settles a value last arrived or was made here, per row. The
 -- mark itself carries the time of the value.
@@ -651,9 +661,10 @@ function stampIfAny(table: string, missing: string): string {
 
 function noCell(table: string, spec: TableSpec, column: string): string {
   const pk = `${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)}`;
-  return ["byob_cells", "byob_parked"]
-    .map((source) => `NOT EXISTS (SELECT 1 FROM ${source} c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${pk} AND c.col = ${quoteText(column)})`)
-    .join(" AND ");
+  return [
+    ...["byob_cells", "byob_parked"].map((source) => `NOT EXISTS (SELECT 1 FROM ${source} c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${pk} AND c.col = ${quoteText(column)})`),
+    `NOT EXISTS (SELECT 1 FROM byob_stale c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${pk})`,
+  ].join(" AND ");
 }
 
 /**

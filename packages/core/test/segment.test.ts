@@ -99,11 +99,14 @@ describe("segment format", () => {
     expect(() => decodeSegment(encoded.bytes, { dataset: "ds", site, name: renamed })).toThrow(/location/);
   });
 
-  it("refuses a newer format with its own code", () => {
+  it("refuses a newer format with its own code, unless the file is damaged", async () => {
     const encoded = encodeSegment({ dataset: "ds", site, seq: 1, cells: [] });
     const bytes = encoded.bytes.slice();
     bytes[5] = 3;
-    expect(() => decodeSegment(bytes, { dataset: "ds", site, name: encoded.name })).toThrow(
+    expect(() => decodeSegment(bytes, { dataset: "ds", site, name: encoded.name })).toThrow(expect.objectContaining({ code: "BYOB_FORMAT" }));
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.subarray(0, -32)));
+    bytes.set(hash, bytes.length - 32);
+    expect(() => decodeSegment(bytes, { dataset: "ds", site, name: `000000000001-${toHex(hash.subarray(0, 8))}.seg` })).toThrow(
       expect.objectContaining({ code: "BYOB_FORMAT_TOO_NEW" }),
     );
   });
