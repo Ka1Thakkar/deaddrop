@@ -1,7 +1,7 @@
 /** Deletions are forgotten once no device can bring them back, and a device that could is made to start again. */
 
 import { describe, expect, it } from "vitest";
-import { copyDataset, counter, custom, enableForgetting, lww, type BlobStore, type Schema, type TestHooks } from "@byob-sync/core";
+import { copyDataset, counter, custom, enableForgetting, encodeSegment, lww, type BlobStore, type Schema, type SyncOptions, type TestHooks } from "@byob-sync/core";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const SCHEMA: Schema = {
@@ -22,9 +22,9 @@ const ms = (seconds: number) => 1_000_000 + seconds * 1000;
 type Store = ReturnType<typeof memoryStore>;
 type Device = Awaited<ReturnType<typeof openDevice>>;
 
-async function open(store: BlobStore, now = 0, testHooks: TestHooks = {}) {
+async function open(store: BlobStore, now = 0, testHooks: TestHooks = {}, more: Partial<SyncOptions> = {}) {
   let time = now;
-  const device = await openDevice(store, SCHEMA, DDL, { checkpointEvery: 1, snapshotEvery: 1_000, compactAfterMs: 0, testHooks, clock: { now: () => ms(time) } });
+  const device = await openDevice(store, SCHEMA, DDL, { checkpointEvery: 1, snapshotEvery: 1_000, compactAfterMs: 0, testHooks, clock: { now: () => ms(time) }, ...more });
   const { at: run } = device;
   const at = (seconds: number, sql = "SELECT 1") => { time = seconds; run(seconds, sql); };
   at(now);
@@ -163,6 +163,117 @@ describe("forgetting deletions", () => {
       expect(c.rows("SELECT id FROM folders WHERE id = 'gone'")).toEqual(skipFloor ? [["gone"]] : []);
     });
   }
+
+  for (const damage of ["loses", "keeps only part of"] as const) {
+    it(`a new device does not show a forgotten row after storage ${damage} the snapshot that accounts for it`, async () => {
+      const { store, a } = await deadWriter({});
+      const put = store.put.bind(store);
+      const snapshots = () => [...store.files.keys()].filter((key) => key.endsWith(".snap"));
+      if (damage !== "loses") store.put = (key, bytes) => put(key, key.endsWith(".snap") ? bytes.slice(0, 50) : bytes);
+      await live(1, WAIT + 40, a);
+      expect(snapshots()).toHaveLength(1);
+      store.put = put;
+      for (const now of [WAIT + 60, WAIT + 80]) {
+        a.at(now, `INSERT INTO folders VALUES ('new${now}', 'New')`);
+        await settle(a);
+      }
+      if (damage === "loses") for (const key of snapshots()) store.files.delete(key);
+      a.at(WAIT + 100);
+      await settle(a);
+      const c = await open(store, WAIT + 110);
+      await settle(c);
+      expect(c.rows("SELECT id FROM folders WHERE id = 'gone'")).toEqual([]);
+    });
+  }
+
+  it("puts the setting back when storage loses its file, and a device that joins without it still takes over the floor", async () => {
+    const { store, a, b } = await pair();
+    a.at(1, "INSERT INTO notes (id) VALUES ('gone')");
+    await settle(a, b);
+    b.at(2, "DELETE FROM notes");
+    await live(2, WAIT - 10, a, b);
+    await live(WAIT + 10, WAIT + 50, b);
+    const key = "byob/v1/policies/dataset.cbor";
+    const setting = store.files.get(key)!;
+    store.files.delete(key);
+    const c = await open(store, WAIT + 55);
+    await c.engine.pull();
+    // Was not there when the row was forgotten, and writes a checkpoint that still holds it.
+    a.at(WAIT + 60, "UPDATE folders SET name = 'later'");
+    await settle(a, c);
+    expect(store.files.get(key)).toEqual(setting);
+    for (const device of [a, b, c]) expect(device.rows("SELECT id FROM notes")).toEqual([]);
+  });
+
+  it("does not bring back rows of a table that was not registered when the device started again", async () => {
+    const { store, a, b } = await pair();
+    a.at(1, "INSERT INTO notes (id, title) VALUES ('gone', 'x'), ('kept', 'x')");
+    await settle(a, b);
+    b.at(1, "UPDATE notes SET local_only = 'mine'");
+    await b.upgrade({ folders: SCHEMA["folders"]! });
+    a.at(2, "DELETE FROM notes WHERE id = 'gone'");
+    a.at(2, "UPDATE notes SET title = 'newer'");
+    await live(2, WAIT + 60, a);
+    b.at(WAIT + 61);
+    expect((await b.engine.sync()).pull.restarted).toBeDefined();
+    b.at(WAIT + 62, "INSERT INTO notes (id, title) VALUES ('meanwhile', 'x')");
+    await b.upgrade(SCHEMA);
+    await settle(b, a);
+    expect(b.rows("SELECT id, title, local_only FROM notes ORDER BY id")).toEqual([["kept", "newer", "mine"], ["meanwhile", "x", null]]);
+    expect(a.rows("SELECT id, title FROM notes ORDER BY id")).toEqual([["kept", "newer"], ["meanwhile", "x"]]);
+    expect(store.files.size).toBeGreaterThan(0);
+  });
+
+  it("keeps a parent that a concurrent write to its deleted child may still need", async () => {
+    const { store, a, b } = await pair();
+    a.at(1, "INSERT INTO notes (id, folder, title) VALUES ('c', 'f', 'x')");
+    await settle(a, b);
+    a.at(2, "DELETE FROM folders");
+    await live(2, WAIT + 40, a, b);
+    a.at(WAIT + 50, "DELETE FROM notes");
+    b.at(WAIT + 51, "INSERT OR REPLACE INTO notes (id, folder, title) VALUES ('c', 'f', 'again')");
+    await a.engine.sync();
+    await live(WAIT + 60, WAIT + 100, b, a);
+    const c = await open(store, WAIT + 100);
+    await settle(c);
+    for (const device of [a, b, c]) expect(device.rows("SELECT id, title FROM notes")).toEqual([["c", "again"]]);
+  });
+
+  it("does not make a device start again that syncs all the time", async () => {
+    const store = memoryStore();
+    const [a, reader] = [await open(store, 0, {}, { maxSegmentBytes: 2_048 }), await open(store)];
+    a.at(0, "INSERT INTO folders VALUES ('f', 'Folder')");
+    await settle(a, reader);
+    await enable(store);
+    // A row too large to send, a file nobody can open, and one that is damaged where it says its version.
+    a.at(1, `INSERT INTO notes (id, title) VALUES ('big', '${"x".repeat(3_000)}')`);
+    const site = "ab".repeat(16);
+    const sealed = encodeSegment({ dataset: "policies", site, seq: 1, cells: [] }, { keyring: { current: "k", keys: { k: new Uint8Array(32) } }, random: { bytes: (length) => new Uint8Array(length) } });
+    const damaged = encodeSegment({ dataset: "policies", site, seq: 2, cells: [] });
+    damaged.bytes[5] = 9;
+    for (const { name, bytes } of [sealed, damaged]) store.files.set(`byob/v1/policies/sites/${site}/seg/${name}`, bytes);
+    for (let now = 1; now < 3 * EXPIRE; now += 9) {
+      a.at(now);
+      reader.at(now);
+      expect((await a.engine.sync()).pull.restarted).toBeUndefined();
+      expect((await reader.engine.pull()).restarted).toBeUndefined();
+    }
+    expect(a.rows("SELECT id FROM notes")).toEqual([["big"]]);
+  });
+
+  it("takes conflicts settled by an earlier version of the app for settled now", async () => {
+    const { a, b } = await pair();
+    a.at(1, "INSERT INTO notes (id, body) VALUES ('n', 'old')");
+    await settle(a, b);
+    a.at(2, "UPDATE notes SET body = 'unseen'");
+    b.at(3, "DELETE FROM notes");
+    await settle(a, b);
+    a.at(5);
+    expect(await a.engine.resolveConflict((await a.engine.conflicts())[0]!)).toBe(true);
+    a.database.exec("DROP TRIGGER byob_settled_insert; DROP TRIGGER byob_settled_update; DROP TABLE byob_settled");
+    await a.upgrade(SCHEMA);
+    expect(a.rows("SELECT pk, at FROM byob_settled")).toEqual([["n", ms(5)]]);
+  });
 
   it("a device that was away too long starts again, and keeps what it never sent for review", async () => {
     const { a, b } = await pair();

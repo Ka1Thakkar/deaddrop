@@ -111,8 +111,9 @@ it as not yet readable and retries on a later pull:
 1. The total length is between 43 bytes and 64 MiB and equals
    `11 + bodyLength + 32`.
 2. The magic and version are as above, and the kind matches the file name:
-   1 or 2 for `.seg`, 3 or 4 for `.ckpt`, 5 or 6 for `.snap`. A higher version is reported as
-   `BYOB_FORMAT_TOO_NEW` and left untouched until the app upgrades.
+   1 or 2 for `.seg`, 3 or 4 for `.ckpt`, 5 or 6 for `.snap`. A file with a higher version
+   that passes checks 1 and 3 is reported as `BYOB_FORMAT_TOO_NEW` and left untouched until
+   the app upgrades. So later versions keep this frame and the hash in the name.
 3. The trailing SHA-256 matches, and its first 8 bytes match the file name.
 4. Encryption matches the reader's setting (see [Encryption](#encryption)),
    and a sealed body opens.
@@ -326,17 +327,20 @@ forgetting it after that ([for app developers](forgetting-deletions.md)).
 
 `dataset.cbor` then is `{"dataset": <id>, "encrypted": bool, "forget":
 {"delay": uint, "expire": uint, "since": uint}, "format": 2}`, in ms. Apps that
-only know version 1 refuse to write to it. The first setting a device sees is
-the one it keeps, and it writes it back if `dataset.cbor` lost it.
+only know version 1 refuse to write to it once they check this file again, which
+they do when they open the database. The first setting a device sees is
+the one it keeps, and it writes it back if `dataset.cbor` lost it or is gone.
 
 - **Completed sync.** A device completes a sync when it has merged every file
-  listed, or found it forged or unreadable for longer than `delay`, and then
-  published every local change. The sync counts from when its pull began.
+  listed, or found it forged, damaged for longer than `delay`, or sealed in a
+  dataset that is not encrypted, and then published every local change, except
+  rows too large for a file. The sync counts from when its pull began.
 - **Expiry.** A device that has not completed a sync for `expire` neither merges
   nor writes. It reads the snapshot with the highest floor and every other
   checkpoint and segment, and then, in one transaction, puts aside its unsent
   changes, drops everything it knew, takes a new site id and merges what it
-  read. If storage holds no such file, or one that may still become readable, it
+  read. Rows of tables it does not register stay, and are checked against storage
+  once it registers them again. If storage holds no such file, or one that may still become readable, it
   changes nothing and fails with `BYOB_NOT_READY`.
 - **Floor.** From `since + delay` on, after a completed sync that began at `t`,
   a device's floor is `t − (2 × (expire + delay) + delay)`. It never goes down.
@@ -344,7 +348,8 @@ the one it keeps, and it writes it back if `dataset.cbor` lost it.
 - **Forgetting.** A device drops all cells of a deleted row when all of them are
   from before its floor, none was settled since (a `!` cell that became NULL),
   none is pending, no count in it is other than 0, none of its values is up for
-  review, and no live row names it as its parent. It forgets nothing while it
+  review, and no row names it as its parent that is live or has a cell from after
+  the floor. It forgets nothing while it
   holds cells of tables or columns it does not know.
 - **Refusing.** A device with a floor ignores cells from before it, except a
   NULL `!` cell of a row it holds. It knew them all, so what it does not hold was
@@ -353,13 +358,16 @@ the one it keeps, and it writes it back if `dataset.cbor` lost it.
   as `"floor"` in the body and in the name. Such a file has formatVersion 2. Its
   frontier may name files that still hold forgotten cells.
 - **Leaving cells out.** A site leaves its forgotten cells out of its
-  checkpoints only up to the floor of a snapshot it wrote at least `delay` ago.
+  checkpoints only up to the floor of a snapshot it wrote at least `delay` ago,
+  and that it then reads back intact.
   If none accounts for them, it writes one, whatever `snapshotEvery` says. So
   snapshots with a floor are **not** optional: without them a new device could
-  show a row whose deletion is gone.
+  show a row whose deletion is gone. Every device remembers the highest floor
+  it saw. If storage loses that snapshot, a device whose own floor is as high
+  writes a new one.
 - **Joining.** A device that never sent or received anything starts from the
   readable snapshot with the highest floor, then the highest seq, and takes over
-  its floor. If one with a floor may still become readable, it waits
+  its floor, even if it does not see `dataset.cbor` yet. If one with a floor may still become readable, it waits
   (`BYOB_NOT_READY`). It first raises the stamps of what it wrote before to at
   least `now − expire`, as others would refuse older ones.
 

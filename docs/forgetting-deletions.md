@@ -23,8 +23,9 @@ A deletion is forgotten after `2 × (expireAfterMs + delayMs) + delayMs`: about
 
 ## Before you turn it on
 
-1. Update the app on every device. Older versions refuse to write to the dataset
-   from then on (`BYOB_FORMAT_TOO_NEW`).
+1. Update the app on every device, and restart it. Older versions refuse to write
+   to the dataset from then on (`BYOB_FORMAT_TOO_NEW`), but one that is already
+   running notices only when it opens its database again.
 2. Let every device sync once with the new version. One that has not starts
    again, as if it had been away too long.
 3. Turn it on from one device. Then check that `inspectDataset(store, dataset)`
@@ -34,7 +35,8 @@ A deletion is forgotten after `2 × (expireAfterMs + delayMs) + delayMs`: about
 
 A device that had no complete sync for `expireAfterMs` may still hold rows whose
 deletion was forgotten. Its next sync replaces its synced tables by what storage
-holds. Columns that are not synced, of rows that are still there, stay.
+holds. Columns that are not synced stay in rows that are still there. **In rows
+that are not, they are lost**, also in new rows that were never sent.
 
 Changes it had not sent are **not** sent. They are kept for the user:
 
@@ -58,11 +60,25 @@ A deleted row is not forgotten while something depends on it:
 - a text in it that is still up for review: resolve those conflicts
 - a row that is not deleted and names it as its parent.
 
+The same goes for a parent whose child changed after it was deleted, until that
+change is as old. A new row that names a parent deleted long ago shows up only on
+the device that wrote it, as the others no longer know the parent.
+
 A device that holds data of tables or columns its version of the app does not
 register forgets nothing until it is updated.
 
 ## Limits
 
+- A file that a device cannot read, because it lacks the key or a newer version of
+  the app wrote it, keeps its syncs from being complete. `pull()` counts such
+  files in `unreadable`, `rejected` and `tooNew`. If that lasts for
+  `expireAfterMs`, the device stops syncing with `BYOB_NOT_READY` until it can
+  read them. So do not leave such files in storage, and watch these counts.
+- Do not use the key of a deleted row for a new one while devices run different
+  versions of the app: columns that one of them does not register can then differ
+  between devices. Random keys avoid this.
+- A row too large for `maxSegmentBytes` is never sent. If the limit is raised after
+  the row is as old as a forgotten deletion, other devices ignore it.
 - If storage takes longer than `delayMs` to show a file to a device, or a clock is
   further off than that, a deleted row can come back, or a change can be ignored
   by some devices. Choose `delayMs` generously, above all for folders that
@@ -70,6 +86,8 @@ register forgets nothing until it is updated.
 - When [moving to other storage](moving-storage.md), finish all three steps
   within `delayMs`. Until then devices do not see each other's changes.
 - Do not delete snapshot files by hand. A new device needs them to know what was
-  forgotten.
+  forgotten. If storage loses one, another device replaces it at its next
+  complete sync, but a device that joins before that can bring deleted rows back.
 - Someone who can write to the storage can make devices start again or lose
-  changes by changing `dataset.cbor`, which is not encrypted.
+  changes by changing `dataset.cbor`, which is not encrypted, and can stop them
+  from syncing with files that no device can read.
