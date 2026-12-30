@@ -84,4 +84,38 @@ describe("a row without a primary key", () => {
       for (const device of [a, b]) expect(device.rows("SELECT id, title, body FROM notes ORDER BY id")).toEqual(expected);
     });
   }
+
+  /** Two synced rows, and one without a key from before the triggers refused it. */
+  async function withKeyless() {
+    const store = memoryStore();
+    const database = new DatabaseSync(":memory:");
+    const [a, b] = [await openDevice(store, SCHEMA, DDL, {}, database), await openDevice(store, SCHEMA, DDL)];
+    a.at(1, "INSERT INTO notes (id, title) VALUES ('x', 'old')");
+    await settle(a, b);
+    database.exec("UPDATE byob_site SET capture = 0; INSERT INTO notes (title) VALUES ('kept'); UPDATE byob_site SET capture = 1");
+    return { store, database, b };
+  }
+  const messageOf = (opening: Promise<unknown>) => opening.then(() => "", (error: unknown) => (error as Error).message);
+
+  it("is reported with a warning about the whole table if a migration dropped its triggers", async () => {
+    const { store, database } = await withKeyless();
+    const warning = "Change nothing else in this table until openSync succeeds, as that would not sync";
+    expect(await messageOf(openDevice(store, SCHEMA, "", {}, database))).not.toContain(warning);
+    database.exec("DROP TRIGGER byob_notes_ai; DROP TRIGGER byob_notes_au; DROP TRIGGER byob_notes_ad");
+    const message = await messageOf(openDevice(store, SCHEMA, "", {}, database));
+    expect(message).toContain(warning);
+    expect(message).not.toContain("UPDATE byob_site");
+  });
+
+  it("can be repaired as the error says after its table was renamed", async () => {
+    const { store, database } = await withKeyless();
+    database.exec("ALTER TABLE notes RENAME TO memos");
+    const renamed: Schema = { memos: SCHEMA["notes"]! };
+    const message = await messageOf(openDevice(store, renamed, "", {}, database));
+    const [off = "", on = ""] = [...message.matchAll(/"(UPDATE [^"]*;)"/g)].map((match) => match[1]!);
+    database.exec(`BEGIN; ${off} UPDATE memos SET id = 'k' WHERE id IS NULL; ${on} COMMIT`);
+    const [a, c] = [await openDevice(store, renamed, "", {}, database), await openDevice(store, renamed, DDL.replaceAll("notes", "memos"))];
+    await settle(a, c);
+    expect(c.rows("SELECT id, title FROM memos ORDER BY id")).toEqual([["k", "kept"], ["x", "old"]]);
+  });
 });

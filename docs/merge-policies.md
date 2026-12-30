@@ -115,7 +115,8 @@ Devices may run different versions of the app.
   delete it, and change nothing else in them until `openSync` succeeds. If the
   table synced before, do that in one transaction between
   `UPDATE byob_site SET capture = 0;` and `UPDATE byob_site SET capture = 1;`, and
-  change nothing else in it, as that would not sync.
+  change nothing else in it, as that would not sync. If a migration dropped the
+  table's triggers, nothing in the table is recorded until `openSync` succeeds.
 - No uniqueness beyond the primary key, and no rules across rows, such as
   "balance at least 0".
 - Conflicts and counters tell devices apart by site id. A restored backup
