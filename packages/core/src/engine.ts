@@ -269,11 +269,16 @@ async function readTableShape(db: SqlDriver, table: string, spec: TableSpec): Pr
   // SQLite allows NULL in these keys. Such a row can never sync, and the triggers refuse to change or delete it.
   const [keyless] = await db.all(`SELECT count(*) AS n FROM ${quoteIdentifier(table)} WHERE ${quoteIdentifier(pk)} IS NULL`);
   if (keyless!["n"] !== 0n) {
-    const captured = (await db.all("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ? COLLATE NOCASE", [`byob_${table}_au`])).length > 0;
-    const capture = (on: 0 | 1) => (captured ? `"UPDATE byob_site SET capture = ${on};"` : "");
+    // By the table they are on: a renamed table keeps its triggers, under their old names.
+    const triggers = await db.all("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE AND name GLOB 'byob_*_a[iud]'", [table]);
+    const synced = (await db.all("SELECT 1 FROM byob_cells WHERE tbl = ? LIMIT 1", [table])).length > 0;
+    const capture = (on: 0 | 1) => `run "UPDATE byob_site SET capture = ${on};"`;
+    const repair = "each of those rows a key that was never used before, or delete it";
     throw new ByobError("BYOB_SCHEMA", `Table ${table} has ${keyless!["n"]} rows without a primary key (${pk} is NULL). `
-      + `${captured ? `In one transaction, run ${capture(0)}, give` : "Give"} each of those rows a key that was never used before, or delete it${captured ? `, and run ${capture(1)}` : ""}. `
-      + "Change nothing else in those rows until openSync succeeds");
+      + (triggers.length > 0 ? `In one transaction, ${capture(0)}, give ${repair}, and ${capture(1)}. ` : `Give ${repair}. `)
+      + (synced && triggers.length < 3
+        ? "Change nothing else in this table until openSync succeeds, as that would not sync"
+        : "Change nothing else in those rows until openSync succeeds"));
   }
   const names = new Set(info.map((row) => row["name"]));
   for (const column of columns) {
