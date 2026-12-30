@@ -506,8 +506,7 @@ function changed(column: string): string {
   return `(OLD.${name} IS NOT NEW.${name} OR typeof(OLD.${name}) IS NOT typeof(NEW.${name}))`;
 }
 
-/** Quoted. */
-export function triggerNames(table: string): readonly string[] {
+function triggerNames(table: string): readonly string[] {
   return ["ai", "au", "ad"].map((suffix) => quoteIdentifier(`byob_${table}_${suffix}`));
 }
 

@@ -39,7 +39,6 @@ import {
   runOf,
   tickAfter,
   tracksVersions,
-  triggerNames,
   triggersSql,
   validateSchema,
   versionColumn,
@@ -270,9 +269,11 @@ async function readTableShape(db: SqlDriver, table: string, spec: TableSpec): Pr
   // SQLite allows NULL in these keys. Such a row can never sync, and the triggers refuse to change or delete it.
   const [keyless] = await db.all(`SELECT count(*) AS n FROM ${quoteIdentifier(table)} WHERE ${quoteIdentifier(pk)} IS NULL`);
   if (keyless!["n"] !== 0n) {
-    const triggers = triggerNames(table).map((name) => `DROP TRIGGER IF EXISTS ${name};`).join(" ");
+    const captured = (await db.all("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ? COLLATE NOCASE", [`byob_${table}_au`])).length > 0;
+    const capture = (on: 0 | 1) => (captured ? `"UPDATE byob_site SET capture = ${on};"` : "");
     throw new ByobError("BYOB_SCHEMA", `Table ${table} has ${keyless!["n"]} rows without a primary key (${pk} is NULL). `
-      + `In one transaction, run ${triggers} and give those rows a key or delete them. Then call openSync again, which creates the triggers again`);
+      + `${captured ? `In one transaction, run ${capture(0)}, give` : "Give"} each of those rows a key that was never used before, or delete it${captured ? `, and run ${capture(1)}` : ""}. `
+      + "Change nothing else in those rows until openSync succeeds");
   }
   const names = new Set(info.map((row) => row["name"]));
   for (const column of columns) {

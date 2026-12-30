@@ -57,8 +57,11 @@ describe("a row without a primary key", () => {
       const store = memoryStore();
       const database = new DatabaseSync(":memory:");
       database.exec(DDL);
+      const b = await openDevice(store, SCHEMA, DDL);
       if (before === "the triggers refused it") {
-        await openDevice(store, SCHEMA, "", {}, database);
+        const a = await openDevice(store, SCHEMA, "", {}, database);
+        a.at(1, "INSERT INTO notes (id, title) VALUES ('x', 'old'), ('y', 'old')");
+        await settle(a, b);
         const guard = /SELECT RAISE\(ABORT, 'byob-sync: a synced row needs a primary key'\)[^;]*;/;
         const { sql } = database.prepare("SELECT sql FROM sqlite_master WHERE name = 'byob_notes_ai'").get() as { sql: string };
         expect(sql).toMatch(guard);
@@ -68,13 +71,17 @@ describe("a row without a primary key", () => {
 
       const error: unknown = await openDevice(store, SCHEMA, "", {}, database).catch((reason: unknown) => reason);
       expect(error).toMatchObject({ code: "BYOB_SCHEMA", message: expect.stringContaining("Table notes has 2 rows without a primary key (id is NULL)") as string });
-      const drop = /DROP TRIGGER .*;/.exec((error as Error).message)![0];
-      database.exec(`BEGIN; ${drop} UPDATE notes SET id = 'k' WHERE title = 'kept'; DELETE FROM notes WHERE id IS NULL; COMMIT`);
+      const [off = "", on = ""] = [...(error as Error).message.matchAll(/"(UPDATE [^"]*;)"/g)].map((match) => match[1]!);
+      expect(off === "").toBe(before === "the table was first synced");
+      database.exec(`BEGIN; ${off} UPDATE notes SET id = 'k' WHERE title = 'kept'; DELETE FROM notes WHERE id IS NULL; ${on} COMMIT`);
+      // The app may go on before it opens the database again.
+      if (off) database.exec("UPDATE notes SET title = 'new' WHERE id = 'x'; DELETE FROM notes WHERE id = 'y'");
 
-      const [a, b] = [await openDevice(store, SCHEMA, "", {}, database), await openDevice(store, SCHEMA, DDL)];
-      a.at(1, "UPDATE notes SET body = 'edited'");
+      const a = await openDevice(store, SCHEMA, "", {}, database);
+      a.at(2, "UPDATE notes SET body = 'edited'");
       await settle(a, b);
-      expect(b.rows("SELECT id, title, body FROM notes")).toEqual([["k", "kept", "edited"]]);
+      const expected = [["k", "kept", "edited"], ...(off ? [["x", "new", "edited"]] : [])];
+      for (const device of [a, b]) expect(device.rows("SELECT id, title, body FROM notes ORDER BY id")).toEqual(expected);
     });
   }
 });

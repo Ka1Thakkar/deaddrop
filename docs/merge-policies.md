@@ -111,9 +111,11 @@ Devices may run different versions of the app.
 
 - Every synced row needs a primary key. An insert without one is refused, also
   with `INSERT OR IGNORE`. If a table already has such rows, `openSync` fails
-  with `BYOB_SCHEMA`: in one transaction, drop the triggers `byob_<table>_ai`,
-  `_au` and `_ad`, and give those rows a key or delete them. Change nothing else
-  in it, as it would not sync. Then call `openSync` again.
+  with `BYOB_SCHEMA`. Give each of them a key that was never used before, or
+  delete it, and change nothing else in them until `openSync` succeeds. If the
+  table synced before, do that in one transaction between
+  `UPDATE byob_site SET capture = 0;` and `UPDATE byob_site SET capture = 1;`, and
+  change nothing else in it, as that would not sync.
 - No uniqueness beyond the primary key, and no rules across rows, such as
   "balance at least 0".
 - Conflicts and counters tell devices apart by site id. A restored backup
