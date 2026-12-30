@@ -353,7 +353,9 @@ CREATE TABLE IF NOT EXISTS byob_life (
   since INTEGER,
   encrypted INTEGER,
   -- The snapshot with the highest floor seen in storage, to notice its loss.
-  announced TEXT
+  announced TEXT,
+  -- When it was last read to see that it is intact.
+  checked_at INTEGER
 );
 INSERT OR IGNORE INTO byob_life (id) VALUES (1);
 -- The floor of each snapshot this site wrote, and when.
@@ -663,8 +665,12 @@ function noCell(table: string, spec: TableSpec, column: string): string {
   const pk = `${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)}`;
   return [
     ...["byob_cells", "byob_parked"].map((source) => `NOT EXISTS (SELECT 1 FROM ${source} c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${pk} AND c.col = ${quoteText(column)})`),
-    `NOT EXISTS (SELECT 1 FROM byob_stale c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${pk})`,
+    notStale(table, spec),
   ].join(" AND ");
+}
+
+function notStale(table: string, spec: TableSpec): string {
+  return `NOT EXISTS (SELECT 1 FROM byob_stale c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)})`;
 }
 
 /**
@@ -693,7 +699,7 @@ export function backfillColumnSql(table: string, spec: TableSpec, column: string
   const value = `${quoteIdentifier(table)}.${quoteIdentifier(column)}`;
   // A counter has no cell of its own name, so look for any contribution.
   const absent = policy.kind === "counter"
-    ? ["byob_cells", "byob_parked"].map((source) => `NOT EXISTS (SELECT 1 FROM ${source} c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)} AND ${isContributionTo("c.col", column)})`).join(" AND ")
+    ? ["byob_cells", "byob_parked"].map((source) => `NOT EXISTS (SELECT 1 FROM ${source} c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)} AND ${isContributionTo("c.col", column)})`).concat(notStale(table, spec)).join(" AND ")
     : noCell(table, spec, column);
   const missing = `${absent}${shape.required ? "" : ` AND ${value} IS NOT (${shape.default})`}`;
   // Every device's migration fills in the same count, so all of them write one

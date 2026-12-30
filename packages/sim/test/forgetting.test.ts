@@ -171,7 +171,7 @@ describe("forgetting deletions", () => {
       const snapshots = () => [...store.files.keys()].filter((key) => key.endsWith(".snap"));
       if (damage !== "loses") store.put = (key, bytes) => put(key, key.endsWith(".snap") ? bytes.slice(0, 50) : bytes);
       await live(1, WAIT + 40, a);
-      expect(snapshots()).toHaveLength(1);
+      expect(snapshots().length).toBeGreaterThan(0);
       store.put = put;
       for (const now of [WAIT + 60, WAIT + 80]) {
         a.at(now, `INSERT INTO folders VALUES ('new${now}', 'New')`);
@@ -394,5 +394,180 @@ describe("forgetting deletions", () => {
     expect(store.files.get(key)).toEqual(setting);
     const again = await enableForgetting({ store, dataset: "policies", clock: { now: () => ms(50) }, expireAfterMs: 1 });
     expect(again).toEqual({ expireAfterMs: EXPIRE * 1000, delayMs: DELAY * 1000, since: ms(0) });
+  });
+
+  const MARKER = "byob/v1/policies/dataset.cbor";
+
+  for (const damage of ["is gone", "reads partly"] as const) {
+    it(`a new device with rows of its own waits while dataset.cbor ${damage}, and then loses nothing`, async () => {
+      const { store, a, b } = await pair();
+      await live(0, WAIT + 40, a, b);
+      const c = await open(store);
+      c.at(1, "INSERT INTO notes (id, title, local_only) VALUES ('diary', 'old', 'mine')");
+      const marker = store.files.get(MARKER)!;
+      if (damage === "is gone") store.files.delete(MARKER);
+      else store.files.set(MARKER, marker.slice(0, 10));
+      c.at(WAIT + 50);
+      await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+      await expect(c.engine.flush()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+      store.files.set(MARKER, marker);
+      expect((await c.engine.sync()).pull.restarted).toBeUndefined();
+      await live(WAIT + 60, WAIT + 100, a, b, c);
+      for (const device of [a, b]) expect(device.rows("SELECT id, title FROM notes")).toEqual([["diary", "old"]]);
+      expect(c.rows("SELECT id, title, local_only FROM notes")).toEqual([["diary", "old", "mine"]]);
+    });
+  }
+
+  it("does not wait forever for a dataset.cbor that nobody puts back", async () => {
+    const { store } = await pair();
+    store.files.delete(MARKER);
+    const c = await open(store);
+    c.at(1, "INSERT INTO notes (id, title) VALUES ('diary', 'old')");
+    await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    c.at(8 * 86_400);
+    await settle(c);
+    expect(c.rows("SELECT id FROM notes UNION SELECT id FROM folders ORDER BY 1")).toEqual([["diary"], ["f"]]);
+    expect(store.files.has(MARKER)).toBe(true);
+  });
+
+  it("a device that was away since before it was turned on does not pass for up to date while dataset.cbor is gone", async () => {
+    const store = memoryStore();
+    const [a, b] = [await open(store), await open(store)];
+    a.at(0, "INSERT INTO notes (id, title) VALUES ('gone', 'title')");
+    await settle(a, b);
+    await enable(store);
+    a.at(1, "DELETE FROM notes");
+    const late = 8 * 86_400;
+    // Only a goes on, without a pause it would notice.
+    a.database.exec(`UPDATE byob_life SET synced_at = ${ms(late - 20)}`);
+    await live(late, late + 2 * WAIT, a);
+    expect(cellsOf(a, "gone")).toBe(0);
+    const marker = store.files.get(MARKER)!;
+    store.files.delete(MARKER);
+    b.at(late + 2 * WAIT);
+    await expect(b.engine.pull()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    store.files.set(MARKER, marker);
+    expect((await b.engine.sync()).pull.restarted).toEqual({ unsent: 0 });
+    expect(b.rows("SELECT id FROM notes")).toEqual([]);
+  });
+
+  it("sends a row that was too large, once it is small enough, also to devices that refuse old changes", async () => {
+    const { store, b } = await pair();
+    const a = await open(store, 0, {}, { maxSegmentBytes: 2_048 });
+    await a.engine.sync();
+    const long = "x".repeat(3_000);
+    a.at(1, `INSERT INTO notes (id, title, body, opened) VALUES ('big', 'keep me', '${long}', 2)`);
+    a.at(1, `INSERT INTO notes (id, title) VALUES ('dropped', 'title')`);
+    await settle(a, b);
+    a.at(2, `UPDATE notes SET title = 'later', body = '${long}' WHERE id = 'dropped'`);
+    a.at(3, "DELETE FROM notes WHERE id = 'dropped'");
+    await live(4, 2 * WAIT, a, b);
+    expect(b.rows("SELECT id FROM notes")).toEqual([["dropped"]]);
+    a.at(2 * WAIT + 1, "UPDATE notes SET body = 'short'");
+    await a.upgrade(SCHEMA);
+    const bigger = await openDevice(store, SCHEMA, "", { checkpointEvery: 1, snapshotEvery: 1_000, compactAfterMs: 0 }, a.database);
+    for (let round = 0; round < 2; round += 1) { await bigger.engine.sync(); await b.engine.sync(); }
+    const c = await open(store, 2 * WAIT + 20);
+    await settle(c, b);
+    for (const device of [a, b, c]) {
+      expect(device.rows("SELECT id, title, body, opened FROM notes")).toEqual([["big", "keep me", "short", 2]]);
+      expect(await device.engine.conflicts()).toEqual([]);
+    }
+  });
+
+  it("replaces a snapshot that is damaged later, and a new device waits for that", async () => {
+    const store = memoryStore();
+    const [a, dead] = [await open(store), await open(store)];
+    dead.at(0, "INSERT INTO folders VALUES ('gone', 'back again')");
+    await settle(dead, a);
+    await enable(store);
+    a.at(1, "DELETE FROM folders");
+    await live(1, WAIT + 40, a);
+    for (const now of [WAIT + 60, WAIT + 80, WAIT + 100]) { a.at(now, `INSERT INTO folders VALUES ('n${now}', 'New')`); await settle(a); }
+    for (const [key, bytes] of store.files) if (key.endsWith(".snap")) store.files.set(key, bytes.slice(0, 50));
+    const c = await open(store, WAIT + 101);
+    await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    // Longer than storage takes to show a file: another device may still be about to replace it.
+    c.at(WAIT + 101 + DELAY + 2);
+    await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    await live(WAIT + 120, WAIT + 120, a);
+    const written = store.files.size;
+    c.at(WAIT + 120);
+    await c.engine.sync();
+    expect(c.rows("SELECT id FROM folders WHERE id = 'gone'")).toEqual([]);
+    // Once is enough.
+    await live(WAIT + 140, WAIT + 240, a);
+    expect([...store.files.keys()].filter((key) => key.endsWith(".snap")).length).toBeLessThanOrEqual(3);
+    expect(store.files.size).toBeLessThanOrEqual(written + 3);
+  });
+
+  it("starts from any readable snapshot with the same floor as a damaged one", async () => {
+    const { store, a, b } = await pair();
+    a.at(1, "INSERT INTO notes (id, title) VALUES ('gone', 'title')");
+    await settle(a, b);
+    a.at(2, "DELETE FROM notes");
+    await live(2, WAIT + 60, a, b);
+    const key = [...store.files.keys()].find((name) => name.endsWith(".snap"))!;
+    const site = siteOf(a) === key.split("/")[4] ? siteOf(b) : siteOf(a);
+    // As if another site had one with the same floor, a higher seq, and not yet complete.
+    store.files.set(key.replace(/sites\/[0-9a-f]+/, `sites/${site}`).replace(/snap\/\d{12}/, "snap/000000000099"), new Uint8Array(20));
+    const c = await open(store, WAIT + 60);
+    await c.engine.sync();
+    expect(c.rows("SELECT id FROM folders")).toEqual([["f"]]);
+  });
+
+  it("does not send a counter's unsent part when its table is registered again", async () => {
+    const { store, a, b } = await pair();
+    a.at(1, "INSERT INTO notes (id, title) VALUES ('gone', 'x'), ('kept', 'x')");
+    await settle(a, b);
+    b.at(2, "UPDATE notes SET opened = 5");
+    await b.upgrade({ folders: SCHEMA["folders"]! });
+    a.at(3, "DELETE FROM notes WHERE id = 'gone'");
+    await live(3, WAIT + 60, a);
+    b.at(WAIT + 61);
+    expect((await b.engine.sync()).pull.restarted).toBeDefined();
+    await b.upgrade(SCHEMA);
+    expect((await b.engine.conflicts()).filter((conflict) => conflict.pk === "kept")).toMatchObject([{ column: "opened", value: 5n, unsent: "added" }]);
+    await settle(b, a);
+    for (const device of [a, b]) {
+      expect(device.rows("SELECT id, opened FROM notes")).toEqual([["kept", 0]]);
+      expect(cellsOf(device, "gone")).toBe(0);
+    }
+    expect((await (await open(store, WAIT + 62)).engine.sync()).pull.applied).toBeGreaterThan(0);
+  });
+
+  it("does not send a counter's unsent part for a row that never had a count", async () => {
+    const store = memoryStore();
+    const [a, b] = [await open(store), await open(store)];
+    a.database.exec("UPDATE byob_site SET capture = 0; INSERT INTO notes (id, title) VALUES ('old', 'x'); UPDATE byob_site SET capture = 1");
+    await a.upgrade(SCHEMA);
+    await settle(a, b);
+    await enable(store);
+    b.at(2, "UPDATE notes SET opened = 5");
+    await b.upgrade({ folders: SCHEMA["folders"]! });
+    await live(3, WAIT + 60, a);
+    b.at(WAIT + 61);
+    await b.engine.sync();
+    await b.upgrade(SCHEMA);
+    await settle(b, a);
+    for (const device of [a, b]) expect(device.rows("SELECT id, opened FROM notes")).toEqual([["old", 0]]);
+  });
+
+  it("forgets a deleted row whose custom column had concurrent values", async () => {
+    const { a, b } = await pair();
+    a.at(1, "INSERT INTO notes (id, pick) VALUES ('n', 'one'), ('m', 'one')");
+    await settle(a, b);
+    a.at(2, "UPDATE notes SET pick = 'two'");
+    b.at(3, "UPDATE notes SET pick = 'three'");
+    await settle(a, b);
+    a.at(4, "DELETE FROM notes WHERE id = 'n'");
+    // Deleted here, and written by a device that did not know.
+    a.at(5, "DELETE FROM notes WHERE id = 'm'");
+    b.at(6, "UPDATE notes SET pick = 'four' WHERE id = 'm'");
+    await live(7, 2 * WAIT, a, b);
+    for (const device of [a, b]) for (const pk of ["n", "m"]) expect(cellsOf(device, pk)).toBe(0);
+    b.at(2 * WAIT + 1, "INSERT INTO notes (id, pick) VALUES ('n', 'new')");
+    await settle(a, b);
+    for (const device of [a, b]) expect(device.rows("SELECT id, pick FROM notes")).toEqual([["n", "new"]]);
   });
 });

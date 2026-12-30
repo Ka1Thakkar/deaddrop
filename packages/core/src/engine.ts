@@ -48,7 +48,7 @@ import {
   type TestHooks,
 } from "./schema.ts";
 import { listConflicts, settleConflict, settleUnsent, type Conflict } from "./conflicts.ts";
-import { DEFAULT_DELAY_MS, FORGET_ALL_SQL, KEEP_UNSENT_SQL, PRUNE_UNSENT_SQL, dropOwnSql, forgetRows, forgottenOwn, keepStaleSql, raiseStampsSql, refuseSql, stampAt, waitMs } from "./forget.ts";
+import { DEFAULT_DELAY_MS, FORGET_ALL_SQL, KEEP_UNSENT_SQL, PRUNE_UNSENT_SQL, dropOwnSql, forgetRows, forgottenOwn, keepStaleSql, raiseHeldBackSql, raiseStampsSql, refuseSql, stampAt, waitMs } from "./forget.ts";
 import { foldSql, mergeIncoming, mergePlan, parentsArrived, recheckWaiting, releaseWaiting, sweepRows, type MergePlan, type ResolverErrors } from "./merge.ts";
 import { encodeCbor } from "./cbor.ts";
 import { MAX_SEGMENT_BYTES, decodeSegment, encodeSegment, toHex, type Cell, type Segment } from "./segment.ts";
@@ -338,6 +338,8 @@ export class SyncEngine {
   #restarted: PullResult["restarted"];
   /** Why the last pull could not read whether the dataset forgets deletions. */
   #settingsError: ByobError | undefined;
+  /** The last pull knew of no such setting, and storage did not show `dataset.cbor`. */
+  #settingsMissing = false;
   /** Storage lost the snapshot that accounts for forgotten deletions. */
   #floorLost = false;
 
@@ -409,7 +411,8 @@ export class SyncEngine {
     const sitesPrefix = `${this.#root}/sites/`;
     this.#pulledAt = undefined;
     const startedAt = await this.#now();
-    const [keys, forgetting] = await Promise.all([store.list(sitesPrefix), this.#forgetting()]);
+    const [keys, settings] = await Promise.all([store.list(sitesPrefix), this.#forgetting()]);
+    const forgetting = settings ?? await this.#requireSettings(keys, startedAt);
     const standing = forgetting ? await this.#standing(forgetting, startedAt) : "member";
     if (standing === "expired") return { result: await this.#startAgain(keys, startedAt), keys };
     // Before merging: what a copy wrote under the old site id must not meet
@@ -447,7 +450,7 @@ export class SyncEngine {
       });
     }
     counts.vanished = await this.#reconcileApplied(keys, applied);
-    if (forgetting) await this.#noteFloorLoss(keys);
+    if (forgetting) await this.#noteFloorLoss(keys, forgetting);
     return { result: this.#pulled(startedAt, counts, { ...(snapshot ? { snapshot } : {}), ...(newSiteId ? { newSiteId } : {}) }), keys };
   }
 
@@ -465,13 +468,14 @@ export class SyncEngine {
   }
 
   /** `encrypted`: what the dataset said along with the settings. */
-  async #life(): Promise<{ syncedAt?: number; floor?: number; forgetting?: Forgetting; encrypted?: boolean; announced?: string }> {
-    const [row] = await this.#options.db.all("SELECT synced_at, floor, expire_ms, delay_ms, since, encrypted, announced FROM byob_life WHERE id = 1");
-    const { synced_at: syncedAt, floor, expire_ms: expire, delay_ms: delay, since, encrypted, announced } = row!;
+  async #life(): Promise<{ syncedAt?: number; floor?: number; forgetting?: Forgetting; encrypted?: boolean; announced?: string; checkedAt?: number }> {
+    const [row] = await this.#options.db.all("SELECT synced_at, floor, expire_ms, delay_ms, since, encrypted, announced, checked_at FROM byob_life WHERE id = 1");
+    const { synced_at: syncedAt, floor, expire_ms: expire, delay_ms: delay, since, encrypted, announced, checked_at: checkedAt } = row!;
     return {
       ...(syncedAt !== null ? { syncedAt: Number(syncedAt) } : {}),
       ...(floor !== null ? { floor: Number(floor) } : {}),
       ...(announced !== null ? { announced: String(announced) } : {}),
+      ...(checkedAt !== null ? { checkedAt: Number(checkedAt) } : {}),
       ...(encrypted !== null ? { encrypted: encrypted === 1n } : {}),
       ...(expire !== null ? { forgetting: { expireAfterMs: Number(expire), delayMs: Number(delay), since: Number(since) } } : {}),
     };
@@ -487,6 +491,7 @@ export class SyncEngine {
     this.#settingsError = undefined;
     const { forgetting: known, encrypted } = await this.#life();
     const marker = await store.get(datasetMarkerKey(dataset));
+    this.#settingsMissing = !marker && !known;
     if (!marker) {
       if (known) await store.put(datasetMarkerKey(dataset), datasetMarkerBytes(dataset, { encrypted: encrypted!, forgetting: known }));
       return known;
@@ -504,6 +509,28 @@ export class SyncEngine {
       if (!known) this.#settingsError = error;
       return known;
     }
+  }
+
+  /**
+   * Storage holds a dataset, but not (yet) whether it forgets deletions. A
+   * device with data of its own that is new, or was away for long, then cannot
+   * know whether others would refuse its changes, or whether it holds rows they
+   * forgot. So it waits, but for a missing file not forever: every other device
+   * may be gone.
+   */
+  async #requireSettings(keys: readonly string[], now: number): Promise<Forgetting | undefined> {
+    const { db, dataset } = this.#options;
+    const unknown = () => this.#settingsMissing || this.#settingsError !== undefined;
+    if (!unknown() || !keys.some((key) => parseKey(`${this.#root}/sites/`, key))) return undefined;
+    const { syncedAt } = await this.#life();
+    if (syncedAt !== undefined && now - syncedAt <= DEFAULT_DELAY_MS) return undefined;
+    if ((await db.all("SELECT 1 FROM byob_cells LIMIT 1")).length === 0) return undefined;
+    // The first files of a dataset may have appeared after it was looked for.
+    const forgetting = await this.#forgetting();
+    if (!unknown()) return forgetting;
+    if (this.#settingsError && this.#settingsError.code !== "BYOB_FORMAT") throw this.#settingsError;
+    if (this.#settingsMissing && (await this.#unreadableFor(datasetMarkerKey(dataset))) > DEFAULT_DELAY_MS) return undefined;
+    throw new ByobError("BYOB_NOT_READY", `Storage has files of dataset ${dataset}, but its dataset.cbor ${this.#settingsMissing ? "is not visible" : "cannot be read"} yet`);
   }
 
   /**
@@ -652,40 +679,49 @@ export class SyncEngine {
 
   /**
    * The first readable snapshot, highest floor first, then newest. One with a
-   * floor may not be passed over while it could still become readable: others
-   * may have stopped publishing the deletions that only it accounts for.
+   * floor may not be passed over for one with a lower floor while it could
+   * still become readable, or be replaced: others may have stopped publishing
+   * the deletions that only it accounts for.
    */
   async #readSnapshot(candidates: readonly ParsedKey[], counts: Counts): Promise<{ key: string; segment: Segment; covered: readonly string[] } | undefined> {
     const sitesPrefix = `${this.#root}/sites/`;
     const snapshots = candidates.filter((candidate) => candidate.kind === "snap")
       .sort((a, b) => (b.floor ?? -1) - (a.floor ?? -1) || b.seq - a.seq || (a.key < b.key ? -1 : 1));
+    let awaited: ParsedKey | undefined;
+    const checkAwaited = (floor = -1) => {
+      if (awaited && floor < awaited.floor!) throw new ByobError("BYOB_NOT_READY", `The snapshot a new device must start from cannot be read yet: ${awaited.key}`);
+    };
     for (const snapshot of snapshots) {
+      checkAwaited(snapshot.floor);
       const before = counts.blocked;
       const segment = await this.#read(snapshot, counts);
       if (segment) return { key: snapshot.key, segment, covered: (segment.frontier ?? []).map((entry) => sitesPrefix + entry) };
-      if (snapshot.floor !== undefined && counts.blocked > before) {
-        throw new ByobError("BYOB_NOT_READY", `The snapshot a new device must start from cannot be read yet: ${snapshot.key}`);
-      }
+      if (snapshot.floor !== undefined && counts.blocked > before) awaited ??= snapshot;
       // Without a floor it is only a shortcut.
       counts.blocked = before;
     }
+    checkAwaited();
     return undefined;
   }
 
   /** Will this file, which failed with `code`, never be readable, on any device? */
-  async #isHopeless(code: ByobErrorCode, key: string): Promise<boolean> {
+  async #isHopeless(code: ByobErrorCode, { key, floor }: ParsedKey): Promise<boolean> {
     if (FORGED_CODES.has(code)) return true;
-    if (code === "BYOB_KEY_REQUIRED") return (await this.#life()).encrypted === false;
-    return code === "BYOB_FORMAT" && this.#isBroken(key);
+    const { encrypted, forgetting } = await this.#life();
+    if (code === "BYOB_KEY_REQUIRED") return encrypted === false;
+    if (code !== "BYOB_FORMAT") return false;
+    // After longer than storage takes to show a file, it will stay so, for everyone. But a
+    // snapshot with a floor gets time to be replaced as well: see #noteFloorLoss.
+    return (await this.#unreadableFor(key)) > (forgetting?.delayMs ?? DEFAULT_DELAY_MS) * (floor === undefined ? 1 : 2);
   }
 
-  /** Has this file been unreadable for longer than storage takes to show one? Then it will stay so, for everyone. */
-  async #isBroken(key: string): Promise<boolean> {
+  /** For how long this file has been unreadable here, from now on, in ms. */
+  async #unreadableFor(key: string): Promise<number> {
     const { db } = this.#options;
     const now = await this.#now();
     await db.run("INSERT OR IGNORE INTO byob_unreadable (key, at) VALUES (?, ?)", [key, BigInt(now)]);
     const [row] = await db.all("SELECT at FROM byob_unreadable WHERE key = ?", [key]);
-    return now - Number(row!["at"]) > ((await this.#life()).forgetting?.delayMs ?? DEFAULT_DELAY_MS);
+    return now - Number(row!["at"]);
   }
 
   /**
@@ -710,7 +746,7 @@ export class SyncEngine {
       return segment;
     } catch (error) {
       if (!(error instanceof ByobError)) throw error;
-      if (!(await this.#isHopeless(error.code, candidate.key))) counts.blocked += 1;
+      if (!(await this.#isHopeless(error.code, candidate))) counts.blocked += 1;
       if (error.code === "BYOB_FORMAT_TOO_NEW") {
         counts.tooNew += 1;
       } else if (REJECTED_CODES.has(error.code)) {
@@ -768,9 +804,15 @@ export class SyncEngine {
     if (!listing) {
       // A device that was away too long, or is new, must start from storage before it writes.
       const forgetting = await this.#forgetting();
-      if (forgetting && (await this.#standing(forgetting, await this.#now())) !== "member") listing = (await this.#pull()).keys;
+      if (forgetting) {
+        if ((await this.#standing(forgetting, await this.#now())) !== "member") listing = (await this.#pull()).keys;
+      } else if (this.#settingsMissing || this.#settingsError) {
+        // The pull waits for the settings if it must.
+        listing = (await this.#pull()).keys;
+      }
     }
     const { newSiteId, lost } = await this.#detectRestore(listing);
+    await this.#raiseHeldBack();
     const { cells, oversized, more } = await this.#pendingCells();
     if (this.#settingsError && cells.length > 0) throw this.#settingsError;
     let segment: string | undefined;
@@ -814,6 +856,18 @@ export class SyncEngine {
       await db.run("UPDATE byob_life SET floor = ? WHERE id = 1", [BigInt(next)]);
       return forgetRows(db, schema, next);
     });
+  }
+
+  /**
+   * Changes that could not be sent for long, because their row was too large.
+   * Others refuse stamps that old, so raise them, as for a device that joins.
+   */
+  async #raiseHeldBack(): Promise<void> {
+    const { db } = this.#options;
+    const { forgetting } = await this.#life();
+    if (!forgetting) return;
+    const sql = raiseHeldBackSql(Math.max(0, (await this.#now()) - forgetting.expireAfterMs));
+    if ((await db.all(sql.any)).length > 0) await db.transaction(() => db.exec(sql.raise));
   }
 
   /** This device was up to date at `at`. Not written at every sync: an earlier time only makes it expire a little sooner. */
@@ -952,7 +1006,11 @@ export class SyncEngine {
     await db.transaction(async () => {
       await db.run("INSERT OR REPLACE INTO byob_snaps (key, seq, at) VALUES (?, ?, ?)", [key, seq, clock ? clock.now() : null]);
       await db.run("UPDATE byob_site SET snap_applied = ? WHERE id = 1", [taken.appliedTotal]);
-      if (taken.floor !== undefined) this.#floorLost = false;
+      if (taken.floor !== undefined) {
+        this.#floorLost = false;
+        // Storage may break this one too. That shows at the next look, not at every sync.
+        await db.run(`UPDATE byob_life SET checked_at = (SELECT ${NOW_MS_SQL} FROM byob_site WHERE id = 1) WHERE id = 1`);
+      }
       if (taken.floor !== undefined) await db.run(`INSERT OR REPLACE INTO byob_floors (key, floor, at) SELECT ?, ?, ${NOW_MS_SQL} FROM byob_site WHERE id = 1`, [key, BigInt(taken.floor)]);
     });
     return key;
@@ -973,23 +1031,50 @@ export class SyncEngine {
   }
 
   /**
-   * After a pull: did storage lose the snapshot with the highest floor? Sites
-   * no longer publish the deletions it accounts for, so any device must replace it.
+   * After a pull: did storage lose the snapshot with the highest floor, or was
+   * it damaged? Sites no longer publish the deletions it accounts for, so any
+   * device must replace it. Reading one can be much work, so that is done twice
+   * per `delayMs`: a new device waits two of them for the replacement.
    */
-  async #noteFloorLoss(keys: readonly string[]): Promise<void> {
+  async #noteFloorLoss(keys: readonly string[], { delayMs }: Forgetting): Promise<void> {
     const { db, store } = this.#options;
     this.#floorLost = false;
-    const { announced } = await this.#life();
-    const known = announced === undefined ? undefined : parseKey(`${this.#root}/sites/`, announced);
-    let best: ParsedKey | undefined;
-    for (const key of keys) {
-      const parsed = parseKey(`${this.#root}/sites/`, key);
-      if (parsed?.floor !== undefined && parsed.floor > (best?.floor ?? -1)) best = parsed;
+    const { announced, floor = 0, checkedAt } = await this.#life();
+    const parse = (key: string) => parseKey(`${this.#root}/sites/`, key);
+    const known = announced === undefined ? undefined : parse(announced);
+    const listed = keys.map(parse).filter((parsed) => parsed?.floor !== undefined) as ParsedKey[];
+    const highest = Math.max(known?.floor ?? 0, ...listed.map((parsed) => parsed.floor!));
+    const equals = listed.filter((parsed) => parsed.floor === highest);
+    const [best] = equals;
+    if (!best) {
+      if (known) this.#floorLost = (await store.get(known.key)) === undefined;
+      return;
     }
-    if (best && best.floor! >= (known?.floor ?? 0)) {
-      if (best.key !== announced) await db.run("UPDATE byob_life SET announced = ? WHERE id = 1", [best.key]);
-    } else if (known) {
-      this.#floorLost = (await store.get(known.key)) === undefined;
+    if (best.floor !== known?.floor) await db.run("UPDATE byob_life SET announced = ? WHERE id = 1", [best.key]);
+    const now = await this.#now();
+    if (checkedAt !== undefined && now - checkedAt < delayMs / 2) return;
+    this.#floorLost = true;
+    for (const { key } of equals) {
+      if (await this.#isDamaged(key)) continue;
+      this.#floorLost = false;
+      break;
+    }
+    // Until it is replaced, look again at the next sync, but only if this device can replace it.
+    if (!this.#floorLost || floor < highest) await db.run("UPDATE byob_life SET checked_at = ? WHERE id = 1", [BigInt(now)]);
+  }
+
+  /** Is this file gone, incomplete or forged? Not merely one this device has no key for, or is too old to read. */
+  async #isDamaged(key: string): Promise<boolean> {
+    const { store, dataset, keyring } = this.#options;
+    const { site, name } = parseKey(`${this.#root}/sites/`, key)!;
+    const bytes = await store.get(key);
+    if (!bytes) return true;
+    try {
+      decodeSegment(bytes, { dataset, site, name }, keyring);
+      return false;
+    } catch (error) {
+      if (!(error instanceof ByobError)) throw error;
+      return error.code === "BYOB_FORMAT" || FORGED_CODES.has(error.code);
     }
   }
 

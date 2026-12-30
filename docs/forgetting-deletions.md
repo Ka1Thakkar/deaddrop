@@ -56,7 +56,8 @@ dataset into memory to start again.
 
 A deleted row is not forgotten while something depends on it:
 
-- a counter in it that is not 0
+- a counter in it to which some device added more than it took away, or the other
+  way round, even if the total is 0
 - a text in it that is still up for review: resolve those conflicts
 - a row that is not deleted and names it as its parent.
 
@@ -77,8 +78,15 @@ register forgets nothing until it is updated.
 - Do not use the key of a deleted row for a new one while devices run different
   versions of the app: columns that one of them does not register can then differ
   between devices. Random keys avoid this.
-- A row too large for `maxSegmentBytes` is never sent. If the limit is raised after
-  the row is as old as a forgotten deletion, other devices ignore it.
+- A row too large for `maxSegmentBytes` is not sent until it is made smaller or the
+  limit is raised. If its changes are older than `expireAfterMs` by then, they
+  count as made `expireAfterMs` ago.
+- While `dataset.cbor` is missing or incomplete, a device that has data of its own
+  and is new, or was away for a week, does not sync: it fails with
+  `BYOB_NOT_READY`. If the file stays missing for a week, the device goes on without
+  it. This goes for every dataset, as the file is what says whether the dataset
+  forgets deletions. With an `expireAfterMs` under a week, a device that was away
+  for longer than that can keep rows that others forgot, if it syncs just then.
 - If storage takes longer than `delayMs` to show a file to a device, or a clock is
   further off than that, a deleted row can come back, or a change can be ignored
   by some devices. Choose `delayMs` generously, above all for folders that
@@ -88,6 +96,8 @@ register forgets nothing until it is updated.
 - Do not delete snapshot files by hand. A new device needs them to know what was
   forgotten. If storage loses one, another device replaces it at its next
   complete sync, but a device that joins before that can bring deleted rows back.
+  If one is damaged, other devices notice within half of `delayMs`, and a new device
+  waits for the replacement for twice `delayMs`. After that it goes on without it.
 - Someone who can write to the storage can make devices start again or lose
   changes by changing `dataset.cbor`, which is not encrypted, and can stop them
   from syncing with files that no device can read.
