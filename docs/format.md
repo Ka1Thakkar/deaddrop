@@ -347,8 +347,8 @@ the one it keeps, and it writes it back if `dataset.cbor` lost it or is gone.
   Every deletion from before it is known to every device that may write.
 - **Forgetting.** A device drops all cells of a deleted row when all of them are
   from before its floor, none was settled since (a `!` cell that became NULL),
-  none is pending, no count in it is other than 0, none of its values is up for
-  review, and no row names it as its parent that is live or has a cell from after
+  none is pending, no device's contribution to a count in it is other than 0, none of
+  its values is up for review (those of `custom` columns never are), and no row names it as its parent that is live or has a cell from after
   the floor. It forgets nothing while it
   holds cells of tables or columns it does not know.
 - **Refusing.** A device with a floor ignores cells from before it, except a
@@ -364,12 +364,20 @@ the one it keeps, and it writes it back if `dataset.cbor` lost it or is gone.
   snapshots with a floor are **not** optional: without them a new device could
   show a row whose deletion is gone. Every device remembers the highest floor
   it saw. If storage loses that snapshot, a device whose own floor is as high
-  writes a new one.
+  writes a new one. The same goes if no snapshot with that floor is intact: every
+  device reads one back twice per `delay`.
 - **Joining.** A device that never sent or received anything starts from the
   readable snapshot with the highest floor, then the highest seq, and takes over
-  its floor, even if it does not see `dataset.cbor` yet. If one with a floor may still become readable, it waits
-  (`BYOB_NOT_READY`). It first raises the stamps of what it wrote before to at
-  least `now − expire`, as others would refuse older ones.
+  its floor, even if it does not see `dataset.cbor` yet. It passes over one with a floor for
+  one with a lower floor only after it was unreadable for `2 × delay`, and waits
+  until then (`BYOB_NOT_READY`). It first raises the stamps of what it wrote before to at
+  least `now − expire`, as others would refuse older ones. A device that is up to
+  date does the same for changes it could not publish for that long, because their
+  row was too large.
+- **Unknown settings.** If storage has files of the dataset but `dataset.cbor` is
+  missing or malformed, a device that never saw the setting, holds cells, and
+  completed no sync in the last 7 days neither merges nor writes
+  (`BYOB_NOT_READY`). If the file stays missing for 7 days, it goes on.
 
 This relies on two things that nothing else in this format does: storage shows a
 file to every device within `delay`, and clocks differ by no more than that.

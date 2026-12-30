@@ -18,7 +18,7 @@ import { ByobError } from "./errors.ts";
 import { HLC_COUNTER_BITS } from "./hlc.ts";
 import { datasetMarkerBytes, datasetMarkerKey, parseDatasetMarker, type Forgetting } from "./keys.ts";
 import type { BlobStore, Clock, SqlDriver } from "./ports.ts";
-import { EXISTS_COLUMN, quoteText, type Schema } from "./schema.ts";
+import { EXISTS_COLUMN, isVersionOf, quoteText, type Schema } from "./schema.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_EXPIRE_AFTER_MS = 90 * DAY_MS;
@@ -83,7 +83,8 @@ export function refuseSql(floor: number): string {
  * Forget the deleted rows from before `floor` on which nothing depends: the
  * whole row is that old, has no count, no value up for review, no live row that
  * names it as its parent, nor one changed since, which a write still on its way
- * may bring back, and nothing of it was settled since. Call inside a
+ * may bring back, and nothing of it was settled since. Concurrent values of a
+ * `custom` column are for its resolver, not for review. Call inside a
  * transaction. Returns how many.
  */
 export async function forgetRows(db: SqlDriver, schema: Schema, floor: number): Promise<number> {
@@ -92,15 +93,19 @@ export async function forgetRows(db: SqlDriver, schema: Schema, floor: number): 
   const [unknown] = await db.all(`SELECT EXISTS (SELECT 1 FROM byob_parked)
     OR EXISTS (SELECT 1 FROM byob_columns WHERE active = 0 AND tbl NOT IN (${Object.keys(schema).map(quoteText).join(", ")})) AS any`);
   if (unknown!["any"] !== 0n) return 0;
+  const customs = Object.entries(schema).flatMap(([table, spec]) => Object.entries(spec.columns)
+    .filter(([, policy]) => policy.kind === "custom").map(([column]) => ({ table: quoteText(table), column })));
+  const notCustom = (alias: string, matches: (column: string) => string) =>
+    customs.map(({ table, column }) => ` AND NOT (${alias}.tbl = ${table} AND ${matches(column)})`).join("");
   const row = (alias: string) => `${alias}.tbl = d.tbl AND ${alias}.pk = d.pk`;
   await db.exec(`CREATE TEMP TABLE IF NOT EXISTS byob_forget (tbl TEXT NOT NULL, pk NOT NULL, PRIMARY KEY (tbl, pk)) WITHOUT ROWID;
     DELETE FROM temp.byob_forget;
     INSERT INTO temp.byob_forget (tbl, pk) SELECT d.tbl, d.pk FROM byob_cells d
       WHERE d.col = '${EXISTS_COLUMN}' AND d.value = 0 AND d.hlc < ${stamp}
         AND NOT EXISTS (SELECT 1 FROM byob_cells c WHERE ${row("c")} AND (c.hlc >= ${stamp}
-          OR (instr(c.col, '+') > 0 AND c.value IS NOT 0) OR (instr(c.col, '!') > 0 AND c.value IS NOT NULL)))
+          OR (instr(c.col, '+') > 0 AND c.value IS NOT 0) OR (instr(c.col, '!') > 0 AND c.value IS NOT NULL${notCustom("c", (column) => isVersionOf("c.col", column))})))
         AND NOT EXISTS (SELECT 1 FROM byob_cells r JOIN byob_cells w ON ${row("w")} AND w.col = substr(r.col, 1, length(r.col) - 1)
-          WHERE ${row("r")} AND substr(r.col, -1) = '^' AND w.value IS NOT NULL
+          WHERE ${row("r")} AND substr(r.col, -1) = '^' AND w.value IS NOT NULL${notCustom("w", (column) => `w.col = ${quoteText(column)}`)}
             AND NOT EXISTS (SELECT 1 FROM byob_cells m WHERE ${row("m")} AND m.col = w.col || '!' || r.value || '.' || w.site AND m.hlc > w.hlc))
         AND NOT EXISTS (SELECT 1 FROM byob_settled s WHERE ${row("s")} AND s.at >= ${floor})
         AND NOT EXISTS (SELECT 1 FROM byob_dirty q WHERE ${row("q")});`);
@@ -167,6 +172,29 @@ export function raiseStampsSql(ms: number): string {
   return `UPDATE byob_cells SET hlc = ${stamp} + ${IS_MARK("byob_cells")}
       WHERE hlc < ${stamp} AND (tbl, pk, col) IN (SELECT tbl, pk, col FROM byob_dirty);
     UPDATE byob_site SET hlc = max(hlc, ${stamp} + 1) WHERE id = 1;`;
+}
+
+/**
+ * The same for changes of a device that is up to date, but held back: those
+ * from before `ms` that it never published. Not those of a row it knows to be
+ * deleted, unless the deletion is one of them, and of marks only those of its
+ * own values: one must not outrank a newer value of another site.
+ */
+export function raiseHeldBackSql(ms: number): { readonly any: string; readonly raise: string } {
+  const stamp = stampAt(ms);
+  const pending = (alias: string) => `EXISTS (SELECT 1 FROM byob_dirty d WHERE d.tbl = ${alias}.tbl AND d.pk = ${alias}.pk AND d.col = ${alias}.col)
+    AND NOT EXISTS (SELECT 1 FROM byob_own o WHERE o.tbl = ${alias}.tbl AND o.pk = ${alias}.pk AND o.col = ${alias}.col AND o.hlc = ${alias}.hlc)`;
+  const old = (alias: string) => `${alias}.hlc < ${stamp} AND ${pending(alias)}
+    AND (instr(${alias}.col, '!') = 0 OR ${alias}.site = (SELECT site_id FROM byob_site WHERE id = 1))
+    AND NOT EXISTS (SELECT 1 FROM byob_cells e WHERE e.tbl = ${alias}.tbl AND e.pk = ${alias}.pk AND e.col = '${EXISTS_COLUMN}' AND e.value = 0 AND NOT (${pending("e")}))`;
+  return {
+    any: `SELECT 1 FROM byob_dirty q CROSS JOIN byob_cells c ON c.tbl = q.tbl AND c.pk = q.pk AND c.col = q.col WHERE ${old("c")} LIMIT 1`,
+    raise: `CREATE TEMP TABLE IF NOT EXISTS byob_held (tbl TEXT NOT NULL, pk NOT NULL, col TEXT NOT NULL, PRIMARY KEY (tbl, pk, col)) WITHOUT ROWID;
+      DELETE FROM temp.byob_held;
+      INSERT INTO temp.byob_held SELECT c.tbl, c.pk, c.col FROM byob_dirty q CROSS JOIN byob_cells c ON c.tbl = q.tbl AND c.pk = q.pk AND c.col = q.col WHERE ${old("c")};
+      UPDATE byob_cells SET hlc = ${stamp} + ${IS_MARK("byob_cells")} WHERE (tbl, pk, col) IN (SELECT tbl, pk, col FROM temp.byob_held);
+      UPDATE byob_site SET hlc = max(hlc, ${stamp} + 1) WHERE id = 1;`,
+  };
 }
 
 /** Leave forgotten cells out of this site's next checkpoint, up to a floor every device can see. */
