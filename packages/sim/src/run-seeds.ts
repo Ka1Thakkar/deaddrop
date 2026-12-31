@@ -1,6 +1,6 @@
 import { availableParallelism } from "node:os";
 import { Worker } from "node:worker_threads";
-import type { TestHooks } from "@deaddrop/core";
+import type { TestHooks } from "@deaddrop-sync/core";
 
 export interface SeedFailure {
   readonly seed: number;

@@ -1,5 +1,5 @@
 {
-  "name": "@deaddrop/example-web",
+  "name": "@deaddrop-sync/example-web",
   "version": "0.0.0",
   "private": true,
   "type": "module",

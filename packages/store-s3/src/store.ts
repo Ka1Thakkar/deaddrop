@@ -1,4 +1,4 @@
-import { DeaddropError, type BlobStore } from "@deaddrop/core";
+import { DeaddropError, type BlobStore } from "@deaddrop-sync/core";
 import { encodeKey, sha256Hex, signRequest, uriEncode, type Credentials } from "./sigv4.ts";
 
 export interface S3StoreOptions {

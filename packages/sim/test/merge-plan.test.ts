@@ -1,8 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { counter, custom, lww, mergeStatements, openSync, type Schema } from "@deaddrop/core";
-import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
-import { Prng } from "@deaddrop/sim";
+import { counter, custom, lww, mergeStatements, openSync, type Schema } from "@deaddrop-sync/core";
+import { nodeSqliteDriver } from "@deaddrop-sync/driver-node-sqlite";
+import { Prng } from "@deaddrop-sync/sim";
 
 const noStore = { put: async () => {}, get: async () => undefined, list: async () => [], delete: async () => {} };
 

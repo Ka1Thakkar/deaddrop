@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DeaddropError, createDataset, encodeCbor, validateTarget, type BlobStore, type Random } from "@deaddrop/core";
+import { DeaddropError, createDataset, encodeCbor, validateTarget, type BlobStore, type Random } from "@deaddrop-sync/core";
 
 const counter = (): Random => {
   let next = 0;

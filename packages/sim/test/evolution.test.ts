@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { counter, custom, lww, type Schema } from "@deaddrop/core";
+import { counter, custom, lww, type Schema } from "@deaddrop-sync/core";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const V1: Schema = { notes: { pk: "id", columns: { title: lww() } } };

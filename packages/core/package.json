@@ -1,5 +1,5 @@
 {
-  "name": "@deaddrop/core",
+  "name": "@deaddrop-sync/core",
   "version": "0.0.0",
   "private": true,
   "type": "module",

@@ -1,5 +1,5 @@
-import type { Conflict } from "@deaddrop/core";
-import type { Note, NoteField } from "@deaddrop/example-notes";
+import type { Conflict } from "@deaddrop-sync/core";
+import type { Note, NoteField } from "@deaddrop-sync/example-notes";
 import { askPermission, canPickFolder, pickFolder, savedFolder } from "./folder.ts";
 import type { Calls, Message, Status, View } from "./protocol.ts";
 

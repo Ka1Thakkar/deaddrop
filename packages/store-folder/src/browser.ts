@@ -1,4 +1,4 @@
-import { DeaddropError, type BlobStore } from "@deaddrop/core";
+import { DeaddropError, type BlobStore } from "@deaddrop-sync/core";
 import { isTemporary, pathParts } from "./keys.ts";
 
 /** The parts of the browser's `FileSystemDirectoryHandle` the store uses. */

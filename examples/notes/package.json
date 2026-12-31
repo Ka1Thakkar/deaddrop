@@ -1,1 +1,1 @@
-{ "name": "@deaddrop/example-notes", "version": "0.0.0", "private": true, "type": "module", "license": "MIT", "exports": { ".": "./index.ts" } }
+{ "name": "@deaddrop-sync/example-notes", "version": "0.0.0", "private": true, "type": "module", "license": "MIT", "exports": { ".": "./index.ts" } }

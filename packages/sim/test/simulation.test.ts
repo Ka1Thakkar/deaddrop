@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { runSeeds, simulate } from "@deaddrop/sim";
+import { runSeeds, simulate } from "@deaddrop-sync/sim";
 
 /**
  * `DEADDROP_SEED=<n>` replays one seed with its trace; `DEADDROP_SEEDS=<n>` changes the

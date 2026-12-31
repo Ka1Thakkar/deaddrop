@@ -12,7 +12,7 @@
  */
 
 import { afterAll, describe, expect, it } from "vitest";
-import type { BlobStore } from "@deaddrop/core";
+import type { BlobStore } from "@deaddrop-sync/core";
 
 export { describeSqlDriver, type DriverTarget } from "./driver.ts";
 

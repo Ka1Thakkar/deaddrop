@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { DeaddropError, formatTarget, parseTarget, type Target } from "@deaddrop/core";
+import { DeaddropError, formatTarget, parseTarget, type Target } from "@deaddrop-sync/core";
 
 const code = (fn: () => unknown) => {
   try { fn(); } catch (error) { return error instanceof DeaddropError ? error.code : `not coded: ${String(error)}`; }

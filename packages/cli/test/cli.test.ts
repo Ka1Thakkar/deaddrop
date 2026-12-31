@@ -5,12 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { run } from "@deaddrop/cli";
+import { run } from "@deaddrop-sync/cli";
 import { openStore } from "../src/open.ts";
-import { lww, openSync, type BlobStore } from "@deaddrop/core";
-import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
-import { folderStore } from "@deaddrop/store-folder";
-import { s3Store } from "@deaddrop/store-s3";
+import { lww, openSync, type BlobStore } from "@deaddrop-sync/core";
+import { nodeSqliteDriver } from "@deaddrop-sync/driver-node-sqlite";
+import { folderStore } from "@deaddrop-sync/store-folder";
+import { s3Store } from "@deaddrop-sync/store-s3";
 import { startFakeS3 } from "../../store-s3/test/fake-s3.ts";
 
 let root: string;

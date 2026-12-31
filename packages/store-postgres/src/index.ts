@@ -1,5 +1,5 @@
 import pg from "pg";
-import { DeaddropError, type BlobStore, type Watch } from "@deaddrop/core";
+import { DeaddropError, type BlobStore, type Watch } from "@deaddrop-sync/core";
 
 export interface PostgresStoreOptions {
   readonly host: string;

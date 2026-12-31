@@ -1,11 +1,11 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { DeaddropError, parseTarget, type BlobStore } from "@deaddrop/core";
-import { convexStore } from "@deaddrop/store-convex";
-import { folderStore } from "@deaddrop/store-folder";
-import { postgresStore } from "@deaddrop/store-postgres";
-import { s3Store } from "@deaddrop/store-s3";
-import { webdavStore } from "@deaddrop/store-webdav";
+import { DeaddropError, parseTarget, type BlobStore } from "@deaddrop-sync/core";
+import { convexStore } from "@deaddrop-sync/store-convex";
+import { folderStore } from "@deaddrop-sync/store-folder";
+import { postgresStore } from "@deaddrop-sync/store-postgres";
+import { s3Store } from "@deaddrop-sync/store-s3";
+import { webdavStore } from "@deaddrop-sync/store-webdav";
 
 export interface OpenStore {
   readonly store: BlobStore;

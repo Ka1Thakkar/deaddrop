@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { DeaddropError, decodeCbor, encodeCbor, toHex, type CborValue } from "@deaddrop/core";
+import { DeaddropError, decodeCbor, encodeCbor, toHex, type CborValue } from "@deaddrop-sync/core";
 
 const hex = (value: string) => Uint8Array.from(value.match(/../g)!.map((byte) => parseInt(byte, 16)));
 

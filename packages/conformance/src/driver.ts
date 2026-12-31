@@ -6,7 +6,7 @@
  */
 
 import { afterEach, describe, expect, it } from "vitest";
-import { counter, custom, lww, openSync, type BlobStore, type Schema, type SqlDriver, type SqlValue } from "@deaddrop/core";
+import { counter, custom, lww, openSync, type BlobStore, type Schema, type SqlDriver, type SqlValue } from "@deaddrop-sync/core";
 import { memoryStore } from "./index.ts";
 
 export interface DriverTarget {

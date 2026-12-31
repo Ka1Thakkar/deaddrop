@@ -9,9 +9,9 @@ import { DatabaseSync } from "node:sqlite";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes, randomInt } from "node:crypto";
-import { lww, openSync } from "@deaddrop/core";
-import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
-import { folderStore } from "@deaddrop/store-folder";
+import { lww, openSync } from "@deaddrop-sync/core";
+import { nodeSqliteDriver } from "@deaddrop-sync/driver-node-sqlite";
+import { folderStore } from "@deaddrop-sync/store-folder";
 
 const [folder, path, name, seconds] = process.argv.slice(2) as [string, string, string, string];
 const database = new DatabaseSync(path);

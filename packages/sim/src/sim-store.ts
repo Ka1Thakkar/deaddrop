@@ -16,7 +16,7 @@
  * is a real bug.
  */
 
-import type { BlobStore } from "@deaddrop/core";
+import type { BlobStore } from "@deaddrop-sync/core";
 import type { Prng } from "./prng.ts";
 
 export class SimFault extends Error {

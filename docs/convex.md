@@ -13,7 +13,7 @@ published either, so for now they need a checkout of this repository.
 
    ```ts
    import { defineApp } from "convex/server";
-   import deaddrop from "@deaddrop/store-convex/convex.config";
+   import deaddrop from "@deaddrop-sync/store-convex/convex.config";
 
    const app = defineApp();
    app.use(deaddrop);
@@ -23,7 +23,7 @@ published either, so for now they need a checkout of this repository.
 2. Export its functions from `convex/deaddrop.ts`:
 
    ```ts
-   import { deaddropFunctions } from "@deaddrop/store-convex/server";
+   import { deaddropFunctions } from "@deaddrop-sync/store-convex/server";
    import { components } from "./_generated/api";
 
    export const { put, begin, append, commit, remove, get, chunk, list, latest } =

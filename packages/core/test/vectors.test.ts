@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   createDataset, datasetRoot, enableForgetting, decodeCbor, decodeSegment, encodeSegment, toHex, unlockWithPassphrase, unlockWithRecoveryCode,
   type BlobStore, type Cell, type Random,
-} from "@deaddrop/core";
+} from "@deaddrop-sync/core";
 
 /**
  * Format v1 test vectors for checkpoints, snapshots, dataset.cbor and key

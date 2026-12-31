@@ -2,7 +2,7 @@ import { convexTest } from "convex-test";
 import { componentsGeneric, defineSchema, makeFunctionReference, queryGeneric, type FunctionReference } from "convex/server";
 import { ConvexError, convexToJson, jsonToConvex, type JSONValue } from "convex/values";
 import type { ConvexClient } from "convex/browser";
-import { deaddropFunctions, type DeaddropComponent } from "@deaddrop/store-convex/server";
+import { deaddropFunctions, type DeaddropComponent } from "@deaddrop-sync/store-convex/server";
 import schema from "../src/component/schema.ts";
 
 const inspect = {

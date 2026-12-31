@@ -6,7 +6,7 @@ row back. These records are kept forever, unless you let the dataset forget
 them:
 
 ```ts
-import { enableForgetting } from "@deaddrop/core";
+import { enableForgetting } from "@deaddrop-sync/core";
 
 await enableForgetting({ store, dataset: "notes", clock: { now: () => Date.now() } });
 ```
@@ -82,9 +82,10 @@ register forgets nothing until it is updated.
   versions of the app: columns that one of them does not register can then differ
   between devices. Random keys avoid this.
 - A row too large for `maxSegmentBytes` is not sent until it is made smaller or the
-  limit is raised. If its changes are older than `expireAfterMs + delayMs` by then,
-  they count as made that long before the last complete sync. If the database was restored from a backup in
-  the meantime, other devices can ignore them.
+  limit is raised. Changes in it that are then more than `expireAfterMs + delayMs`
+  older than the last complete sync count as made that long before it. If the
+  database was restored from a backup in the meantime, other devices can ignore
+  them.
 - While `dataset.cbor` is missing or incomplete, a device that has data of its own
   and is new, or was away for a week, does not sync: it fails with
   `DEADDROP_NOT_READY`. If a device finds the file missing, and again one to three
