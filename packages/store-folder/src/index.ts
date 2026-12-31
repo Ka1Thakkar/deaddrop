@@ -1,7 +1,7 @@
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { randomBytes } from "node:crypto";
-import type { BlobStore } from "@deaddrop/core";
+import type { BlobStore } from "@deaddrop-sync/core";
 import { TEMP_PREFIX, isTemporary, pathParts } from "./keys.ts";
 
 /**

@@ -2,11 +2,11 @@ import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { folderStore } from "@deaddrop/store-folder";
+import { folderStore } from "@deaddrop-sync/store-folder";
 
 const fresh = () => mkdtempSync(join(tmpdir(), "deaddrop-folder-"));
 
-// The BlobStore contract itself is checked by @deaddrop/conformance.
+// The BlobStore contract itself is checked by @deaddrop-sync/conformance.
 describe("folderStore", () => {
   it("hides its own temp files", async () => {
     const root = fresh();

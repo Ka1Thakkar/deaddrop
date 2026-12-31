@@ -1,9 +1,9 @@
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DeaddropError, lww, openSync, startSyncLoop, validateTarget, type Timer } from "@deaddrop/core";
-import { describeBlobStore } from "@deaddrop/conformance";
-import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
-import { convexStore } from "@deaddrop/store-convex";
+import { DeaddropError, lww, openSync, startSyncLoop, validateTarget, type Timer } from "@deaddrop-sync/core";
+import { describeBlobStore } from "@deaddrop-sync/conformance";
+import { nodeSqliteDriver } from "@deaddrop-sync/driver-node-sqlite";
+import { convexStore } from "@deaddrop-sync/store-convex";
 import { startDeployment } from "./deployment.ts";
 
 const syncKey = "correct horse battery staple, at length";

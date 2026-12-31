@@ -87,8 +87,8 @@ import {
   type SqlValue,
   type SyncEngine,
   type TestHooks,
-} from "@deaddrop/core";
-import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
+} from "@deaddrop-sync/core";
+import { nodeSqliteDriver } from "@deaddrop-sync/driver-node-sqlite";
 import { canonicalRow, canonicalValue, cellKey, compareStamps, expectedConflicts, foldCells, foldVersions, isRegistered, projectRows } from "./oracle.ts";
 import { Prng } from "./prng.ts";
 import { DEFAULT_FAULTS, NO_FAULTS, SimFault, SimStore, type FaultRates } from "./sim-store.ts";

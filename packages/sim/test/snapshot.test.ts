@@ -1,8 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { decodeSegment, lww, openSync, type BlobStore, type SyncOptions } from "@deaddrop/core";
-import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
-import { Prng } from "@deaddrop/sim";
+import { decodeSegment, lww, openSync, type BlobStore, type SyncOptions } from "@deaddrop-sync/core";
+import { nodeSqliteDriver } from "@deaddrop-sync/driver-node-sqlite";
+import { Prng } from "@deaddrop-sync/sim";
 
 const schema = { notes: { pk: "id", columns: { body: lww() } } };
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DeaddropError, startSyncLoop, type Random, type Timer } from "@deaddrop/core";
+import { DeaddropError, startSyncLoop, type Random, type Timer } from "@deaddrop-sync/core";
 
 /** A timer the test advances by hand. */
 function manualTimer() {

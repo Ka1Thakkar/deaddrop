@@ -1,5 +1,5 @@
 {
-  "name": "@deaddrop/conformance",
+  "name": "@deaddrop-sync/conformance",
   "version": "0.0.0",
   "private": true,
   "type": "module",

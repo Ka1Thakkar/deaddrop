@@ -3,7 +3,7 @@ import fc from "fast-check";
 import {
   DeaddropError, changePassphrase, checkKeyring, createDataset, decodeCbor, encodeCbor, formatRecoveryCode, inspectDataset,
   parseRecoveryCode, rotateKey, toHex, unlockWithPassphrase, unlockWithRecoveryCode, type BlobStore, type Random,
-} from "@deaddrop/core";
+} from "@deaddrop-sync/core";
 
 const kdf = { m: 8, t: 1, p: 1 };
 

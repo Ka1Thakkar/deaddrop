@@ -1,5 +1,5 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import type { SqlDriver, SqlRow, SqlValue } from "@deaddrop/core";
+import type { SqlDriver, SqlRow, SqlValue } from "@deaddrop-sync/core";
 
 /**
  * `SqlDriver` over the app's own `node:sqlite` connection. Integers are read as

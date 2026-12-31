@@ -4,7 +4,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import {
   DeaddropError, decodeCbor, decodeSegment, encodeCbor, encodeSegment, padmeLength, segmentName, toHex, validateKeyring,
   type Cell, type Keyring, type Random, type Segment,
-} from "@deaddrop/core";
+} from "@deaddrop-sync/core";
 import vector from "../../../testdata/segment-v1-sealed.json" with { type: "json" };
 
 const site = "0123456789abcdef0123456789abcdef";

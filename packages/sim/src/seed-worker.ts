@@ -1,5 +1,5 @@
 import { parentPort, workerData } from "node:worker_threads";
-import type { TestHooks } from "@deaddrop/core";
+import type { TestHooks } from "@deaddrop-sync/core";
 import { simulate } from "./simulate.ts";
 
 interface Job {

@@ -60,4 +60,4 @@ start with `DEADDROP_FROM_` for the old storage and `DEADDROP_TO_` for the new o
 | Postgres | `USERNAME`, `PASSWORD` |
 | Convex | `SYNC_KEY` |
 
-An app can do the same with `copyDataset()` from `@deaddrop/core`.
+An app can do the same with `copyDataset()` from `@deaddrop-sync/core`.

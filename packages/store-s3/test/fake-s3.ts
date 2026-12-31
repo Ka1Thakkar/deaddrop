@@ -9,7 +9,7 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { sha256Hex, signRequest, type Credentials } from "@deaddrop/store-s3";
+import { sha256Hex, signRequest, type Credentials } from "@deaddrop-sync/store-s3";
 
 export interface FakeS3 {
   readonly endpoint: string;

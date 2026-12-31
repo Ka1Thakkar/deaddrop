@@ -1,4 +1,4 @@
-import { DeaddropError, type BlobStore } from "@deaddrop/core";
+import { DeaddropError, type BlobStore } from "@deaddrop-sync/core";
 
 export interface WebdavStoreOptions {
   /** The folder to keep data in, such as `https://cloud.example.com/remote.php/dav/files/alice/deaddrop/`. */

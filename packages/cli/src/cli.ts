@@ -1,5 +1,5 @@
 import { parseArgs } from "node:util";
-import { DeaddropError, copyDataset, listDatasets, type BlobStore } from "@deaddrop/core";
+import { DeaddropError, copyDataset, listDatasets, type BlobStore } from "@deaddrop-sync/core";
 import { openStore, type Environment, type OpenStore } from "./open.ts";
 
 const HELP = `Usage: deaddrop migrate <from> <to> [--dataset <id>]

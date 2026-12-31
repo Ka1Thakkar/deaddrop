@@ -3,11 +3,11 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { describeBlobStore } from "@deaddrop/conformance";
-import { lww, openSync, type BlobStore } from "@deaddrop/core";
-import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
-import { folderStore } from "@deaddrop/store-folder";
-import { browserFolderStore, type DirectoryHandle } from "@deaddrop/store-folder/browser";
+import { describeBlobStore } from "@deaddrop-sync/conformance";
+import { lww, openSync, type BlobStore } from "@deaddrop-sync/core";
+import { nodeSqliteDriver } from "@deaddrop-sync/driver-node-sqlite";
+import { folderStore } from "@deaddrop-sync/store-folder";
+import { browserFolderStore, type DirectoryHandle } from "@deaddrop-sync/store-folder/browser";
 import { directoryHandle, type Faults } from "./fake-handles.ts";
 
 const fresh = () => mkdtempSync(join(tmpdir(), "deaddrop-browser-folder-"));

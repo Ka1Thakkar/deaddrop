@@ -5,7 +5,7 @@ it without having seen each other's change. The app keeps using ordinary SQL:
 triggers capture every write.
 
 ```ts
-import { counter, custom, lww, openSync } from "@deaddrop/core";
+import { counter, custom, lww, openSync } from "@deaddrop-sync/core";
 
 const schema = {
   books: { pk: "id", columns: { title: lww(), opened: counter() } },

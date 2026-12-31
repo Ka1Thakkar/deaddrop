@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { DeaddropError } from "@deaddrop/core";
-import { describeBlobStore } from "@deaddrop/conformance";
-import { s3Store } from "@deaddrop/store-s3";
+import { DeaddropError } from "@deaddrop-sync/core";
+import { describeBlobStore } from "@deaddrop-sync/conformance";
+import { s3Store } from "@deaddrop-sync/store-s3";
 import { startFakeS3, type FakeS3 } from "./fake-s3.ts";
 
 describeBlobStore("s3 (in-process fake)", async () => {

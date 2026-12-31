@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { encodeKey, sha256Hex, signRequest, uriEncode } from "@deaddrop/store-s3";
+import { encodeKey, sha256Hex, signRequest, uriEncode } from "@deaddrop-sync/store-s3";
 
 /**
  * Vectors from AWS's SigV4 test suite (awslabs/aws-c-auth,

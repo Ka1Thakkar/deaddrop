@@ -1,7 +1,7 @@
 import { ConvexClient, ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
 import { ConvexError } from "convex/values";
-import { DeaddropError, type BlobStore, type DeaddropErrorCode, type Watch } from "@deaddrop/core";
+import { DeaddropError, type BlobStore, type DeaddropErrorCode, type Watch } from "@deaddrop-sync/core";
 import type { StoreFunctions } from "./api.ts";
 
 export interface ConvexStoreOptions {

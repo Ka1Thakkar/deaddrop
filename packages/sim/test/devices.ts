@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
-import { openSync, type BlobStore, type Schema, type SyncOptions } from "@deaddrop/core";
-import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
-import { Prng } from "@deaddrop/sim";
+import { openSync, type BlobStore, type Schema, type SyncOptions } from "@deaddrop-sync/core";
+import { nodeSqliteDriver } from "@deaddrop-sync/driver-node-sqlite";
+import { Prng } from "@deaddrop-sync/sim";
 
 export function memoryStore(): BlobStore & { files: Map<string, Uint8Array> } {
   const files = new Map<string, Uint8Array>();

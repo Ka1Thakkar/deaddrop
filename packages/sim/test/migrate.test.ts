@@ -1,8 +1,8 @@
 /** Moving a dataset to other storage with `copyDataset`. */
 
 import { describe, expect, it } from "vitest";
-import { changePassphrase, copyDataset, counter, createDataset, listDatasets, lww, rotateKey, unlockWithPassphrase, type BlobStore, type Schema, type SyncOptions } from "@deaddrop/core";
-import { Prng } from "@deaddrop/sim";
+import { changePassphrase, copyDataset, counter, createDataset, listDatasets, lww, rotateKey, unlockWithPassphrase, type BlobStore, type Schema, type SyncOptions } from "@deaddrop-sync/core";
+import { Prng } from "@deaddrop-sync/sim";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const SCHEMA: Schema = { notes: { pk: "id", columns: { body: lww({ preserve: true }), opened: counter() } } };

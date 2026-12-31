@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import vector from "../../../testdata/segment-v1-basic.json" with { type: "json" };
-import { DeaddropError, decodeSegment, encodeCbor, encodeSegment, parseSegmentName, toHex, type Cell, type CborValue } from "@deaddrop/core";
+import { DeaddropError, decodeSegment, encodeCbor, encodeSegment, parseSegmentName, toHex, type Cell, type CborValue } from "@deaddrop-sync/core";
 
 const site = "0123456789abcdef0123456789abcdef";
 const sqlValue = fc.oneof(

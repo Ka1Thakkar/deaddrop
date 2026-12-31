@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { encodeSegment, lww, type Schema, type SqlValue } from "@deaddrop/core";
-import { restoreDatabase, snapshotDatabase } from "@deaddrop/sim";
+import { encodeSegment, lww, type Schema, type SqlValue } from "@deaddrop-sync/core";
+import { restoreDatabase, snapshotDatabase } from "@deaddrop-sync/sim";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const SCHEMA: Schema = { notes: { pk: "id", columns: { title: lww(), body: lww({ preserve: true }) } } };

@@ -7,10 +7,10 @@ import * as SQLite from "wa-sqlite";
 import SQLiteModule from "wa-sqlite/dist/wa-sqlite.mjs";
 import wasmUrl from "wa-sqlite/dist/wa-sqlite.wasm?url";
 import { OPFSCoopSyncVFS } from "wa-sqlite/src/examples/OPFSCoopSyncVFS.js";
-import { DeaddropError, openSync, startSyncLoop, type SqlDriver, type SyncEngine, type SyncLoop } from "@deaddrop/core";
-import { shareConnection } from "@deaddrop/driver-wa-sqlite";
-import { DATASET, SCHEMA, TABLES_SQL, addNote, deleteNote, listNotes, saveField, setPinned } from "@deaddrop/example-notes";
-import { browserFolderStore } from "@deaddrop/store-folder/browser";
+import { DeaddropError, openSync, startSyncLoop, type SqlDriver, type SyncEngine, type SyncLoop } from "@deaddrop-sync/core";
+import { shareConnection } from "@deaddrop-sync/driver-wa-sqlite";
+import { DATASET, SCHEMA, TABLES_SQL, addNote, deleteNote, listNotes, saveField, setPinned } from "@deaddrop-sync/example-notes";
+import { browserFolderStore } from "@deaddrop-sync/store-folder/browser";
 import type { Call, Calls, Message } from "./protocol.ts";
 
 const post = (message: Message) => self.postMessage(message);

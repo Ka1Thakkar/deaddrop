@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { counter, lww, type Schema } from "@deaddrop/core";
-import { restoreDatabase, snapshotDatabase } from "@deaddrop/sim";
+import { counter, lww, type Schema } from "@deaddrop-sync/core";
+import { restoreDatabase, snapshotDatabase } from "@deaddrop-sync/sim";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const SCHEMA: Schema = { posts: { pk: "id", columns: { title: lww(), likes: counter() } } };

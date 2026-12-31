@@ -12,10 +12,10 @@ import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import { createServer, type ViteDevServer } from "vite";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { openSync } from "@deaddrop/core";
-import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
-import { DATASET, SCHEMA, TABLES_SQL } from "@deaddrop/example-notes";
-import { folderStore } from "@deaddrop/store-folder";
+import { openSync } from "@deaddrop-sync/core";
+import { nodeSqliteDriver } from "@deaddrop-sync/driver-node-sqlite";
+import { DATASET, SCHEMA, TABLES_SQL } from "@deaddrop-sync/example-notes";
+import { folderStore } from "@deaddrop-sync/store-folder";
 
 let server: ViteDevServer;
 let browser: Browser;
@@ -234,7 +234,7 @@ describe("the browser folder store on Chrome's own handles", () => {
     await page.addScriptTag({ type: "module", content: `import { browserFolderStore } from ${JSON.stringify(module)}; window.browserFolderStore = browserFolderStore;` });
     await page.waitForFunction(() => "browserFolderStore" in window);
     const seen = await page.evaluate(async () => {
-      const { browserFolderStore } = window as unknown as typeof import("@deaddrop/store-folder/browser");
+      const { browserFolderStore } = window as unknown as typeof import("@deaddrop-sync/store-folder/browser");
       const root = await (await navigator.storage.getDirectory()).getDirectoryHandle("rules", { create: true });
       const store = browserFolderStore(root);
       const names = ["0-0 (conflicted copy).seg", "café.seg", "a+b=c&d.seg", "100%25.seg", "~tilde.seg"];

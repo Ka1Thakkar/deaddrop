@@ -1,4 +1,4 @@
-import type { SqlDriver, SqlRow, SqlValue } from "@deaddrop/core";
+import type { SqlDriver, SqlRow, SqlValue } from "@deaddrop-sync/core";
 
 /** The parts of wa-sqlite's API the driver uses: what `SQLite.Factory(module)` returns. */
 export interface WaSqliteApi {

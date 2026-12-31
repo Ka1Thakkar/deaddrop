@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { custom, lww, type Resolver, type Schema } from "@deaddrop/core";
+import { custom, lww, type Resolver, type Schema } from "@deaddrop-sync/core";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const DDL = "CREATE TABLE daily (day TEXT PRIMARY KEY, quote, seen)";

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { counter, custom, lww, type Schema } from "@deaddrop/core";
+import { counter, custom, lww, type Schema } from "@deaddrop-sync/core";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 /**

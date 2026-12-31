@@ -1,6 +1,6 @@
 /** The notes app's data, shared by every example app so that they sync one dataset. */
 
-import { lww, type Schema, type SqlDriver, type SqlRow } from "@deaddrop/core";
+import { lww, type Schema, type SqlDriver, type SqlRow } from "@deaddrop-sync/core";
 
 export const DATASET = "notes-example";
 

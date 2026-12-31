@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { DeaddropError } from "@deaddrop/core";
-import { describeBlobStore } from "@deaddrop/conformance";
-import { webdavStore } from "@deaddrop/store-webdav";
+import { DeaddropError } from "@deaddrop-sync/core";
+import { describeBlobStore } from "@deaddrop-sync/conformance";
+import { webdavStore } from "@deaddrop-sync/store-webdav";
 import { startFakeWebdav, type Dialect, type FakeWebdav } from "./fake-webdav.ts";
 
 for (const dialect of ["nextcloud", "apache", "plain"] satisfies Dialect[]) {

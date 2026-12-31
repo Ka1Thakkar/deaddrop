@@ -1,9 +1,9 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { datasetRoot, encodeSegment, lww, openSync, type BlobStore, type Cell, type Schema, type SqlValue } from "@deaddrop/core";
-import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
-import { canonicalRow, foldCells, projectRows, Prng } from "@deaddrop/sim";
+import { datasetRoot, encodeSegment, lww, openSync, type BlobStore, type Cell, type Schema, type SqlValue } from "@deaddrop-sync/core";
+import { nodeSqliteDriver } from "@deaddrop-sync/driver-node-sqlite";
+import { canonicalRow, foldCells, projectRows, Prng } from "@deaddrop-sync/sim";
 
 const DATASET = "merge";
 const SCHEMA: Schema = {

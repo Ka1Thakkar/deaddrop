@@ -1,7 +1,7 @@
 /** Deletions are forgotten once no device can bring them back, and a device that could is made to start again. */
 
 import { describe, expect, it } from "vitest";
-import { copyDataset, counter, custom, enableForgetting, encodeSegment, lww, type BlobStore, type Schema, type SyncOptions, type TestHooks } from "@deaddrop/core";
+import { copyDataset, counter, custom, enableForgetting, encodeSegment, lww, type BlobStore, type Schema, type SyncOptions, type TestHooks } from "@deaddrop-sync/core";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const SCHEMA: Schema = {

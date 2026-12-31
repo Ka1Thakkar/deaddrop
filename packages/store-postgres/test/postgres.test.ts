@@ -3,9 +3,9 @@ import { PGlite } from "@electric-sql/pglite";
 import { createPgConfig } from "@electric-sql/pglite/node-postgres";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import type { ClientConfig } from "pg";
-import { DeaddropError, validateTarget } from "@deaddrop/core";
-import { describeBlobStore } from "@deaddrop/conformance";
-import { postgresStore, type PostgresStoreOptions } from "@deaddrop/store-postgres";
+import { DeaddropError, validateTarget } from "@deaddrop-sync/core";
+import { describeBlobStore } from "@deaddrop-sync/conformance";
+import { postgresStore, type PostgresStoreOptions } from "@deaddrop-sync/store-postgres";
 
 /**
  * The real `pg` client on PGlite, which is Postgres compiled to WebAssembly.
