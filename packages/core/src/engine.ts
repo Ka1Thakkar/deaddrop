@@ -49,7 +49,7 @@ import {
 } from "./schema.ts";
 import { listConflicts, settleConflict, settleUnsent, type Conflict } from "./conflicts.ts";
 import { DEFAULT_DELAY_MS, FORGET_ALL_SQL, KEEP_UNSENT_SQL, PRUNE_UNSENT_SQL, dropOwnSql, forgetRows, forgottenOwn, keepStaleSql, raiseHeldBackSql, raiseStampsSql, refuseSql, stampAt, waitMs } from "./forget.ts";
-import { foldSql, mergeIncoming, mergePlan, parentsArrived, recheckWaiting, releaseWaiting, sweepRows, type MergePlan, type ResolverErrors } from "./merge.ts";
+import { foldSql, mergeIncoming, mergePlan, parentsArrived, projectAgain, recheckWaiting, releaseWaiting, sweepRows, type MergePlan, type ResolverErrors } from "./merge.ts";
 import { encodeCbor } from "./cbor.ts";
 import { MAX_SEGMENT_BYTES, decodeSegment, encodeSegment, toHex, type Cell, type Segment } from "./segment.ts";
 
@@ -492,6 +492,10 @@ export class SyncEngine {
     const { forgetting: known, encrypted } = await this.#life();
     const marker = await store.get(datasetMarkerKey(dataset));
     this.#settingsMissing = !marker && !known;
+    // Should it go missing again, the wait starts anew.
+    if (marker && (await db.all("SELECT 1 FROM byob_unreadable WHERE key = ?", [datasetMarkerKey(dataset)])).length > 0) {
+      await db.run("DELETE FROM byob_unreadable WHERE key = ?", [datasetMarkerKey(dataset)]);
+    }
     if (!marker) {
       if (known) await store.put(datasetMarkerKey(dataset), datasetMarkerBytes(dataset, { encrypted: encrypted!, forgetting: known }));
       return known;
@@ -529,7 +533,12 @@ export class SyncEngine {
     const forgetting = await this.#forgetting();
     if (!unknown()) return forgetting;
     if (this.#settingsError && this.#settingsError.code !== "BYOB_FORMAT") throw this.#settingsError;
-    if (this.#settingsMissing && (await this.#unreadableFor(datasetMarkerKey(dataset))) > DEFAULT_DELAY_MS) return undefined;
+    if (this.#settingsMissing) {
+      const missingFor = await this.#unreadableFor(datasetMarkerKey(dataset));
+      if (missingFor > DEFAULT_DELAY_MS && missingFor <= 3 * DEFAULT_DELAY_MS) return undefined;
+      // It was missing so long ago that it may well have been there in between.
+      if (missingFor > DEFAULT_DELAY_MS) await db.run("UPDATE byob_unreadable SET at = ? WHERE key = ?", [BigInt(now), datasetMarkerKey(dataset)]);
+    }
     throw new ByobError("BYOB_NOT_READY", `Storage has files of dataset ${dataset}, but its dataset.cbor ${this.#settingsMissing ? "is not visible" : "cannot be read"} yet`);
   }
 
@@ -805,7 +814,9 @@ export class SyncEngine {
       // A device that was away too long, or is new, must start from storage before it writes.
       const forgetting = await this.#forgetting();
       if (forgetting) {
-        if ((await this.#standing(forgetting, await this.#now())) !== "member") listing = (await this.#pull()).keys;
+        const now = await this.#now();
+        // Before changes that were held back get a new time, it must know what others wrote until then.
+        if ((await this.#standing(forgetting, now)) !== "member" || (await this.#heldBack(forgetting, now))) listing = (await this.#pull()).keys;
       } else if (this.#settingsMissing || this.#settingsError) {
         // The pull waits for the settings if it must.
         listing = (await this.#pull()).keys;
@@ -861,13 +872,24 @@ export class SyncEngine {
   /**
    * Changes that could not be sent for long, because their row was too large.
    * Others refuse stamps that old, so raise them, as for a device that joins.
+   * A device that sends all it can has none from before then.
    */
   async #raiseHeldBack(): Promise<void> {
-    const { db } = this.#options;
+    const { db, schema } = this.#options;
     const { forgetting } = await this.#life();
-    if (!forgetting) return;
-    const sql = raiseHeldBackSql(Math.max(0, (await this.#now()) - forgetting.expireAfterMs));
-    if ((await db.all(sql.any)).length > 0) await db.transaction(() => db.exec(sql.raise));
+    const raise = forgetting && (await this.#heldBack(forgetting, this.#pulledAt ?? await this.#now()));
+    if (!raise) return;
+    await db.transaction(async () => {
+      await db.exec(raise);
+      // A resolver goes by the times.
+      collect(this.#resolverErrors, await projectAgain(db, this.#plan, `SELECT DISTINCT tbl, pk FROM temp.byob_held WHERE tbl IN (${Object.keys(schema).map(quoteText).join(", ")})`));
+    });
+  }
+
+  /** SQL that raises them, if there are any. */
+  async #heldBack({ expireAfterMs, delayMs }: Forgetting, now: number): Promise<string | undefined> {
+    const { any, raise } = raiseHeldBackSql(Math.max(0, now - expireAfterMs - delayMs));
+    return (await this.#options.db.all(any)).length > 0 ? raise : undefined;
   }
 
   /** This device was up to date at `at`. Not written at every sync: an earlier time only makes it expire a little sooner. */

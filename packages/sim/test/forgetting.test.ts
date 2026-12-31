@@ -418,6 +418,24 @@ describe("forgetting deletions", () => {
     });
   }
 
+  it("waits again when dataset.cbor is gone a second time", async () => {
+    const { store } = await pair();
+    const marker = store.files.get(MARKER)!;
+    const c = await open(store);
+    c.at(1, "INSERT INTO notes (id, title) VALUES ('diary', 'old')");
+    store.files.delete(MARKER);
+    await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    // It is back, but the sync does not get further than that.
+    store.files.set(MARKER, marker.slice(0, 10));
+    await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    store.files.delete(MARKER);
+    c.at(8 * 86_400);
+    await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    // Or it was back while the device did not look.
+    c.at(40 * 86_400);
+    await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+  });
+
   it("does not wait forever for a dataset.cbor that nobody puts back", async () => {
     const { store } = await pair();
     store.files.delete(MARKER);
@@ -473,6 +491,61 @@ describe("forgetting deletions", () => {
       expect(device.rows("SELECT id, title, body, opened FROM notes")).toEqual([["big", "keep me", "short", 2]]);
       expect(await device.engine.conflicts()).toEqual([]);
     }
+  });
+
+  for (const settled of [false, true]) {
+    it(`agrees on a row that was too large while others wrote it too${settled ? ", and settled the conflict" : ""}`, async () => {
+      const oldest: Schema = { ...SCHEMA, notes: { ...SCHEMA["notes"]!, columns: { ...SCHEMA["notes"]!.columns, pick: custom((x) => x) } } };
+      const { store, b } = await pair();
+      const a = await open(store, 0, {}, { maxSegmentBytes: 2_048 });
+      for (const device of [a, b]) await device.upgrade(oldest);
+      a.at(1, "INSERT INTO notes (id, title, body, pick) VALUES ('n', 'title', 'first', 'first')");
+      await settle(a, b);
+      a.at(2, `UPDATE notes SET pick = 'from a', body = 'text of a'`);
+      a.at(3, `UPDATE notes SET title = '${"x".repeat(3_000)}'`);
+      b.at(4, "UPDATE notes SET pick = 'from b', body = 'text of b'");
+      await live(5, 2 * WAIT, a, b);
+      expect(b.rows("SELECT title, body, pick FROM notes")).toEqual([["title", "text of b", "from b"]]);
+      if (settled) for (const conflict of await a.engine.conflicts()) await a.engine.resolveConflict(conflict);
+      a.at(2 * WAIT + 1, "UPDATE notes SET title = 'short'");
+      const c = await open(store, 2 * WAIT + 1);
+      await c.upgrade(oldest);
+      await settle(a, b, c);
+      const [shown] = a.rows("SELECT title, body, pick FROM notes");
+      for (const device of [a, b, c]) {
+        expect(device.rows("SELECT title, body, pick FROM notes")).toEqual([shown]);
+        expect((await device.engine.conflicts()).map((conflict) => conflict.value)).toEqual(settled ? [] : ["text of a"]);
+      }
+      expect(shown![0]).toBe("short");
+    });
+  }
+
+  it("does not let a row that was too large bring back a value of another device that was replaced since", async () => {
+    const store = memoryStore();
+    const [a, b, c] = [await open(store, 0, {}, { maxSegmentBytes: 2_048 }), await open(store), await open(store)];
+    a.at(0, "INSERT INTO notes (id, title, body) VALUES ('n', 'first', 'short')");
+    await settle(a, b, c);
+    await enable(store);
+    await live(1, 40, a, b, c);
+    a.at(41, `UPDATE notes SET title = 'from a', body = '${"x".repeat(3_000)}'`);
+    b.at(42, "UPDATE notes SET title = 'from b'");
+    await b.engine.sync();
+    await live(60, 80, a, b, c);
+    // Not sent until later, but in time.
+    c.at(82, "UPDATE notes SET title = 'newest'");
+    await live(100, 160, a, b);
+    a.at(195);
+    await a.engine.sync();
+    c.at(178);
+    expect((await c.engine.sync()).pull.restarted).toBeUndefined();
+    a.at(199, "UPDATE notes SET body = 'short'");
+    // Alone, a flush must see what others wrote first.
+    await a.engine.flush();
+    for (const device of [a, b, c]) device.at(200);
+    await settle(a, b, c);
+    const fresh = await open(store, 205);
+    await settle(fresh);
+    for (const device of [a, b, c, fresh]) expect(device.rows("SELECT title, body FROM notes")).toEqual([["newest", "short"]]);
   });
 
   it("replaces a snapshot that is damaged later, and a new device waits for that", async () => {
@@ -564,10 +637,34 @@ describe("forgetting deletions", () => {
     // Deleted here, and written by a device that did not know.
     a.at(5, "DELETE FROM notes WHERE id = 'm'");
     b.at(6, "UPDATE notes SET pick = 'four' WHERE id = 'm'");
-    await live(7, 2 * WAIT, a, b);
+    await live(7, 3 * WAIT, a, b);
     for (const device of [a, b]) for (const pk of ["n", "m"]) expect(cellsOf(device, pk)).toBe(0);
-    b.at(2 * WAIT + 1, "INSERT INTO notes (id, pick) VALUES ('n', 'new')");
+    b.at(3 * WAIT + 1, "INSERT INTO notes (id, pick) VALUES ('n', 'new')");
     await settle(a, b);
     for (const device of [a, b]) expect(device.rows("SELECT id, pick FROM notes")).toEqual([["n", "new"]]);
+  });
+
+  it("agrees on a custom column when a row is inserted again while only some devices forgot it", async () => {
+    // The oldest value wins, so that one kept by mistake shows.
+    const oldest: Schema = { ...SCHEMA, notes: { ...SCHEMA["notes"]!, columns: { ...SCHEMA["notes"]!.columns, pick: custom((a) => a) } } };
+    for (let between = WAIT - 40; between <= 2 * WAIT + 40; between += 20) {
+      const store = memoryStore();
+      const [a, b] = [await open(store), await open(store)];
+      for (const device of [a, b]) await device.upgrade(oldest);
+      a.at(1, "INSERT INTO notes (id, pick) VALUES ('n', 'one')");
+      await settle(a, b);
+      await enable(store);
+      a.at(2, "UPDATE notes SET pick = 'two'");
+      b.at(3, "UPDATE notes SET pick = 'three'");
+      await settle(a, b);
+      a.at(4, "DELETE FROM notes");
+      await live(7, between, a, b);
+      // Only a goes on, then writes the row again.
+      a.at(between + 40);
+      await settle(a);
+      a.at(between + 41, "INSERT INTO notes (id, pick) VALUES ('n', 'new')");
+      await settle(a, b, a);
+      for (const device of [a, b]) expect([between, device.rows("SELECT id, pick FROM notes")]).toEqual([between, [["n", "new"]]]);
+    }
   });
 });

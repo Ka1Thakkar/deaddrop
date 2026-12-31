@@ -348,9 +348,12 @@ the one it keeps, and it writes it back if `dataset.cbor` lost it or is gone.
 - **Forgetting.** A device drops all cells of a deleted row when all of them are
   from before its floor, none was settled since (a `!` cell that became NULL),
   none is pending, no device's contribution to a count in it is other than 0, none of
-  its values is up for review (those of `custom` columns never are), and no row names it as its parent that is live or has a cell from after
+  its values is up for review (see below for `custom` columns), and no row names it as its parent that is live or has a cell from after
   the floor. It forgets nothing while it
-  holds cells of tables or columns it does not know.
+  holds cells of tables or columns it does not know. Nobody reviews the
+  concurrent values of a `custom` column, so once the deletion is below the floor,
+  a device writes a NULL `!` cell for each that is left. The row can go once those
+  cells have waited as well.
 - **Refusing.** A device with a floor ignores cells from before it, except a
   NULL `!` cell of a row it holds. It knew them all, so what it does not hold was
   forgotten.
@@ -372,12 +375,13 @@ the one it keeps, and it writes it back if `dataset.cbor` lost it or is gone.
   one with a lower floor only after it was unreadable for `2 × delay`, and waits
   until then (`BYOB_NOT_READY`). It first raises the stamps of what it wrote before to at
   least `now − expire`, as others would refuse older ones. A device that is up to
-  date does the same for changes it could not publish for that long, because their
-  row was too large.
+  date does the same, with `now − expire − delay`, for changes of its own that it
+  could not publish for that long, because their row was too large.
 - **Unknown settings.** If storage has files of the dataset but `dataset.cbor` is
   missing or malformed, a device that never saw the setting, holds cells, and
   completed no sync in the last 7 days neither merges nor writes
-  (`BYOB_NOT_READY`). If the file stays missing for 7 days, it goes on.
+  (`BYOB_NOT_READY`). If it finds the file missing, and again 7 to 21
+  days later without having seen it in between, it goes on.
 
 This relies on two things that nothing else in this format does: storage shows a
 file to every device within `delay`, and clocks differ by no more than that.

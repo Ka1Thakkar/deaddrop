@@ -640,8 +640,9 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     } catch (error) {
       // A partial read of dataset.cbor or a key file makes flush refuse to write.
       const partialRead = error instanceof ByobError && error.code === "BYOB_FORMAT" && operation !== "pull";
-      const notReady = error instanceof ByobError && error.code === "BYOB_NOT_READY";
-      if (!(error instanceof SimFault) && !partialRead && !(forgetting && notReady)) throw error;
+      // So does one that is missing, or is read partly, for a device that has rows but is new. Only a dataset that forgets has more to wait for.
+      const notReady = error instanceof ByobError && error.code === "BYOB_NOT_READY" && (forgetting || error.message.includes("dataset.cbor"));
+      if (!(error instanceof SimFault) && !partialRead && !notReady) throw error;
       faults += 1;
       log(`${step} ${device.name} ${operation} fault: ${error.message}`);
       // It may have started again before the fault, which leaves nothing pending. A copy that joins keeps what it had.
