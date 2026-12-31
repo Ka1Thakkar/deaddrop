@@ -15,7 +15,9 @@
     "test:web": "vitest run --config examples/web/vitest.config.ts",
     "typecheck": "tsc -p packages/core --noEmit && tsc -p . --noEmit && tsc -p examples/web --noEmit",
     "lint": "eslint .",
-    "check": "npm run typecheck && npm run lint && npm test"
+    "check": "npm run typecheck && npm run lint && npm test",
+    "build": "node scripts/pack.ts",
+    "test:packed": "node scripts/pack.ts && node scripts/try-packed.ts"
   },
   "devDependencies": {
     "@types/node": "^24.19.4",

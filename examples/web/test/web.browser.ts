@@ -5,6 +5,7 @@
  */
 
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -229,7 +230,7 @@ describe("the web example", () => {
 describe("the browser folder store on Chrome's own handles", () => {
   it("meets the rules its fake handles assume", async () => {
     const page = await openApp("a", "");
-    const module = `/@fs${fileURLToPath(new URL("../../../packages/store-folder/src/browser.ts", import.meta.url))}`;
+    const module = `/@fs${createRequire(import.meta.url).resolve("@deaddrop-sync/store-folder/browser")}`;
     // Vitest rewrites `import()` in this file, so the page loads the module from a script of its own.
     await page.addScriptTag({ type: "module", content: `import { browserFolderStore } from ${JSON.stringify(module)}; window.browserFolderStore = browserFolderStore;` });
     await page.waitForFunction(() => "browserFolderStore" in window);

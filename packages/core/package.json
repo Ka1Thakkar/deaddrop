@@ -1,6 +1,7 @@
 {
   "name": "@deaddrop-sync/core",
-  "version": "0.0.0",
+  "version": "0.1.0",
+  "description": "The sync engine: local-first SQLite sync through storage each user brings.",
   "private": true,
   "type": "module",
   "license": "MIT",

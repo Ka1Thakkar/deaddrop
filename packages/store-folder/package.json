@@ -1,8 +1,15 @@
 {
   "name": "@deaddrop-sync/store-folder",
-  "version": "0.0.0",
+  "version": "0.1.0",
+  "description": "Syncs deaddrop through a folder, also one picked in the browser.",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "exports": { ".": "./src/index.ts", "./browser": "./src/browser.ts" }
+  "exports": {
+    ".": "./src/index.ts",
+    "./browser": "./src/browser.ts"
+  },
+  "peerDependencies": {
+    "@deaddrop-sync/core": "0.1.0"
+  }
 }
