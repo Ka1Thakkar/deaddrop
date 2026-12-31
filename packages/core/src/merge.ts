@@ -310,7 +310,7 @@ export async function recheckWaiting(db: SqlDriver, plan: MergePlan): Promise<Re
   return projectAgain(db, plan, "SELECT tbl, pk FROM temp.byob_rechecked");
 }
 
-async function projectAgain(db: SqlDriver, plan: MergePlan, rows: string): Promise<ResolverErrors> {
+export async function projectAgain(db: SqlDriver, plan: MergePlan, rows: string): Promise<ResolverErrors> {
   await db.exec(`${INCOMING_TABLE_SQL} INSERT INTO temp.byob_incoming (tbl, pk, col, hlc, site, value)
     SELECT c.tbl, c.pk, c.col, c.hlc, c.site, c.value FROM (${rows}) a
     CROSS JOIN byob_cells c ON c.tbl = a.tbl AND c.pk = a.pk AND c.col = '${EXISTS_COLUMN}';`);
