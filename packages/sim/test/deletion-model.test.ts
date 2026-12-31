@@ -3,7 +3,7 @@ import { type ModelHooks, runDeletionModel } from "../src/deletion-model.ts";
 
 const SEEDS = 10_000;
 
-test(`no forgotten deletion comes back in ${SEEDS} histories`, { timeout: 60_000 }, () => {
+test(`no forgotten deletion comes back in ${SEEDS} histories`, () => {
   const failures: string[] = [];
   const reached = { forgotten: 0, expired: 0, reviewed: 0, refused: 0 };
   for (let seed = 0; seed < SEEDS; seed += 1) {
@@ -30,7 +30,7 @@ test.each<ModelHooks>([
   { forgetTexts: true },
   { forgetParents: true },
   { forgetSettled: true },
-])("the model notices a missing rule: %o", { timeout: 60_000 }, (hooks) => {
+])("the model notices a missing rule: %o", (hooks) => {
   let seed = 0;
   while (seed < SEEDS && !runDeletionModel(seed, hooks).failure) seed += 1;
   expect(seed).toBeLessThan(SEEDS);
