@@ -494,7 +494,7 @@ export class SyncEngine {
     this.#settingsMissing = !marker && !known;
     // Should it go missing again, the wait starts anew.
     if (marker && (await db.all("SELECT 1 FROM byob_unreadable WHERE key = ?", [datasetMarkerKey(dataset)])).length > 0) {
-      await db.run("DELETE FROM byob_unreadable WHERE key = ?", [datasetMarkerKey(dataset)]);
+      await db.run("DELETE FROM byob_unreadable WHERE key IN (?, ?)", [datasetMarkerKey(dataset), `${datasetMarkerKey(dataset)}#again`]);
     }
     if (!marker) {
       if (known) await store.put(datasetMarkerKey(dataset), datasetMarkerBytes(dataset, { encrypted: encrypted!, forgetting: known }));
@@ -535,9 +535,10 @@ export class SyncEngine {
     if (this.#settingsError && this.#settingsError.code !== "BYOB_FORMAT") throw this.#settingsError;
     if (this.#settingsMissing) {
       const missingFor = await this.#unreadableFor(datasetMarkerKey(dataset));
-      if (missingFor > DEFAULT_DELAY_MS && missingFor <= 3 * DEFAULT_DELAY_MS) return undefined;
-      // It was missing so long ago that it may well have been there in between.
-      if (missingFor > DEFAULT_DELAY_MS) await db.run("UPDATE byob_unreadable SET at = ? WHERE key = ?", [BigInt(now), datasetMarkerKey(dataset)]);
+      if (missingFor > DEFAULT_DELAY_MS) {
+        // If it was missing that long ago, it may well have been there in between: wait once more, but only once.
+        if (missingFor <= 3 * DEFAULT_DELAY_MS || (await this.#unreadableFor(`${datasetMarkerKey(dataset)}#again`)) > DEFAULT_DELAY_MS) return undefined;
+      }
     }
     throw new ByobError("BYOB_NOT_READY", `Storage has files of dataset ${dataset}, but its dataset.cbor ${this.#settingsMissing ? "is not visible" : "cannot be read"} yet`);
   }
@@ -872,12 +873,15 @@ export class SyncEngine {
   /**
    * Changes that could not be sent for long, because their row was too large.
    * Others refuse stamps that old, so raise them, as for a device that joins.
-   * A device that sends all it can has none from before then.
+   * A device that sends all it can has none from before then. If the last pull
+   * could not read everything, go by the last that did: what this device does not
+   * know yet is newer than that, and must win.
    */
   async #raiseHeldBack(): Promise<void> {
     const { db, schema } = this.#options;
-    const { forgetting } = await this.#life();
-    const raise = forgetting && (await this.#heldBack(forgetting, this.#pulledAt ?? await this.#now()));
+    const { forgetting, syncedAt } = await this.#life();
+    const upToDateAt = this.#pulledAt ?? syncedAt;
+    const raise = forgetting && upToDateAt !== undefined && (await this.#heldBack(forgetting, upToDateAt));
     if (!raise) return;
     await db.transaction(async () => {
       await db.exec(raise);

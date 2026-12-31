@@ -375,13 +375,15 @@ the one it keeps, and it writes it back if `dataset.cbor` lost it or is gone.
   one with a lower floor only after it was unreadable for `2 × delay`, and waits
   until then (`BYOB_NOT_READY`). It first raises the stamps of what it wrote before to at
   least `now − expire`, as others would refuse older ones. A device that is up to
-  date does the same, with `now − expire − delay`, for changes of its own that it
-  could not publish for that long, because their row was too large.
+  date does the same, with `synced − expire − delay`, for changes of its own that it
+  could not publish for that long, because their row was too large. `synced` is when
+  it last started a pull that merged every file.
 - **Unknown settings.** If storage has files of the dataset but `dataset.cbor` is
   missing or malformed, a device that never saw the setting, holds cells, and
   completed no sync in the last 7 days neither merges nor writes
   (`BYOB_NOT_READY`). If it finds the file missing, and again 7 to 21
-  days later without having seen it in between, it goes on.
+  days later without having seen it in between, it goes on. If it looks again only
+  later than that, it waits for another 7 days, once.
 
 This relies on two things that nothing else in this format does: storage shows a
 file to every device within `delay`, and clocks differ by no more than that.
