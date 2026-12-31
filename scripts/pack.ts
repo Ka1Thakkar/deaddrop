@@ -37,10 +37,25 @@ const built = (path: string, extension: string) => path.replace(/^\.\/src\//, ".
 const mapValues = <T>(record: Record<string, string>, change: (value: string) => T) =>
   Object.fromEntries(Object.entries(record).map(([key, value]) => [key, change(value)]));
 
+/** Every module that a built file imports or refers to, in any form. */
+export function importsOf(path: string, text: string): string[] {
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest);
+  const found = source.typeReferenceDirectives.map(({ fileName }) => fileName);
+  const visit = (node: ts.Node): void => {
+    const wanted = ts.isImportDeclaration(node) || ts.isExportDeclaration(node) ? node.moduleSpecifier
+      : ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) ? node.argument.literal
+        : ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword ? node.arguments[0] : undefined;
+    if (wanted && ts.isStringLiteralLike(wanted)) found.push(wanted.text);
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
 /** In the repo every package finds every other, so one that is not declared shows only after an install. */
 function checkImports(target: string, { name, dependencies, peerDependencies }: Manifest): void {
   for (const file of readdirSync(join(target, "dist"), { recursive: true, encoding: "utf8" }).filter((path) => /\.(js|ts)$/.test(path))) {
-    for (const { fileName: wanted } of ts.preProcessFile(readFileSync(join(target, "dist", file), "utf8")).importedFiles) {
+    for (const wanted of importsOf(file, readFileSync(join(target, "dist", file), "utf8"))) {
       if (wanted.startsWith(".")) continue;
       const needed = wanted.split("/").slice(0, wanted.startsWith("@") ? 2 : 1).join("/");
       if (!needed.startsWith("node:") && !(needed in { ...dependencies, ...peerDependencies })) throw new Error(`${name} imports ${needed} in ${file}, but does not depend on it`);
