@@ -1,7 +1,7 @@
-import { ByobError, type BlobStore } from "@byob-sync/core";
+import { DeaddropError, type BlobStore } from "@deaddrop/core";
 
 export interface WebdavStoreOptions {
-  /** The folder to keep data in, such as `https://cloud.example.com/remote.php/dav/files/alice/byob/`. */
+  /** The folder to keep data in, such as `https://cloud.example.com/remote.php/dav/files/alice/deaddrop/`. */
   readonly url: string;
   /** Basic auth. Use an app password where the server offers one. */
   readonly username?: string;
@@ -25,7 +25,7 @@ const PROPFIND_BODY = `<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d
 export function webdavStore(options: WebdavStoreOptions): BlobStore {
   const base = new URL(options.url.endsWith("/") ? options.url : `${options.url}/`);
   if (base.username || base.password) {
-    throw new ByobError("BYOB_TARGET", "Pass WebDAV credentials as username and password, not in the URL");
+    throw new DeaddropError("DEADDROP_TARGET", "Pass WebDAV credentials as username and password, not in the URL");
   }
   const basePath = decodePath(base.pathname);
   const doFetch = options.fetch ?? ((input, init) => fetch(input, init));
@@ -45,7 +45,7 @@ export function webdavStore(options: WebdavStoreOptions): BlobStore {
         ...(init.body !== undefined ? { body: init.body } : {}),
       });
     } catch (error) {
-      throw new ByobError("BYOB_UNREACHABLE", `WebDAV ${method} failed: ${error instanceof Error ? error.message : String(error)}`);
+      throw new DeaddropError("DEADDROP_UNREACHABLE", `WebDAV ${method} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -54,17 +54,17 @@ export function webdavStore(options: WebdavStoreOptions): BlobStore {
     try {
       return await body;
     } catch (error) {
-      throw new ByobError("BYOB_UNREACHABLE", `WebDAV ${method} was cut off: ${error instanceof Error ? error.message : String(error)}`);
+      throw new DeaddropError("DEADDROP_UNREACHABLE", `WebDAV ${method} was cut off: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
   async function fail(method: string, response: Response): Promise<never> {
     await response.body?.cancel();
     const message = `WebDAV ${method} answered ${response.status}`;
-    if (response.status === 401 || response.status === 403) throw new ByobError("BYOB_AUTH", message);
+    if (response.status === 401 || response.status === 403) throw new DeaddropError("DEADDROP_AUTH", message);
     // 423: another client holds a lock on the file, for now.
-    if (response.status === 423 || response.status === 429 || response.status >= 500) throw new ByobError("BYOB_UNREACHABLE", message);
-    throw new ByobError("BYOB_STORAGE", message);
+    if (response.status === 423 || response.status === 429 || response.status >= 500) throw new DeaddropError("DEADDROP_UNREACHABLE", message);
+    throw new DeaddropError("DEADDROP_STORAGE", message);
   }
 
   /**
@@ -135,7 +135,7 @@ export function webdavStore(options: WebdavStoreOptions): BlobStore {
         // The server names the folder differently, say in another letter case. Reading that
         // as an empty folder would hide every other device's files.
         if (entries.length > 0 && outside === entries.length) {
-          throw new ByobError("BYOB_STORAGE", "WebDAV PROPFIND listed only paths outside the configured folder; check the URL's spelling and letter case");
+          throw new DeaddropError("DEADDROP_STORAGE", "WebDAV PROPFIND listed only paths outside the configured folder; check the URL's spelling and letter case");
         }
       };
       // Walk level by level, a few folders at a time.
@@ -157,7 +157,7 @@ export function webdavStore(options: WebdavStoreOptions): BlobStore {
  * The hrefs of a PROPFIND multistatus answer, and which are folders. A
  * minimal reader for exactly this answer: it accepts any namespace prefix
  * (`d:`, `D:`, none) without resolving it, which holds for every server
- * byob-sync targets, since they all put these elements in `DAV:`.
+ * deaddrop targets, since they all put these elements in `DAV:`.
  */
 export function parseMultistatus(xml: string): { href: string; collection: boolean }[] {
   const tag = (name: string) => `<(?:[A-Za-z_][\\w.-]*:)?${name}\\b[^>]*`;

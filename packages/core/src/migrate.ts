@@ -1,7 +1,7 @@
 /** Moving a dataset to other storage: its files keep their names, so devices carry on where they were. */
 
 import { compareBytes } from "./cbor.ts";
-import { ByobError } from "./errors.ts";
+import { DeaddropError } from "./errors.ts";
 import { forEachLimit, parseKey } from "./files.ts";
 import { datasetMarkerKey, datasetRoot, parseDatasetMarker, parseKeyFile } from "./keys.ts";
 import type { BlobStore } from "./ports.ts";
@@ -63,8 +63,8 @@ const MAX_PASSES = 5;
  * storage keeps its own key files.
  *
  * Copying again, also after a failure, only adds what is missing. Refuses with
- * `BYOB_DATASET_EXISTS` when the new storage holds an unrelated dataset of the
- * same name, or `BYOB_KEY_MISMATCH` when only its key files show that.
+ * `DEADDROP_DATASET_EXISTS` when the new storage holds an unrelated dataset of the
+ * same name, or `DEADDROP_KEY_MISMATCH` when only its key files show that.
  */
 export async function copyDataset(options: CopyDatasetOptions): Promise<CopyReport> {
   const { from, to, dataset } = options;
@@ -81,7 +81,7 @@ export async function copyDataset(options: CopyDatasetOptions): Promise<CopyRepo
     return bytes && isMarker(bytes, dataset) ? bytes : undefined;
   };
   let marker = await readMarker(from);
-  if (first.length === 0 && !marker && !(await from.get(markerKey))) throw new ByobError("BYOB_DATASET", `There is no dataset ${dataset} in the old storage`);
+  if (first.length === 0 && !marker && !(await from.get(markerKey))) throw new DeaddropError("DEADDROP_DATASET", `There is no dataset ${dataset} in the old storage`);
 
   const existing = new Set((await to.list(root)).filter(belongs));
   await refuseUnrelated();
@@ -133,12 +133,12 @@ export async function copyDataset(options: CopyDatasetOptions): Promise<CopyRepo
     const theirMarker = await readMarker(to);
     const theirs = theirMarker && parseDatasetMarker(theirMarker, dataset);
     if (info && theirs && info.encrypted !== theirs.encrypted) {
-      throw new ByobError("BYOB_ENCRYPTION_MISMATCH", `The new storage already has a dataset ${dataset}, and only one of the two is encrypted`);
+      throw new DeaddropError("DEADDROP_ENCRYPTION_MISMATCH", `The new storage already has a dataset ${dataset}, and only one of the two is encrypted`);
     }
     const sites = new Set(first.map(siteOf));
     const theirSites = [...existing].map(siteOf).filter((site) => site !== undefined);
     if (theirSites.length > 0 && !theirSites.some((site) => sites.has(site))) {
-      throw new ByobError("BYOB_DATASET_EXISTS", `The new storage already has another dataset named ${dataset}`);
+      throw new DeaddropError("DEADDROP_DATASET_EXISTS", `The new storage already has another dataset named ${dataset}`);
     }
     // A device that wrote to both storages, or a key in both, shows that they are one dataset.
     if (theirSites.length > 0) return;
@@ -151,7 +151,7 @@ export async function copyDataset(options: CopyDatasetOptions): Promise<CopyRepo
       if (isSameKey(keyId, theirs, ours)) return;
       conflict = key;
     }
-    if (conflict) throw new ByobError("BYOB_KEY_MISMATCH", `The new storage holds a different key in ${conflict}`);
+    if (conflict) throw new DeaddropError("DEADDROP_KEY_MISMATCH", `The new storage holds a different key in ${conflict}`);
   }
 
   async function copy(key: string): Promise<void> {
@@ -206,8 +206,8 @@ export async function copyDataset(options: CopyDatasetOptions): Promise<CopyRepo
       decodeSegment(bytes, { dataset, site, name });
       return true;
     } catch (error) {
-      if (!(error instanceof ByobError) || error.code === "BYOB_FORMAT_TOO_NEW") throw error;
-      return error.code === "BYOB_KEY_REQUIRED";
+      if (!(error instanceof DeaddropError) || error.code === "DEADDROP_FORMAT_TOO_NEW") throw error;
+      return error.code === "DEADDROP_KEY_REQUIRED";
     }
   }
 }
@@ -221,7 +221,7 @@ function isMarker(bytes: Uint8Array, dataset: string): boolean {
     parseDatasetMarker(bytes, dataset);
     return true;
   } catch (error) {
-    if (!(error instanceof ByobError) || error.code === "BYOB_FORMAT_TOO_NEW") throw error;
+    if (!(error instanceof DeaddropError) || error.code === "DEADDROP_FORMAT_TOO_NEW") throw error;
     return false;
   }
 }
@@ -231,7 +231,7 @@ function isKeyFile(keyId: string, bytes: Uint8Array): boolean {
     parseKeyFile(bytes, keyId);
     return true;
   } catch (error) {
-    if (!(error instanceof ByobError)) throw error;
+    if (!(error instanceof DeaddropError)) throw error;
     return false;
   }
 }
@@ -243,8 +243,8 @@ function isSameKey(keyId: string, a: Uint8Array, b: Uint8Array): boolean {
 
 /** The datasets that have files in `store`. */
 export async function listDatasets(store: BlobStore): Promise<string[]> {
-  const names = (await store.list("byob/v1/")).map((key) => {
-    const name = /^byob\/v1\/([A-Za-z0-9_-]{1,64})\//.exec(key)?.[1];
+  const names = (await store.list("deaddrop/v1/")).map((key) => {
+    const name = /^deaddrop\/v1\/([A-Za-z0-9_-]{1,64})\//.exec(key)?.[1];
     if (name === undefined) return undefined;
     const root = `${datasetRoot(name)}/`;
     // A folder left behind may still hold other files.

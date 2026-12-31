@@ -1,7 +1,7 @@
 /** Deletions are forgotten once no device can bring them back, and a device that could is made to start again. */
 
 import { describe, expect, it } from "vitest";
-import { copyDataset, counter, custom, enableForgetting, encodeSegment, lww, type BlobStore, type Schema, type SyncOptions, type TestHooks } from "@byob-sync/core";
+import { copyDataset, counter, custom, enableForgetting, encodeSegment, lww, type BlobStore, type Schema, type SyncOptions, type TestHooks } from "@deaddrop/core";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const SCHEMA: Schema = {
@@ -51,8 +51,8 @@ async function pair() {
   return { store, a, b };
 }
 
-const cellsOf = (device: Device, pk: string) => Number(device.rows(`SELECT count(*) FROM byob_cells WHERE pk = '${pk}'`)[0]![0]);
-const siteOf = (device: Device) => String(device.rows("SELECT site_id FROM byob_site")[0]![0]);
+const cellsOf = (device: Device, pk: string) => Number(device.rows(`SELECT count(*) FROM deaddrop_cells WHERE pk = '${pk}'`)[0]![0]);
+const siteOf = (device: Device) => String(device.rows("SELECT site_id FROM deaddrop_site")[0]![0]);
 const inStorage = (store: Store, text: string) => [...store.files.values()].some((bytes) => Buffer.from(bytes).includes(text));
 
 describe("forgetting deletions", () => {
@@ -142,7 +142,7 @@ describe("forgetting deletions", () => {
       const { a, dead } = await deadWriter({ refuseNothing });
       await live(1, WAIT + 40, a);
       expect(cellsOf(a, "gone")).toBe(0);
-      a.database.exec(`DELETE FROM byob_applied WHERE key LIKE '%${dead}%'`);
+      a.database.exec(`DELETE FROM deaddrop_applied WHERE key LIKE '%${dead}%'`);
       await settle(a);
       expect(a.rows("SELECT id FROM folders")).toEqual(refuseNothing ? [["gone"]] : []);
     });
@@ -193,7 +193,7 @@ describe("forgetting deletions", () => {
     b.at(2, "DELETE FROM notes");
     await live(2, WAIT - 10, a, b);
     await live(WAIT + 10, WAIT + 50, b);
-    const key = "byob/v1/policies/dataset.cbor";
+    const key = "deaddrop/v1/policies/dataset.cbor";
     const setting = store.files.get(key)!;
     store.files.delete(key);
     const c = await open(store, WAIT + 55);
@@ -251,7 +251,7 @@ describe("forgetting deletions", () => {
     const sealed = encodeSegment({ dataset: "policies", site, seq: 1, cells: [] }, { keyring: { current: "k", keys: { k: new Uint8Array(32) } }, random: { bytes: (length) => new Uint8Array(length) } });
     const damaged = encodeSegment({ dataset: "policies", site, seq: 2, cells: [] });
     damaged.bytes[5] = 9;
-    for (const { name, bytes } of [sealed, damaged]) store.files.set(`byob/v1/policies/sites/${site}/seg/${name}`, bytes);
+    for (const { name, bytes } of [sealed, damaged]) store.files.set(`deaddrop/v1/policies/sites/${site}/seg/${name}`, bytes);
     for (let now = 1; now < 3 * EXPIRE; now += 9) {
       a.at(now);
       reader.at(now);
@@ -270,9 +270,9 @@ describe("forgetting deletions", () => {
     await settle(a, b);
     a.at(5);
     expect(await a.engine.resolveConflict((await a.engine.conflicts())[0]!)).toBe(true);
-    a.database.exec("DROP TRIGGER byob_settled_insert; DROP TRIGGER byob_settled_update; DROP TABLE byob_settled");
+    a.database.exec("DROP TRIGGER deaddrop_settled_insert; DROP TRIGGER deaddrop_settled_update; DROP TABLE deaddrop_settled");
     await a.upgrade(SCHEMA);
-    expect(a.rows("SELECT pk, at FROM byob_settled")).toEqual([["n", ms(5)]]);
+    expect(a.rows("SELECT pk, at FROM deaddrop_settled")).toEqual([["n", ms(5)]]);
   });
 
   it("a device that was away too long starts again, and keeps what it never sent for review", async () => {
@@ -336,10 +336,10 @@ describe("forgetting deletions", () => {
       expect(b.rows("SELECT name FROM folders")).toEqual([["Folder"]]);
     };
     for (const key of [...store.files.keys()]) if (key.includes("/sites/")) store.files.delete(key);
-    await expect(b.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    await expect(b.engine.sync()).rejects.toMatchObject({ code: "DEADDROP_NOT_READY" });
     intact();
     for (const [key, bytes] of files) store.files.set(key, key.includes("/sites/") ? bytes.slice(0, 40) : bytes);
-    await expect(b.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    await expect(b.engine.sync()).rejects.toMatchObject({ code: "DEADDROP_NOT_READY" });
     intact();
     expect([...store.files.keys()].sort()).toEqual([...files.keys()].sort());
     for (const [key, bytes] of files) store.files.set(key, bytes);
@@ -382,7 +382,7 @@ describe("forgetting deletions", () => {
   it("stays on when storage loses the setting, and cannot be changed", async () => {
     const { store, a, b } = await pair();
     await settle(a, b);
-    const key = "byob/v1/policies/dataset.cbor";
+    const key = "deaddrop/v1/policies/dataset.cbor";
     const setting = store.files.get(key)!;
     const fresh = memoryStore();
     await settle(await open(fresh));
@@ -396,7 +396,7 @@ describe("forgetting deletions", () => {
     expect(again).toEqual({ expireAfterMs: EXPIRE * 1000, delayMs: DELAY * 1000, since: ms(0) });
   });
 
-  const MARKER = "byob/v1/policies/dataset.cbor";
+  const MARKER = "deaddrop/v1/policies/dataset.cbor";
 
   for (const damage of ["is gone", "reads partly"] as const) {
     it(`a new device with rows of its own waits while dataset.cbor ${damage}, and then loses nothing`, async () => {
@@ -408,8 +408,8 @@ describe("forgetting deletions", () => {
       if (damage === "is gone") store.files.delete(MARKER);
       else store.files.set(MARKER, marker.slice(0, 10));
       c.at(WAIT + 50);
-      await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
-      await expect(c.engine.flush()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+      await expect(c.engine.sync()).rejects.toMatchObject({ code: "DEADDROP_NOT_READY" });
+      await expect(c.engine.flush()).rejects.toMatchObject({ code: "DEADDROP_NOT_READY" });
       store.files.set(MARKER, marker);
       expect((await c.engine.sync()).pull.restarted).toBeUndefined();
       await live(WAIT + 60, WAIT + 100, a, b, c);
@@ -424,16 +424,16 @@ describe("forgetting deletions", () => {
     const c = await open(store);
     c.at(1, "INSERT INTO notes (id, title) VALUES ('diary', 'old')");
     store.files.delete(MARKER);
-    await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    await expect(c.engine.sync()).rejects.toMatchObject({ code: "DEADDROP_NOT_READY" });
     // It is back, but the sync does not get further than that.
     store.files.set(MARKER, marker.slice(0, 10));
-    await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    await expect(c.engine.sync()).rejects.toMatchObject({ code: "DEADDROP_NOT_READY" });
     store.files.delete(MARKER);
     c.at(8 * 86_400);
-    await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    await expect(c.engine.sync()).rejects.toMatchObject({ code: "DEADDROP_NOT_READY" });
     // Or it was back while the device did not look.
     c.at(40 * 86_400);
-    await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    await expect(c.engine.sync()).rejects.toMatchObject({ code: "DEADDROP_NOT_READY" });
   });
 
   it("does not wait forever for it either if it syncs only once a month", async () => {
@@ -443,7 +443,7 @@ describe("forgetting deletions", () => {
     c.at(1, "INSERT INTO notes (id, title) VALUES ('diary', 'old')");
     for (const day of [1, 31]) {
       c.at(day * 86_400);
-      await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+      await expect(c.engine.sync()).rejects.toMatchObject({ code: "DEADDROP_NOT_READY" });
     }
     c.at(61 * 86_400);
     await settle(c);
@@ -455,7 +455,7 @@ describe("forgetting deletions", () => {
     store.files.delete(MARKER);
     const c = await open(store);
     c.at(1, "INSERT INTO notes (id, title) VALUES ('diary', 'old')");
-    await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    await expect(c.engine.sync()).rejects.toMatchObject({ code: "DEADDROP_NOT_READY" });
     c.at(8 * 86_400);
     await settle(c);
     expect(c.rows("SELECT id FROM notes UNION SELECT id FROM folders ORDER BY 1")).toEqual([["diary"], ["f"]]);
@@ -471,13 +471,13 @@ describe("forgetting deletions", () => {
     a.at(1, "DELETE FROM notes");
     const late = 8 * 86_400;
     // Only a goes on, without a pause it would notice.
-    a.database.exec(`UPDATE byob_life SET synced_at = ${ms(late - 20)}`);
+    a.database.exec(`UPDATE deaddrop_life SET synced_at = ${ms(late - 20)}`);
     await live(late, late + 2 * WAIT, a);
     expect(cellsOf(a, "gone")).toBe(0);
     const marker = store.files.get(MARKER)!;
     store.files.delete(MARKER);
     b.at(late + 2 * WAIT);
-    await expect(b.engine.pull()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    await expect(b.engine.pull()).rejects.toMatchObject({ code: "DEADDROP_NOT_READY" });
     store.files.set(MARKER, marker);
     expect((await b.engine.sync()).pull.restarted).toEqual({ unsent: 0 });
     expect(b.rows("SELECT id FROM notes")).toEqual([]);
@@ -597,10 +597,10 @@ describe("forgetting deletions", () => {
     for (const now of [WAIT + 60, WAIT + 80, WAIT + 100]) { a.at(now, `INSERT INTO folders VALUES ('n${now}', 'New')`); await settle(a); }
     for (const [key, bytes] of store.files) if (key.endsWith(".snap")) store.files.set(key, bytes.slice(0, 50));
     const c = await open(store, WAIT + 101);
-    await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    await expect(c.engine.sync()).rejects.toMatchObject({ code: "DEADDROP_NOT_READY" });
     // Longer than storage takes to show a file: another device may still be about to replace it.
     c.at(WAIT + 101 + DELAY + 2);
-    await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    await expect(c.engine.sync()).rejects.toMatchObject({ code: "DEADDROP_NOT_READY" });
     await live(WAIT + 120, WAIT + 120, a);
     const written = store.files.size;
     c.at(WAIT + 120);
@@ -650,7 +650,7 @@ describe("forgetting deletions", () => {
   it("does not send a counter's unsent part for a row that never had a count", async () => {
     const store = memoryStore();
     const [a, b] = [await open(store), await open(store)];
-    a.database.exec("UPDATE byob_site SET capture = 0; INSERT INTO notes (id, title) VALUES ('old', 'x'); UPDATE byob_site SET capture = 1");
+    a.database.exec("UPDATE deaddrop_site SET capture = 0; INSERT INTO notes (id, title) VALUES ('old', 'x'); UPDATE deaddrop_site SET capture = 1");
     await a.upgrade(SCHEMA);
     await settle(a, b);
     await enable(store);

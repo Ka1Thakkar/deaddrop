@@ -6,7 +6,7 @@ row back. These records are kept forever, unless you let the dataset forget
 them:
 
 ```ts
-import { enableForgetting } from "@byob-sync/core";
+import { enableForgetting } from "@deaddrop/core";
 
 await enableForgetting({ store, dataset: "notes", clock: { now: () => Date.now() } });
 ```
@@ -24,7 +24,7 @@ A deletion is forgotten after `2 × (expireAfterMs + delayMs) + delayMs`: about
 ## Before you turn it on
 
 1. Update the app on every device, and restart it. Older versions refuse to write
-   to the dataset from then on (`BYOB_FORMAT_TOO_NEW`), but one that is already
+   to the dataset from then on (`DEADDROP_FORMAT_TOO_NEW`), but one that is already
    running notices only when it opens its database again.
 2. Let every device sync once with the new version. One that has not starts
    again, as if it had been away too long.
@@ -49,7 +49,7 @@ Changes it had not sent are **not** sent. They are kept for the user:
   `engine.resolveConflict(conflict)`. Only this device lists them.
 
 If storage is empty, or a file in it cannot be read yet, the sync fails with
-`BYOB_NOT_READY` and changes nothing. Try again later. The device reads the whole
+`DEADDROP_NOT_READY` and changes nothing. Try again later. The device reads the whole
 dataset into memory to start again.
 
 ## What is kept
@@ -76,18 +76,18 @@ register forgets nothing until it is updated.
 - A file that a device cannot read, because it lacks the key or a newer version of
   the app wrote it, keeps its syncs from being complete. `pull()` counts such
   files in `unreadable`, `rejected` and `tooNew`. If that lasts for
-  `expireAfterMs`, the device stops syncing with `BYOB_NOT_READY` until it can
+  `expireAfterMs`, the device stops syncing with `DEADDROP_NOT_READY` until it can
   read them. So do not leave such files in storage, and watch these counts.
 - Do not use the key of a deleted row for a new one while devices run different
   versions of the app: columns that one of them does not register can then differ
   between devices. Random keys avoid this.
 - A row too large for `maxSegmentBytes` is not sent until it is made smaller or the
   limit is raised. If its changes are older than `expireAfterMs + delayMs` by then,
-  they count as made that long ago. If the database was restored from a backup in
+  they count as made that long before the last complete sync. If the database was restored from a backup in
   the meantime, other devices can ignore them.
 - While `dataset.cbor` is missing or incomplete, a device that has data of its own
   and is new, or was away for a week, does not sync: it fails with
-  `BYOB_NOT_READY`. If a device finds the file missing, and again one to three
+  `DEADDROP_NOT_READY`. If a device finds the file missing, and again one to three
   weeks later, it goes on without it. If it does not look for longer than that, it
   waits for one more week. This goes for every dataset, as the file is what says
   whether the dataset forgets deletions. With an `expireAfterMs` under a week, a device that was away

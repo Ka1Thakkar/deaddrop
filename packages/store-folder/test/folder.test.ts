@@ -2,16 +2,16 @@ import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { folderStore } from "@byob-sync/store-folder";
+import { folderStore } from "@deaddrop/store-folder";
 
-const fresh = () => mkdtempSync(join(tmpdir(), "byob-folder-"));
+const fresh = () => mkdtempSync(join(tmpdir(), "deaddrop-folder-"));
 
-// The BlobStore contract itself is checked by @byob-sync/conformance.
+// The BlobStore contract itself is checked by @deaddrop/conformance.
 describe("folderStore", () => {
   it("hides its own temp files", async () => {
     const root = fresh();
     mkdirSync(join(root, "p"), { recursive: true });
-    writeFileSync(join(root, "p", ".byob-tmp-abc"), "partial");
+    writeFileSync(join(root, "p", ".deaddrop-tmp-abc"), "partial");
     writeFileSync(join(root, "p", "real"), "x");
     expect(await folderStore(root).list("p/")).toEqual(["p/real"]);
   });

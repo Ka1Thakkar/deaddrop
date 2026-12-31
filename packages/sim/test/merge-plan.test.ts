@@ -1,12 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { counter, custom, lww, mergeStatements, openSync, type Schema } from "@byob-sync/core";
-import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
-import { Prng } from "@byob-sync/sim";
+import { counter, custom, lww, mergeStatements, openSync, type Schema } from "@deaddrop/core";
+import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
+import { Prng } from "@deaddrop/sim";
 
 const noStore = { put: async () => {}, get: async () => undefined, list: async () => [], delete: async () => {} };
 
-/** Every step of the merge's query plans that reaches byob_cells without a (tbl, pk) lookup. */
+/** Every step of the merge's query plans that reaches deaddrop_cells without a (tbl, pk) lookup. */
 async function tableWideSteps(schema: Schema, ddl: string, fill: string, analyze: boolean): Promise<string[]> {
   const database = new DatabaseSync(":memory:");
   database.exec(ddl);
@@ -17,11 +17,11 @@ async function tableWideSteps(schema: Schema, ddl: string, fill: string, analyze
   for (const statement of mergeStatements(schema)) database.exec(statement);
   const bad: string[] = [];
   for (const statement of mergeStatements(schema)) {
-    if (!statement.includes("byob_cells")) continue;
+    if (!statement.includes("deaddrop_cells")) continue;
     for (const row of database.prepare(`EXPLAIN QUERY PLAN ${statement}`).all()) {
       const step = String(row["detail"]);
-      if (/\b(byob_cells|byob_own|[cekopw])\b USING/.test(step) && !/pk=\?/.test(step)) bad.push(step);
-      if (/^SCAN (byob_cells|byob_own|[cekopw])( |$)/.test(step)) bad.push(step);
+      if (/\b(deaddrop_cells|deaddrop_own|[cekopw])\b USING/.test(step) && !/pk=\?/.test(step)) bad.push(step);
+      if (/^SCAN (deaddrop_cells|deaddrop_own|[cekopw])( |$)/.test(step)) bad.push(step);
     }
   }
   return bad;
@@ -29,7 +29,7 @@ async function tableWideSteps(schema: Schema, ddl: string, fill: string, analyze
 
 describe("merge query plans", () => {
   for (const analyze of [false, true]) {
-    it(`reach byob_cells only by (tbl, pk), so small pulls stay cheap on large tables${analyze ? " (after ANALYZE)" : ""}`, async () => {
+    it(`reach deaddrop_cells only by (tbl, pk), so small pulls stay cheap on large tables${analyze ? " (after ANALYZE)" : ""}`, async () => {
       const fill = `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) INSERT INTO items SELECT 'r' || i, i, i FROM n;`;
       const one = await tableWideSteps({ items: { pk: "id", columns: { a: lww(), b: lww() } } }, "CREATE TABLE items (id TEXT PRIMARY KEY, a, b)", fill, analyze);
       const two = await tableWideSteps(

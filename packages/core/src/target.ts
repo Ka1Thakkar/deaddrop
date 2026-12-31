@@ -1,15 +1,15 @@
-import { ByobError } from "./errors.ts";
+import { DeaddropError } from "./errors.ts";
 
 /**
  * Where a dataset's files live, as a connection URI an app can store or a
  * user can paste:
  *
- *     byob+folder:///Users/me/Dropbox/notes
- *     byob+s3://bucket/optional/prefix?endpoint=https%3A%2F%2F…&region=auto
- *     byob+webdav+https://cloud.example.com/remote.php/dav/files/me/byob/
- *     byob+postgres://db.example.com:5432/database?sslmode=disable
- *     byob+convex://happy-otter-123
- *     byob+convex+https://convex.example.com
+ *     deaddrop+folder:///Users/me/Dropbox/notes
+ *     deaddrop+s3://bucket/optional/prefix?endpoint=https%3A%2F%2F…&region=auto
+ *     deaddrop+webdav+https://cloud.example.com/remote.php/dav/files/me/deaddrop/
+ *     deaddrop+postgres://db.example.com:5432/database?sslmode=disable
+ *     deaddrop+convex://happy-otter-123
+ *     deaddrop+convex+https://convex.example.com
  *
  * Credentials never go in the URI, so it is safe to keep in config files
  * and logs: a URI with a user name, password or secret-looking parameter
@@ -43,14 +43,14 @@ export function parseTarget(uri: string): Target {
   const rest = uri.slice(scheme.length + 1, queryAt === -1 ? undefined : queryAt);
 
   switch (scheme) {
-    case "byob+folder": {
-      if (!rest.startsWith("///") || params.size > 0) throw invalid(uri, "a folder is byob+folder:///absolute/path");
+    case "deaddrop+folder": {
+      if (!rest.startsWith("///") || params.size > 0) throw invalid(uri, "a folder is deaddrop+folder:///absolute/path");
       const path = decodeSegments(rest.slice(2), uri);
       return { kind: "folder", path: /^\/[A-Za-z]:\//.test(path) ? path.slice(1) : path };
     }
-    case "byob+s3": {
+    case "deaddrop+s3": {
       const match = /^\/\/([^/]*)(\/.*)?$/.exec(rest);
-      if (!match) throw invalid(uri, "an S3 target is byob+s3://bucket/prefix");
+      if (!match) throw invalid(uri, "an S3 target is deaddrop+s3://bucket/prefix");
       const bucket = match[1]!;
       if (bucket.includes("@")) throw invalid(uri, "credentials go separately, never in the URI");
       if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket)) throw invalid(uri, "it names no valid bucket");
@@ -65,17 +65,17 @@ export function parseTarget(uri: string): Target {
       if (path.split("/").some((part) => part === "." || part === "..")) throw invalid(uri, "its prefix has a . or .. segment");
       return { kind: "s3", bucket, prefix: path ? `${path}/` : "", region, endpoint };
     }
-    case "byob+webdav+https":
-    case "byob+webdav+http": {
+    case "deaddrop+webdav+https":
+    case "deaddrop+webdav+http": {
       const authority = /^\/\/([^/]+)/.exec(rest)?.[1];
-      if (!authority) throw invalid(uri, "a WebDAV target is byob+webdav+https://host/path/");
+      if (!authority) throw invalid(uri, "a WebDAV target is deaddrop+webdav+https://host/path/");
       if (authority.includes("@")) throw invalid(uri, "credentials go separately, never in the URI");
-      return { kind: "webdav", url: uri.slice("byob+webdav+".length) };
+      return { kind: "webdav", url: uri.slice("deaddrop+webdav+".length) };
     }
-    case "byob+postgres": {
+    case "deaddrop+postgres": {
       if (/^\/\/[^/]*@/.test(rest)) throw invalid(uri, "credentials go separately, never in the URI");
       const match = /^\/\/(?:\[([0-9a-f:.]+)\]|([^/:[\]\s]+))(?::(\d{1,5}))?\/([^/]+)$/i.exec(rest);
-      if (!match) throw invalid(uri, "a Postgres target is byob+postgres://host:port/database");
+      if (!match) throw invalid(uri, "a Postgres target is deaddrop+postgres://host:port/database");
       const port = match[3] === undefined ? DEFAULT_POSTGRES_PORT : Number(match[3]);
       if (port < 1 || port > 65_535) throw invalid(uri, "its port is not valid");
       for (const name of params.keys()) {
@@ -87,22 +87,22 @@ export function parseTarget(uri: string): Target {
       if (!["disable", "require", "verify-ca", "verify-full"].includes(sslmode)) throw invalid(uri, "sslmode must be disable, require, verify-ca or verify-full");
       return { kind: "postgres", host: match[1] ?? match[2]!, port, database: decodeSegments(match[4]!, uri), tls: sslmode !== "disable" };
     }
-    case "byob+convex": {
+    case "deaddrop+convex": {
       const deployment = rest.replace(/^\/\//, "").replace(/\/$/, "");
       if (!rest.startsWith("//") || params.size > 0 || !CONVEX_DEPLOYMENT.test(deployment)) {
-        throw invalid(uri, "a Convex target is byob+convex://deployment-name, or byob+convex+https://host when self-hosted");
+        throw invalid(uri, "a Convex target is deaddrop+convex://deployment-name, or deaddrop+convex+https://host when self-hosted");
       }
       return { kind: "convex", url: `https://${deployment}.convex.cloud` };
     }
-    case "byob+convex+https":
-    case "byob+convex+http": {
+    case "deaddrop+convex+https":
+    case "deaddrop+convex+http": {
       const authority = /^\/\/([^/\s]+)\/?$/.exec(rest)?.[1];
-      if (!authority || params.size > 0) throw invalid(uri, "a self-hosted Convex target is byob+convex+https://host");
+      if (!authority || params.size > 0) throw invalid(uri, "a self-hosted Convex target is deaddrop+convex+https://host");
       if (authority.includes("@")) throw invalid(uri, "credentials go separately, never in the URI");
-      return { kind: "convex", url: `${scheme.slice("byob+convex+".length)}://${authority}` };
+      return { kind: "convex", url: `${scheme.slice("deaddrop+convex+".length)}://${authority}` };
     }
     default:
-      throw invalid(uri, "its scheme is not byob+folder, byob+s3, byob+webdav+http(s), byob+postgres or byob+convex");
+      throw invalid(uri, "its scheme is not deaddrop+folder, deaddrop+s3, deaddrop+webdav+http(s), deaddrop+postgres or deaddrop+convex");
   }
 }
 
@@ -110,7 +110,7 @@ export function formatTarget(target: Target): string {
   switch (target.kind) {
     case "folder": {
       const path = target.path.startsWith("/") ? target.path : `/${target.path}`;
-      return `byob+folder://${encodeSegments(path)}`;
+      return `deaddrop+folder://${encodeSegments(path)}`;
     }
     case "s3": {
       const params: string[] = [];
@@ -118,18 +118,18 @@ export function formatTarget(target: Target): string {
       if (target.region !== DEFAULT_REGION) params.push(`region=${encodeURIComponent(target.region)}`);
       const prefix = target.prefix.replace(/\/+$/, "");
       const query = params.length > 0 ? `?${params.join("&")}` : "";
-      return `byob+s3://${target.bucket}${prefix ? `/${encodeSegments(prefix)}` : ""}${query}`;
+      return `deaddrop+s3://${target.bucket}${prefix ? `/${encodeSegments(prefix)}` : ""}${query}`;
     }
     case "webdav":
-      return `byob+webdav+${target.url}`;
+      return `deaddrop+webdav+${target.url}`;
     case "postgres": {
       const host = target.host.includes(":") ? `[${target.host}]` : target.host;
       const port = target.port === DEFAULT_POSTGRES_PORT ? "" : `:${target.port}`;
-      return `byob+postgres://${host}${port}/${encodeURIComponent(target.database)}${target.tls ? "" : "?sslmode=disable"}`;
+      return `deaddrop+postgres://${host}${port}/${encodeURIComponent(target.database)}${target.tls ? "" : "?sslmode=disable"}`;
     }
     case "convex": {
       const deployment = /^https:\/\/(.+)\.convex\.cloud$/.exec(target.url)?.[1];
-      return deployment !== undefined && CONVEX_DEPLOYMENT.test(deployment) ? `byob+convex://${deployment}` : `byob+convex+${target.url}`;
+      return deployment !== undefined && CONVEX_DEPLOYMENT.test(deployment) ? `deaddrop+convex://${deployment}` : `deaddrop+convex+${target.url}`;
     }
   }
 }
@@ -165,8 +165,8 @@ function encodeSegments(path: string): string {
   return path.split("/").map((part) => encodeURIComponent(part)).join("/");
 }
 
-function invalid(uri: string, reason: string): ByobError {
+function invalid(uri: string, reason: string): DeaddropError {
   // Never echo the URI itself: it may hold the very credentials being refused.
   const scheme = /^[a-z][a-z0-9+.-]*:/i.exec(uri)?.[0] ?? "";
-  return new ByobError("BYOB_TARGET", `Connection URI ${scheme ? `(${scheme}) ` : ""}is not usable: ${reason}`);
+  return new DeaddropError("DEADDROP_TARGET", `Connection URI ${scheme ? `(${scheme}) ` : ""}is not usable: ${reason}`);
 }

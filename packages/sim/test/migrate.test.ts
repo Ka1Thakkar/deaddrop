@@ -1,8 +1,8 @@
 /** Moving a dataset to other storage with `copyDataset`. */
 
 import { describe, expect, it } from "vitest";
-import { changePassphrase, copyDataset, counter, createDataset, listDatasets, lww, rotateKey, unlockWithPassphrase, type BlobStore, type Schema, type SyncOptions } from "@byob-sync/core";
-import { Prng } from "@byob-sync/sim";
+import { changePassphrase, copyDataset, counter, createDataset, listDatasets, lww, rotateKey, unlockWithPassphrase, type BlobStore, type Schema, type SyncOptions } from "@deaddrop/core";
+import { Prng } from "@deaddrop/sim";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const SCHEMA: Schema = { notes: { pk: "id", columns: { body: lww({ preserve: true }), opened: counter() } } };
@@ -63,7 +63,7 @@ describe("copyDataset", () => {
     expect(await copyDataset({ from, to, dataset })).toMatchObject({ copied: 0, copiedBytes: 0, alreadyThere: 12 });
   });
 
-  it("leaves out damaged files and names them, and ignores files that are not byob-sync's", async () => {
+  it("leaves out damaged files and names them, and ignores files that are not deaddrop's", async () => {
     const [from, to] = [memoryStore(), memoryStore()];
     const a = await openDevice(from, SCHEMA, DDL);
     for (const id of ["one", "two"]) {
@@ -73,11 +73,11 @@ describe("copyDataset", () => {
     const [first, second] = [...from.files.keys()].filter((key) => key.endsWith(".seg"));
     from.files.set(first!, from.files.get(first!)!.slice(0, -1));
     from.files.set(second!.replace(".seg", " (conflicted copy).seg"), new Uint8Array([1]));
-    from.files.set(`byob/v1/${dataset}/.DS_Store`, new Uint8Array([1]));
+    from.files.set(`deaddrop/v1/${dataset}/.DS_Store`, new Uint8Array([1]));
     const listedOnly = second!.replace(/\d{12}/, "000000000099");
     const lagging: BlobStore = { ...from, async list(prefix) { return [...await from.list(prefix), listedOnly]; } };
     expect(await copyDataset({ from: lagging, to, dataset })).toMatchObject({ copied: 1, damaged: [first, listedOnly].sort() });
-    expect([...to.files.keys()].sort()).toEqual([`byob/v1/${dataset}/dataset.cbor`, second].sort());
+    expect([...to.files.keys()].sort()).toEqual([`deaddrop/v1/${dataset}/dataset.cbor`, second].sort());
   });
 
   it("names files the new storage does not show yet", async () => {
@@ -99,12 +99,12 @@ describe("copyDataset", () => {
       await device.engine.sync();
     }
     const before = new Map(to.files);
-    await expect(copyDataset({ from, to, dataset })).rejects.toMatchObject({ code: "BYOB_DATASET_EXISTS" });
+    await expect(copyDataset({ from, to, dataset })).rejects.toMatchObject({ code: "DEADDROP_DATASET_EXISTS" });
     expect(to.files).toEqual(before);
-    await expect(copyDataset({ from, to, dataset: "other" })).rejects.toMatchObject({ code: "BYOB_DATASET" });
+    await expect(copyDataset({ from, to, dataset: "other" })).rejects.toMatchObject({ code: "DEADDROP_DATASET" });
     const encrypted = memoryStore();
     await createDataset({ store: encrypted, dataset, random: new Prng(1), passphrase: "secret", kdf });
-    await expect(copyDataset({ from, to: encrypted, dataset })).rejects.toMatchObject({ code: "BYOB_ENCRYPTION_MISMATCH" });
+    await expect(copyDataset({ from, to: encrypted, dataset })).rejects.toMatchObject({ code: "DEADDROP_ENCRYPTION_MISMATCH" });
   });
 
   it("copies an encrypted dataset without its key, and keeps a passphrase changed since", async () => {
@@ -122,7 +122,7 @@ describe("copyDataset", () => {
 
     const other = memoryStore();
     await createDataset({ store: other, dataset, random: new Prng(4), passphrase: "old", kdf });
-    await expect(copyDataset({ from, to: other, dataset })).rejects.toMatchObject({ code: "BYOB_KEY_MISMATCH" });
+    await expect(copyDataset({ from, to: other, dataset })).rejects.toMatchObject({ code: "DEADDROP_KEY_MISMATCH" });
   });
 
   it("never replaces the new storage's key files, and reports the ones that differ", async () => {
@@ -132,7 +132,7 @@ describe("copyDataset", () => {
     a.at(1, "INSERT INTO notes VALUES ('n', 'first', 0)");
     await a.engine.sync();
     await copyDataset({ from, to, dataset });
-    const key = (id: string) => `byob/v1/${dataset}/keys/${id}.cbor`;
+    const key = (id: string) => `deaddrop/v1/${dataset}/keys/${id}.cbor`;
 
     // Changed in the new storage, whose listing does not show the file yet.
     await changePassphrase({ store: to, dataset, random: new Prng(6), keyring: keyring!, newPassphrase: "new", kdf });
@@ -167,7 +167,7 @@ describe("copyDataset", () => {
     const a = await openDevice(from, SCHEMA, DDL);
     a.at(1, "INSERT INTO notes VALUES ('n', 'text', 0)");
     await a.engine.sync();
-    const marker = `byob/v1/${dataset}/dataset.cbor`;
+    const marker = `deaddrop/v1/${dataset}/dataset.cbor`;
     const whole = from.files.get(marker)!;
     from.files.set(marker, whole.slice(0, 10));
     expect((await copyDataset({ from, to, dataset })).damaged).toEqual([marker]);
@@ -185,7 +185,7 @@ describe("copyDataset", () => {
     await a.engine.sync();
     const failing: BlobStore = { ...to, async put(key, bytes) { if (key.endsWith("dataset.cbor")) throw new Error("offline"); await to.put(key, bytes); } };
     await expect(copyDataset({ from, to: failing, dataset })).rejects.toThrow("offline");
-    await expect(createDataset({ store: to, dataset, random: new Prng(10), passphrase: "mine", kdf })).rejects.toMatchObject({ code: "BYOB_DATASET_EXISTS" });
+    await expect(createDataset({ store: to, dataset, random: new Prng(10), passphrase: "mine", kdf })).rejects.toMatchObject({ code: "DEADDROP_DATASET_EXISTS" });
     expect(await copyDataset({ from, to, dataset })).toMatchObject({ damaged: [], keyConflicts: [] });
     expect(to.files).toEqual(from.files);
   });
@@ -195,7 +195,7 @@ describe("copyDataset", () => {
     const a = await openDevice(from, SCHEMA, DDL);
     a.at(1, "INSERT INTO notes VALUES ('n', 'text', 0)");
     await a.engine.sync();
-    const marker = `byob/v1/${dataset}/dataset.cbor`;
+    const marker = `deaddrop/v1/${dataset}/dataset.cbor`;
     const syncing: BlobStore = { ...from, async get(key) { return key === marker ? undefined : from.get(key); } };
     expect((await copyDataset({ from: syncing, to, dataset })).damaged).toEqual([marker]);
     expect((await copyDataset({ from, to, dataset })).damaged).toEqual([]);

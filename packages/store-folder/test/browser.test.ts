@@ -3,14 +3,14 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { describeBlobStore } from "@byob-sync/conformance";
-import { lww, openSync, type BlobStore } from "@byob-sync/core";
-import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
-import { folderStore } from "@byob-sync/store-folder";
-import { browserFolderStore, type DirectoryHandle } from "@byob-sync/store-folder/browser";
+import { describeBlobStore } from "@deaddrop/conformance";
+import { lww, openSync, type BlobStore } from "@deaddrop/core";
+import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
+import { folderStore } from "@deaddrop/store-folder";
+import { browserFolderStore, type DirectoryHandle } from "@deaddrop/store-folder/browser";
 import { directoryHandle, type Faults } from "./fake-handles.ts";
 
-const fresh = () => mkdtempSync(join(tmpdir(), "byob-browser-folder-"));
+const fresh = () => mkdtempSync(join(tmpdir(), "deaddrop-browser-folder-"));
 const bytes = new Uint8Array([1, 2, 3]);
 
 describeBlobStore("browser folder", () => {
@@ -30,7 +30,7 @@ describe("browserFolderStore", () => {
     const faults: Faults = { close: "AbortError" };
     const root = fresh();
     const store = browserFolderStore(directoryHandle(root, faults));
-    await expect(store.put("p/a.seg", bytes)).rejects.toMatchObject({ code: "BYOB_UNREACHABLE" });
+    await expect(store.put("p/a.seg", bytes)).rejects.toMatchObject({ code: "DEADDROP_UNREACHABLE" });
     expect(readdirSync(join(root, "p"))).toEqual(["a.seg"]);
     expect(await store.get("p/a.seg")).toBeUndefined();
     await store.put("p/a.seg", bytes);
@@ -42,22 +42,22 @@ describe("browserFolderStore", () => {
     const store = browserFolderStore(directoryHandle(fresh(), faults));
     await store.put("p/a.seg", bytes);
     faults.close = "QuotaExceededError";
-    await expect(store.put("p/a.seg", new Uint8Array([9]))).rejects.toMatchObject({ code: "BYOB_STORAGE" });
+    await expect(store.put("p/a.seg", new Uint8Array([9]))).rejects.toMatchObject({ code: "DEADDROP_STORAGE" });
     expect(await store.get("p/a.seg")).toEqual(bytes);
   });
 
   it("hides files that are still being written, by a browser or by the Node store", async () => {
     const root = fresh();
     mkdirSync(join(root, "p"));
-    for (const name of ["real", "real.crswap", ".byob-tmp-abc"]) writeFileSync(join(root, "p", name), "x");
+    for (const name of ["real", "real.crswap", ".deaddrop-tmp-abc"]) writeFileSync(join(root, "p", name), "x");
     expect(await browserFolderStore(directoryHandle(root)).list("p/")).toEqual(["p/real"]);
     expect(await folderStore(root).list("p/")).toEqual(["p/real"]);
   });
 
-  it("fails with BYOB_AUTH when the user has not granted access", async () => {
+  it("fails with DEADDROP_AUTH when the user has not granted access", async () => {
     const store = browserFolderStore(directoryHandle(fresh(), { every: "NotAllowedError" }));
     for (const call of [store.put("p/a", bytes), store.get("p/a"), store.list("p/"), store.delete("p/a")]) {
-      await expect(call).rejects.toMatchObject({ code: "BYOB_AUTH" });
+      await expect(call).rejects.toMatchObject({ code: "DEADDROP_AUTH" });
     }
   });
 
@@ -67,7 +67,7 @@ describe("browserFolderStore", () => {
     await store.put("p/a", bytes);
     rmSync(root, { recursive: true });
     for (const call of [store.put("p/a", bytes), store.get("p/a"), store.list("p/"), store.delete("p/a")]) {
-      await expect(call).rejects.toMatchObject({ code: "BYOB_UNREACHABLE" });
+      await expect(call).rejects.toMatchObject({ code: "DEADDROP_UNREACHABLE" });
     }
   });
 
@@ -92,7 +92,7 @@ describe("browserFolderStore", () => {
         };
       },
     };
-    await expect(browserFolderStore(vanishing).list("p/")).rejects.toMatchObject({ code: "BYOB_UNREACHABLE" });
+    await expect(browserFolderStore(vanishing).list("p/")).rejects.toMatchObject({ code: "DEADDROP_UNREACHABLE" });
   });
 
   it("syncs a web app and a Node app through one folder", async () => {

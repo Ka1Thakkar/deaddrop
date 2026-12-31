@@ -1,6 +1,6 @@
 import tseslint from "typescript-eslint";
 
-const ambientIo = "byob-sync core must not use ambient I/O; take it through a port.";
+const ambientIo = "deaddrop core must not use ambient I/O; take it through a port.";
 
 export default tseslint.config(
   { ignores: ["node_modules/**", "plans/**", "**/dist/**"] },

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { custom, lww, type Resolver, type Schema } from "@byob-sync/core";
+import { custom, lww, type Resolver, type Schema } from "@deaddrop/core";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const DDL = "CREATE TABLE daily (day TEXT PRIMARY KEY, quote, seen)";
@@ -88,7 +88,7 @@ describe("custom(resolver)", () => {
       b.at(10, "INSERT INTO daily VALUES ('mon', 'y', 0)");
       await a.engine.sync();
       const { pull, flush } = await b.engine.sync();
-      expect(pull.resolverErrors).toMatchObject([{ code: "BYOB_RESOLVER", message: expect.stringMatching(message) }]);
+      expect(pull.resolverErrors).toMatchObject([{ code: "DEADDROP_RESOLVER", message: expect.stringMatching(message) }]);
       expect(flush.cells).toBeGreaterThan(0);
       await settle(a, b);
       for (const device of [a, b]) expect(device.rows("SELECT quote FROM daily")).toEqual([["x"]]);

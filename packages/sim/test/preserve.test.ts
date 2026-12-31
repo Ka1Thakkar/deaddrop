@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { encodeSegment, lww, type Schema, type SqlValue } from "@byob-sync/core";
-import { restoreDatabase, snapshotDatabase } from "@byob-sync/sim";
+import { encodeSegment, lww, type Schema, type SqlValue } from "@deaddrop/core";
+import { restoreDatabase, snapshotDatabase } from "@deaddrop/sim";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const SCHEMA: Schema = { notes: { pk: "id", columns: { title: lww(), body: lww({ preserve: true }) } } };
@@ -272,7 +272,7 @@ describe("lww({ preserve: true })", () => {
         { table: "notes", pk: "n", column: "body", hlc, site, value: "forged" },
         { table: "notes", pk: "n", column: "body^", hlc, site, value: run },
       ] });
-      store.files.set(`byob/v1/policies/sites/${site}/seg/${file.name}`, file.bytes);
+      store.files.set(`deaddrop/v1/policies/sites/${site}/seg/${file.name}`, file.bytes);
     }));
     a.at(5, "UPDATE notes SET body = 'later'");
     await a.engine.flush();

@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import {
-  ByobError, changePassphrase, checkKeyring, createDataset, decodeCbor, encodeCbor, formatRecoveryCode, inspectDataset,
+  DeaddropError, changePassphrase, checkKeyring, createDataset, decodeCbor, encodeCbor, formatRecoveryCode, inspectDataset,
   parseRecoveryCode, rotateKey, toHex, unlockWithPassphrase, unlockWithRecoveryCode, type BlobStore, type Random,
-} from "@byob-sync/core";
+} from "@deaddrop/core";
 
 const kdf = { m: 8, t: 1, p: 1 };
 
@@ -22,7 +22,7 @@ function seeded(seed: number): Random {
   return { bytes: (length) => Uint8Array.from({ length }, () => (state = (state * 1103515245 + 12345) >>> 0) >>> 24) };
 }
 async function code(promise: Promise<unknown>): Promise<string> {
-  try { await promise; } catch (error) { return error instanceof ByobError ? error.code : `not coded: ${String(error)}`; }
+  try { await promise; } catch (error) { return error instanceof DeaddropError ? error.code : `not coded: ${String(error)}`; }
   return "no error";
 }
 const setup = async () => {
@@ -37,7 +37,7 @@ describe("datasets", () => {
     expect(await inspectDataset(store, "ds")).toBeUndefined();
     expect(await createDataset({ store, dataset: "ds", random: seeded(1) })).toEqual({});
     expect(await inspectDataset(store, "ds")).toEqual({ encrypted: false, keyIds: [] });
-    expect(await code(createDataset({ store, dataset: "ds", random: seeded(2), passphrase: "x", kdf }))).toBe("BYOB_DATASET_EXISTS");
+    expect(await code(createDataset({ store, dataset: "ds", random: seeded(2), passphrase: "x", kdf }))).toBe("DEADDROP_DATASET_EXISTS");
   });
 
   it("creates an encrypted dataset without putting the key in storage", async () => {
@@ -58,15 +58,15 @@ describe("unlocking", () => {
 
   it("refuses a wrong passphrase", async () => {
     const { store } = await setup();
-    expect(await code(unlockWithPassphrase(store, "ds", "wrong"))).toBe("BYOB_UNLOCK");
+    expect(await code(unlockWithPassphrase(store, "ds", "wrong"))).toBe("DEADDROP_UNLOCK");
   });
 
   it("unlocks with the recovery code as a person might type it", async () => {
     const { store, keyring, recoveryCode } = await setup();
     const typed = recoveryCode!.toLowerCase().replace(/-/g, " ").replace(/0/g, "o").replace(/1/g, "l");
     expect(await unlockWithRecoveryCode(store, "ds", typed)).toEqual(keyring);
-    expect(await code(unlockWithRecoveryCode(store, "ds", "0".repeat(32)))).toBe("BYOB_UNLOCK");
-    expect(await code(unlockWithRecoveryCode(store, "ds", "too short"))).toBe("BYOB_UNLOCK");
+    expect(await code(unlockWithRecoveryCode(store, "ds", "0".repeat(32)))).toBe("DEADDROP_UNLOCK");
+    expect(await code(unlockWithRecoveryCode(store, "ds", "too short"))).toBe("DEADDROP_UNLOCK");
   });
 
   it("skips wraps whose cost parameters exceed the limits instead of running them", async () => {
@@ -75,7 +75,7 @@ describe("unlocking", () => {
     const file = decodeCbor(store.files.get(key!)!) as { wraps: Record<string, unknown>[] } & Record<string, unknown>;
     file.wraps = file.wraps.map((wrap) => (wrap["kind"] === "passphrase" ? { ...wrap, m: 1n << 40n } : wrap));
     store.files.set(key!, encodeCbor(file as never));
-    expect(await code(unlockWithPassphrase(store, "ds", "correct horse"))).toBe("BYOB_UNLOCK");
+    expect(await code(unlockWithPassphrase(store, "ds", "correct horse"))).toBe("DEADDROP_UNLOCK");
   });
 });
 
@@ -93,7 +93,7 @@ describe("rotation and passphrase changes", () => {
   it("changes the passphrase and keeps the recovery code working", async () => {
     const { store, keyring, recoveryCode } = await setup();
     await changePassphrase({ store, dataset: "ds", random: seeded(3), keyring, newPassphrase: "new one", kdf });
-    expect(await code(unlockWithPassphrase(store, "ds", "correct horse"))).toBe("BYOB_UNLOCK");
+    expect(await code(unlockWithPassphrase(store, "ds", "correct horse"))).toBe("DEADDROP_UNLOCK");
     expect(await unlockWithPassphrase(store, "ds", "new one")).toEqual(keyring);
     expect(await unlockWithRecoveryCode(store, "ds", recoveryCode!)).toEqual(keyring);
   });

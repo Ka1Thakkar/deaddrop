@@ -1,7 +1,7 @@
 /** What the page and the worker that owns the database say to each other. */
 
-import type { Conflict } from "@byob-sync/core";
-import type { Note, NoteField } from "@byob-sync/example-notes";
+import type { Conflict } from "@deaddrop/core";
+import type { Note, NoteField } from "@deaddrop/example-notes";
 
 export interface View {
   readonly notes: readonly Note[];

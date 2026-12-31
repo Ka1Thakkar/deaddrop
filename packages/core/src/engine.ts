@@ -7,11 +7,11 @@
  * Storage layout:
  *
  * ```text
- * byob/v1/<dataset>/dataset.cbor
- * byob/v1/<dataset>/keys/<keyId>.cbor
- * byob/v1/<dataset>/sites/<siteId>/seg/<seq:012>-<hash16>.seg
- * byob/v1/<dataset>/sites/<siteId>/ckpt/<seq:012>-<hash16>.ckpt
- * byob/v1/<dataset>/sites/<siteId>/snap/<seq:012>-<hash16>.snap
+ * deaddrop/v1/<dataset>/dataset.cbor
+ * deaddrop/v1/<dataset>/keys/<keyId>.cbor
+ * deaddrop/v1/<dataset>/sites/<siteId>/seg/<seq:012>-<hash16>.seg
+ * deaddrop/v1/<dataset>/sites/<siteId>/ckpt/<seq:012>-<hash16>.ckpt
+ * deaddrop/v1/<dataset>/sites/<siteId>/snap/<seq:012>-<hash16>.snap
  * ```
  *
  * Each site writes only under its own `sites/<siteId>/`, never rewrites a
@@ -21,11 +21,11 @@
 
 import { validateKeyring, type Keyring } from "./crypto.ts";
 import { checkKeyring, datasetMarkerBytes, datasetMarkerKey, datasetRoot, parseDatasetMarker, type Forgetting } from "./keys.ts";
-import { ByobError, type ByobErrorCode } from "./errors.ts";
+import { DeaddropError, type DeaddropErrorCode } from "./errors.ts";
 import { forEachLimit, parseKey, type ParsedKey } from "./files.ts";
 import type { BlobStore, Clock, Random, SqlDriver, SqlRow, SqlValue } from "./ports.ts";
 import {
-  BYOB_TABLES_SQL,
+  DEADDROP_TABLES_SQL,
   EXISTS_COLUMN,
   INCOMING_TABLE_SQL,
   NOW_MS_SQL,
@@ -126,11 +126,11 @@ export interface PullResult {
    */
   readonly vanished: number;
   /**
-   * The first error (`BYOB_RESOLVER`) of every `custom` column whose resolver
+   * The first error (`DEADDROP_RESOLVER`) of every `custom` column whose resolver
    * failed in this pull, or in `openSync` before it. Those rows show the newest
    * value. The other values are kept, for a resolver that can handle them.
    */
-  readonly resolverErrors?: readonly ByobError[];
+  readonly resolverErrors?: readonly DeaddropError[];
   /** Set when this database was found to be a restored or cloned copy and took a new site id. */
   readonly newSiteId?: string;
   /**
@@ -151,10 +151,10 @@ interface Counts {
   blocked: number;
 }
 
-const REJECTED_CODES: ReadonlySet<ByobErrorCode> = new Set(["BYOB_PLAINTEXT", "BYOB_KEY_REQUIRED", "BYOB_KEY_UNKNOWN", "BYOB_DECRYPT"]);
+const REJECTED_CODES: ReadonlySet<DeaddropErrorCode> = new Set(["DEADDROP_PLAINTEXT", "DEADDROP_KEY_REQUIRED", "DEADDROP_KEY_UNKNOWN", "DEADDROP_DECRYPT"]);
 
 /** Not written by a device of this dataset, whatever happens next. */
-const FORGED_CODES: ReadonlySet<ByobErrorCode> = new Set(["BYOB_PLAINTEXT", "BYOB_DECRYPT"]);
+const FORGED_CODES: ReadonlySet<DeaddropErrorCode> = new Set(["DEADDROP_PLAINTEXT", "DEADDROP_DECRYPT"]);
 
 export interface FlushResult {
   readonly cells: number;
@@ -183,7 +183,7 @@ const FETCH_CONCURRENCY = 8;
 const DELETE_CONCURRENCY = 8;
 /** Staging for the cells a flush just wrote, so its bookkeeping is two statements, not two per cell. */
 const FLUSHED_TABLE_SQL = `
-CREATE TEMP TABLE IF NOT EXISTS byob_flushed (
+CREATE TEMP TABLE IF NOT EXISTS deaddrop_flushed (
   tbl TEXT NOT NULL,
   pk NOT NULL,
   col TEXT NOT NULL,
@@ -192,7 +192,7 @@ CREATE TEMP TABLE IF NOT EXISTS byob_flushed (
   value,
   PRIMARY KEY (tbl, pk, col)
 );
-DELETE FROM temp.byob_flushed;
+DELETE FROM temp.deaddrop_flushed;
 `;
 const DEFAULT_SNAPSHOT_EVERY = 256;
 const DEFAULT_COMPACT_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
@@ -201,29 +201,29 @@ export function newId(random: Random): string {
   return toHex(random.bytes(16));
 }
 
-/** Register the schema, install byob tables and triggers, and return the engine. */
+/** Register the schema, install deaddrop tables and triggers, and return the engine. */
 export async function openSync(options: SyncOptions): Promise<SyncEngine> {
   validateSchema(options.schema);
   if (options.keyring) validateKeyring(options.keyring);
   if (options.maxSegmentBytes !== undefined && !(options.maxSegmentBytes >= 1024 && options.maxSegmentBytes <= MAX_SEGMENT_BYTES)) {
-    throw new ByobError("BYOB_SCHEMA", `maxSegmentBytes must be between 1024 and ${MAX_SEGMENT_BYTES}`);
+    throw new DeaddropError("DEADDROP_SCHEMA", `maxSegmentBytes must be between 1024 and ${MAX_SEGMENT_BYTES}`);
   }
-  if (!DATASET_ID.test(options.dataset)) throw new ByobError("BYOB_DATASET", "Dataset id is invalid");
+  if (!DATASET_ID.test(options.dataset)) throw new DeaddropError("DEADDROP_DATASET", "Dataset id is invalid");
   const { db, schema } = options;
   let plan: MergePlan | undefined;
-  const resolverErrors = new Map<string, ByobError>();
+  const resolverErrors = new Map<string, DeaddropError>();
   await db.transaction(async () => {
-    const upgraded = (await db.all("SELECT 1 FROM sqlite_master WHERE name = 'byob_cells'")).length > 0
-      && (await db.all("SELECT 1 FROM sqlite_master WHERE name = 'byob_settled'")).length === 0;
-    await db.exec(BYOB_TABLES_SQL);
+    const upgraded = (await db.all("SELECT 1 FROM sqlite_master WHERE name = 'deaddrop_cells'")).length > 0
+      && (await db.all("SELECT 1 FROM sqlite_master WHERE name = 'deaddrop_settled'")).length === 0;
+    await db.exec(DEADDROP_TABLES_SQL);
     // An earlier version did not record when: it may have been just now.
-    if (upgraded) await db.exec(`INSERT INTO byob_settled (tbl, pk, at) SELECT DISTINCT tbl, pk, (SELECT ${NOW_MS_SQL} FROM byob_site WHERE id = 1) FROM byob_cells WHERE instr(col, '!') > 0 AND value IS NULL;`);
-    const [site] = await db.all("SELECT dataset FROM byob_site WHERE id = 1");
+    if (upgraded) await db.exec(`INSERT INTO deaddrop_settled (tbl, pk, at) SELECT DISTINCT tbl, pk, (SELECT ${NOW_MS_SQL} FROM deaddrop_site WHERE id = 1) FROM deaddrop_cells WHERE instr(col, '!') > 0 AND value IS NULL;`);
+    const [site] = await db.all("SELECT dataset FROM deaddrop_site WHERE id = 1");
     if (site && site["dataset"] !== options.dataset) {
-      throw new ByobError("BYOB_DATASET", "This database already syncs a different dataset");
+      throw new DeaddropError("DEADDROP_DATASET", "This database already syncs a different dataset");
     }
     if (!site) {
-      await db.run("INSERT INTO byob_site (id, dataset, site_id) VALUES (1, ?, ?)", [options.dataset, newId(options.random)]);
+      await db.run("INSERT INTO deaddrop_site (id, dataset, site_id) VALUES (1, ?, ?)", [options.dataset, newId(options.random)]);
     }
     const shapes: Record<string, Readonly<Record<string, ColumnShape>>> = {};
     for (const [table, spec] of Object.entries(schema)) shapes[table] = await readTableShape(db, table, spec);
@@ -237,10 +237,10 @@ export async function openSync(options: SyncOptions): Promise<SyncEngine> {
     }
     if (added.size > 0) collect(resolverErrors, await mergeParked(db, plan, added));
     const registered = `tbl IN (${Object.keys(schema).map(quoteText).join(", ")})`;
-    if ((await db.all(`SELECT 1 FROM byob_stale WHERE ${registered} LIMIT 1`)).length > 0) {
+    if ((await db.all(`SELECT 1 FROM deaddrop_stale WHERE ${registered} LIMIT 1`)).length > 0) {
       // What storage held of these tables was parked and is merged now.
       collect(resolverErrors, await sweepRows(db, plan));
-      await db.exec(`DELETE FROM byob_stale WHERE ${registered};`);
+      await db.exec(`DELETE FROM deaddrop_stale WHERE ${registered};`);
     }
     collect(resolverErrors, await recheckWaiting(db, plan));
   });
@@ -252,19 +252,19 @@ export async function openSync(options: SyncOptions): Promise<SyncEngine> {
  * were not registered before.
  */
 async function registerColumns(db: SqlDriver, schema: Schema): Promise<Map<string, string[]>> {
-  const known = new Map((await db.all("SELECT tbl, col, policy, active FROM byob_columns"))
+  const known = new Map((await db.all("SELECT tbl, col, policy, active FROM deaddrop_columns"))
     .map((row) => [`${String(row["tbl"])}.${String(row["col"])}`, { policy: row["policy"], active: row["active"] === 1n }]));
   const added = new Map<string, string[]>();
-  await db.run("UPDATE byob_columns SET active = 0 WHERE active = 1");
+  await db.run("UPDATE deaddrop_columns SET active = 0 WHERE active = 1");
   for (const [table, spec] of Object.entries(schema)) {
     for (const [column, policy] of Object.entries(spec.columns)) {
       const before = known.get(`${table}.${column}`);
       const name = policyName(policy);
       if (before && before.policy !== name) {
-        throw new ByobError("BYOB_SCHEMA", `${table}.${column} already syncs as ${String(before.policy)}, not ${name}. Add a new column and copy the values over`);
+        throw new DeaddropError("DEADDROP_SCHEMA", `${table}.${column} already syncs as ${String(before.policy)}, not ${name}. Add a new column and copy the values over`);
       }
       if (!before?.active) added.set(table, [...(added.get(table) ?? []), column]);
-      await db.run("INSERT OR REPLACE INTO byob_columns (tbl, col, policy, active) VALUES (?, ?, ?, 1)", [table, column, name]);
+      await db.run("INSERT OR REPLACE INTO deaddrop_columns (tbl, col, policy, active) VALUES (?, ?, ?, 1)", [table, column, name]);
     }
   }
   return added;
@@ -272,19 +272,19 @@ async function registerColumns(db: SqlDriver, schema: Schema): Promise<Map<strin
 
 /** After an upgrade: merge what was parked, and show cells of columns that were registered once before. */
 async function mergeParked(db: SqlDriver, plan: MergePlan, added: ReadonlyMap<string, readonly string[]>): Promise<ResolverErrors> {
-  await db.exec(`INSERT INTO temp.byob_incoming (tbl, pk, col, hlc, site, value) SELECT tbl, pk, col, hlc, site, value FROM byob_parked;
-    DELETE FROM byob_parked;`);
+  await db.exec(`INSERT INTO temp.deaddrop_incoming (tbl, pk, col, hlc, site, value) SELECT tbl, pk, col, hlc, site, value FROM deaddrop_parked;
+    DELETE FROM deaddrop_parked;`);
   for (const [table, columns] of added) {
     for (const column of columns) {
-      await db.exec(`INSERT INTO temp.byob_incoming (tbl, pk, col, hlc, site, value) SELECT tbl, pk, col, hlc, site, value FROM byob_cells
+      await db.exec(`INSERT INTO temp.deaddrop_incoming (tbl, pk, col, hlc, site, value) SELECT tbl, pk, col, hlc, site, value FROM deaddrop_cells
         WHERE tbl = ${quoteText(table)} AND (col IN (${quoteText(column)}, ${quoteText(runColumn(column))}) OR ${isContributionTo("col", column)});`);
     }
   }
-  const [staged] = await db.all("SELECT count(*) AS n FROM temp.byob_incoming");
+  const [staged] = await db.all("SELECT count(*) AS n FROM temp.deaddrop_incoming");
   return staged!["n"] === 0n ? new Map() : mergeIncoming(db, plan);
 }
 
-function collect(into: Map<string, ByobError>, errors: ResolverErrors): void {
+function collect(into: Map<string, DeaddropError>, errors: ResolverErrors): void {
   for (const [column, error] of errors) if (!into.has(column)) into.set(column, error);
 }
 
@@ -295,21 +295,21 @@ async function readTableShape(db: SqlDriver, table: string, spec: TableSpec): Pr
   const { pk } = spec;
   const columns = Object.keys(spec.columns);
   const info = await db.all(`SELECT name, type, pk, "notnull" AS not_null, dflt_value FROM pragma_table_info(?)`, [table]);
-  if (info.length === 0) throw new ByobError("BYOB_SCHEMA", `Table ${table} does not exist`);
+  if (info.length === 0) throw new DeaddropError("DEADDROP_SCHEMA", `Table ${table} does not exist`);
   const keyColumns = info.filter((row) => row["pk"] !== 0n);
   const keyType = String(keyColumns[0]?.["type"] ?? "").toUpperCase();
   if (keyColumns.length !== 1 || keyColumns[0]!["name"] !== pk || (keyType !== "TEXT" && keyType !== "BLOB")) {
-    throw new ByobError("BYOB_SCHEMA", `Table ${table} needs a single TEXT or BLOB primary key named ${pk}`);
+    throw new DeaddropError("DEADDROP_SCHEMA", `Table ${table} needs a single TEXT or BLOB primary key named ${pk}`);
   }
   // SQLite allows NULL in these keys. Such a row can never sync, and the triggers refuse to change or delete it.
   const [keyless] = await db.all(`SELECT count(*) AS n FROM ${quoteIdentifier(table)} WHERE ${quoteIdentifier(pk)} IS NULL`);
   if (keyless!["n"] !== 0n) {
     // By the table they are on: a renamed table keeps its triggers, under their old names.
-    const triggers = await db.all("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE AND name GLOB 'byob_*_a[iud]'", [table]);
-    const synced = (await db.all("SELECT 1 FROM byob_cells WHERE tbl = ? LIMIT 1", [table])).length > 0;
-    const capture = (on: 0 | 1) => `run "UPDATE byob_site SET capture = ${on};"`;
+    const triggers = await db.all("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE AND name GLOB 'deaddrop_*_a[iud]'", [table]);
+    const synced = (await db.all("SELECT 1 FROM deaddrop_cells WHERE tbl = ? LIMIT 1", [table])).length > 0;
+    const capture = (on: 0 | 1) => `run "UPDATE deaddrop_site SET capture = ${on};"`;
     const repair = "each of those rows a key that was never used before, or delete it";
-    throw new ByobError("BYOB_SCHEMA", `Table ${table} has ${keyless!["n"]} rows without a primary key (${pk} is NULL). `
+    throw new DeaddropError("DEADDROP_SCHEMA", `Table ${table} has ${keyless!["n"]} rows without a primary key (${pk} is NULL). `
       + (triggers.length > 0 ? `In one transaction, ${capture(0)}, give ${repair}, and ${capture(1)}. ` : `Give ${repair}. `)
       + (synced && triggers.length < 3
         ? "Change nothing else in this table until openSync succeeds, as that would not sync"
@@ -317,12 +317,12 @@ async function readTableShape(db: SqlDriver, table: string, spec: TableSpec): Pr
   }
   const names = new Set(info.map((row) => row["name"]));
   for (const column of columns) {
-    if (!names.has(column)) throw new ByobError("BYOB_SCHEMA", `Table ${table} has no column ${column}`);
+    if (!names.has(column)) throw new DeaddropError("DEADDROP_SCHEMA", `Table ${table} has no column ${column}`);
   }
   for (const row of info) {
     const name = String(row["name"]);
     if (name !== pk && !columns.includes(name) && row["not_null"] !== 0n && row["dflt_value"] === null) {
-      throw new ByobError("BYOB_SCHEMA", `Unsynced column ${table}.${name} must be nullable or have a default`);
+      throw new DeaddropError("DEADDROP_SCHEMA", `Unsynced column ${table}.${name} must be nullable or have a default`);
     }
   }
   return Object.fromEntries(columns.map((column) => {
@@ -330,7 +330,7 @@ async function readTableShape(db: SqlDriver, table: string, spec: TableSpec): Pr
     const text = String(row["dflt_value"] ?? "NULL").trim();
     const literal = LITERAL_DEFAULT.test(text);
     if (spec.columns[column]!.kind === "counter" && (row["not_null"] === 0n || !/^[+-]?0$/.test(text))) {
-      throw new ByobError("BYOB_SCHEMA", `Counter column ${table}.${column} must be declared NOT NULL DEFAULT 0`);
+      throw new DeaddropError("DEADDROP_SCHEMA", `Counter column ${table}.${column} must be declared NOT NULL DEFAULT 0`);
     }
     return [column, { default: literal ? text : "NULL", required: row["not_null"] !== 0n && (!literal || /^null$/i.test(text)) }];
   }));
@@ -342,7 +342,7 @@ export class SyncEngine {
   readonly #plan: MergePlan;
   readonly #maxBytes: number;
   /** Not reported yet. */
-  readonly #resolverErrors: Map<string, ByobError>;
+  readonly #resolverErrors: Map<string, DeaddropError>;
   /** The current key id (or "" for plaintext) whose dataset check passed. */
   #checkedFor: string | undefined;
   /** Overlapping calls take turns: a sync the user asked for and one from a loop, say. */
@@ -352,7 +352,7 @@ export class SyncEngine {
   /** That this device started again, until a call that succeeds has said so. */
   #restarted: PullResult["restarted"];
   /** Why the last pull could not read whether the dataset forgets deletions. */
-  #settingsError: ByobError | undefined;
+  #settingsError: DeaddropError | undefined;
   /** The last pull knew of no such setting, and storage did not show `dataset.cbor`. */
   #settingsMissing = false;
   /** Storage lost the snapshot that accounts for forgotten deletions. */
@@ -402,7 +402,7 @@ export class SyncEngine {
     const spec = Object.hasOwn(schema, conflict.table) ? schema[conflict.table] : undefined;
     const policy = spec && Object.hasOwn(spec.columns, conflict.column) ? spec.columns[conflict.column] : undefined;
     if (!policy || policyName(policy) !== "preserve") {
-      throw new ByobError("BYOB_SCHEMA", `${conflict.table}.${conflict.column} does not preserve conflicts`);
+      throw new DeaddropError("DEADDROP_SCHEMA", `${conflict.table}.${conflict.column} does not preserve conflicts`);
     }
     return db.transaction(() => settleConflict(db, conflict));
   }
@@ -416,7 +416,7 @@ export class SyncEngine {
     return this.#oneAtATime(async () => {
       const { result } = await this.#pull();
       // With nothing to send, that was a completed sync.
-      if (this.#pulledAt !== undefined && (await this.#options.db.all("SELECT 1 FROM byob_dirty LIMIT 1")).length === 0) await this.#noteSync(this.#pulledAt);
+      if (this.#pulledAt !== undefined && (await this.#options.db.all("SELECT 1 FROM deaddrop_dirty LIMIT 1")).length === 0) await this.#noteSync(this.#pulledAt);
       return this.#withRestart(result);
     });
   }
@@ -433,7 +433,7 @@ export class SyncEngine {
     // Before merging: what a copy wrote under the old site id must not meet
     // what the original wrote under it since.
     const newSiteId = await this.#rotateIfCopied(keys);
-    const applied = new Set((await db.all("SELECT key FROM byob_applied")).map((row) => String(row["key"])));
+    const applied = new Set((await db.all("SELECT key FROM deaddrop_applied")).map((row) => String(row["key"])));
     const candidates = keys
       .map((key) => parseKey(sitesPrefix, key))
       .filter((candidate): candidate is ParsedKey => candidate !== undefined && !applied.has(candidate.key))
@@ -479,12 +479,12 @@ export class SyncEngine {
 
   /** The time the capture triggers go by. */
   async #now(): Promise<number> {
-    return Number((await this.#options.db.all(`SELECT ${NOW_MS_SQL} AS now FROM byob_site WHERE id = 1`))[0]!["now"]);
+    return Number((await this.#options.db.all(`SELECT ${NOW_MS_SQL} AS now FROM deaddrop_site WHERE id = 1`))[0]!["now"]);
   }
 
   /** `encrypted`: what the dataset said along with the settings. */
   async #life(): Promise<{ syncedAt?: number; floor?: number; forgetting?: Forgetting; encrypted?: boolean; announced?: string; checkedAt?: number }> {
-    const [row] = await this.#options.db.all("SELECT synced_at, floor, expire_ms, delay_ms, since, encrypted, announced, checked_at FROM byob_life WHERE id = 1");
+    const [row] = await this.#options.db.all("SELECT synced_at, floor, expire_ms, delay_ms, since, encrypted, announced, checked_at FROM deaddrop_life WHERE id = 1");
     const { synced_at: syncedAt, floor, expire_ms: expire, delay_ms: delay, since, encrypted, announced, checked_at: checkedAt } = row!;
     return {
       ...(syncedAt !== null ? { syncedAt: Number(syncedAt) } : {}),
@@ -508,8 +508,8 @@ export class SyncEngine {
     const marker = await store.get(datasetMarkerKey(dataset));
     this.#settingsMissing = !marker && !known;
     // Should it go missing again, the wait starts anew.
-    if (marker && (await db.all("SELECT 1 FROM byob_unreadable WHERE key = ?", [datasetMarkerKey(dataset)])).length > 0) {
-      await db.run("DELETE FROM byob_unreadable WHERE key IN (?, ?)", [datasetMarkerKey(dataset), `${datasetMarkerKey(dataset)}#again`]);
+    if (marker && (await db.all("SELECT 1 FROM deaddrop_unreadable WHERE key = ?", [datasetMarkerKey(dataset)])).length > 0) {
+      await db.run("DELETE FROM deaddrop_unreadable WHERE key IN (?, ?)", [datasetMarkerKey(dataset), `${datasetMarkerKey(dataset)}#again`]);
     }
     if (!marker) {
       if (known) await store.put(datasetMarkerKey(dataset), datasetMarkerBytes(dataset, { encrypted: encrypted!, forgetting: known }));
@@ -520,10 +520,10 @@ export class SyncEngine {
       const { forgetting } = info;
       if (!forgetting && known) await store.put(datasetMarkerKey(dataset), datasetMarkerBytes(dataset, { ...info, forgetting: known }));
       if (!forgetting || known) return known;
-      await db.run("UPDATE byob_life SET expire_ms = ?, delay_ms = ?, since = ?, encrypted = ? WHERE id = 1", [forgetting.expireAfterMs, forgetting.delayMs, forgetting.since, info.encrypted ? 1 : 0].map(BigInt));
+      await db.run("UPDATE deaddrop_life SET expire_ms = ?, delay_ms = ?, since = ?, encrypted = ? WHERE id = 1", [forgetting.expireAfterMs, forgetting.delayMs, forgetting.since, info.encrypted ? 1 : 0].map(BigInt));
       return forgetting;
     } catch (error) {
-      if (!(error instanceof ByobError)) throw error;
+      if (!(error instanceof DeaddropError)) throw error;
       // Reading on is harmless. Writing is not, if this device should have expired.
       if (!known) this.#settingsError = error;
       return known;
@@ -543,11 +543,11 @@ export class SyncEngine {
     if (!unknown() || !keys.some((key) => parseKey(`${this.#root}/sites/`, key))) return undefined;
     const { syncedAt } = await this.#life();
     if (syncedAt !== undefined && now - syncedAt <= DEFAULT_DELAY_MS) return undefined;
-    if ((await db.all("SELECT 1 FROM byob_cells LIMIT 1")).length === 0) return undefined;
+    if ((await db.all("SELECT 1 FROM deaddrop_cells LIMIT 1")).length === 0) return undefined;
     // The first files of a dataset may have appeared after it was looked for.
     const forgetting = await this.#forgetting();
     if (!unknown()) return forgetting;
-    if (this.#settingsError && this.#settingsError.code !== "BYOB_FORMAT") throw this.#settingsError;
+    if (this.#settingsError && this.#settingsError.code !== "DEADDROP_FORMAT") throw this.#settingsError;
     if (this.#settingsMissing) {
       const missingFor = await this.#unreadableFor(datasetMarkerKey(dataset));
       if (missingFor > DEFAULT_DELAY_MS) {
@@ -555,7 +555,7 @@ export class SyncEngine {
         if (missingFor <= 3 * DEFAULT_DELAY_MS || (await this.#unreadableFor(`${datasetMarkerKey(dataset)}#again`)) > DEFAULT_DELAY_MS) return undefined;
       }
     }
-    throw new ByobError("BYOB_NOT_READY", `Storage has files of dataset ${dataset}, but its dataset.cbor ${this.#settingsMissing ? "is not visible" : "cannot be read"} yet`);
+    throw new DeaddropError("DEADDROP_NOT_READY", `Storage has files of dataset ${dataset}, but its dataset.cbor ${this.#settingsMissing ? "is not visible" : "cannot be read"} yet`);
   }
 
   /**
@@ -566,12 +566,12 @@ export class SyncEngine {
     const { db } = this.#options;
     const { syncedAt, floor } = await this.#life();
     if (syncedAt !== undefined && (now - syncedAt <= expireAfterMs || this.#options.testHooks?.neverExpire)) {
-      if (floor === undefined) await db.run("UPDATE byob_life SET floor = 0 WHERE id = 1");
+      if (floor === undefined) await db.run("UPDATE deaddrop_life SET floor = 0 WHERE id = 1");
       return "member";
     }
     // It was away too long, never completed a sync, or none since the app was updated.
-    const [known] = await db.all(`SELECT EXISTS (SELECT 1 FROM byob_applied)
-      OR EXISTS (SELECT 1 FROM byob_cells c WHERE NOT EXISTS (SELECT 1 FROM byob_dirty d WHERE d.tbl = c.tbl AND d.pk = c.pk AND d.col = c.col)) AS any`);
+    const [known] = await db.all(`SELECT EXISTS (SELECT 1 FROM deaddrop_applied)
+      OR EXISTS (SELECT 1 FROM deaddrop_cells c WHERE NOT EXISTS (SELECT 1 FROM deaddrop_dirty d WHERE d.tbl = c.tbl AND d.pk = c.pk AND d.col = c.col)) AS any`);
     return known!["any"] === 0n ? "new" : "expired";
   }
 
@@ -599,19 +599,19 @@ export class SyncEngine {
       });
     }
     if (counts.blocked > 0 || (!start && files.length === 0)) {
-      throw new ByobError("BYOB_NOT_READY", `This device was away too long and must start again from storage, which ${counts.blocked > 0 ? `has ${counts.blocked} files it cannot read yet` : "is empty"}`);
+      throw new DeaddropError("DEADDROP_NOT_READY", `This device was away too long and must start again from storage, which ${counts.blocked > 0 ? `has ${counts.blocked} files it cannot read yet` : "is empty"}`);
     }
     const newSiteId = newId(random);
     const unsent = await db.transaction(async () => {
       await db.exec(`${this.#options.testHooks?.dropUnsent ? "" : KEEP_UNSENT_SQL}\n${keepStaleSql(this.#options.schema)}\n${FORGET_ALL_SQL}`);
-      await db.run("UPDATE byob_site SET site_id = ?, last_seq = 0, own_seq = 0, snap_seq = 0, snap_applied = applied_total WHERE id = 1", [newSiteId]);
-      await db.run("UPDATE byob_life SET floor = NULL, synced_at = ? WHERE id = 1", [BigInt(startedAt)]);
+      await db.run("UPDATE deaddrop_site SET site_id = ?, last_seq = 0, own_seq = 0, snap_seq = 0, snap_applied = applied_total WHERE id = 1", [newSiteId]);
+      await db.run("UPDATE deaddrop_life SET floor = NULL, synced_at = ? WHERE id = 1", [BigInt(startedAt)]);
       if (start) await this.#merge(start.segment, start.key, start.covered);
-      await db.run("UPDATE byob_life SET floor = ? WHERE id = 1", [BigInt(start?.segment.floor ?? 0)]);
+      await db.run("UPDATE deaddrop_life SET floor = ? WHERE id = 1", [BigInt(start?.segment.floor ?? 0)]);
       for (const { segment, key, covered } of files) await this.#merge(segment, key, covered);
       collect(this.#resolverErrors, await sweepRows(db, this.#plan));
       await db.exec(PRUNE_UNSENT_SQL);
-      return Number((await db.all("SELECT count(*) AS n FROM byob_unsent"))[0]!["n"]);
+      return Number((await db.all("SELECT count(*) AS n FROM deaddrop_unsent"))[0]!["n"]);
     });
     this.#restarted = { unsent };
     counts.applied = files.length + (start ? 1 : 0);
@@ -621,7 +621,7 @@ export class SyncEngine {
   /**
    * Compare the applied files with `listed`. Missing files that a checkpoint
    * this database applied explains (compaction only deletes files below a
-   * checkpoint) are dropped from byob_applied, so it stays as small as
+   * checkpoint) are dropped from deaddrop_applied, so it stays as small as
    * storage. Missing files nothing explains are vanished: counted, after a
    * read confirms each (a listing can miss files that exist), and
    * remembered once confirmed. Returns the vanished count.
@@ -659,9 +659,9 @@ export class SyncEngine {
     }
     for (let offset = 0; offset < prunable.length; offset += 100) {
       const chunk = prunable.slice(offset, offset + 100);
-      await db.run(`DELETE FROM byob_applied WHERE key IN (${chunk.map(() => "?").join(", ")})`, chunk);
+      await db.run(`DELETE FROM deaddrop_applied WHERE key IN (${chunk.map(() => "?").join(", ")})`, chunk);
     }
-    const known = new Set((await db.all("SELECT key FROM byob_vanished")).map((row) => String(row["key"])));
+    const known = new Set((await db.all("SELECT key FROM deaddrop_vanished")).map((row) => String(row["key"])));
     const gone = suspects.filter((key) => known.has(key));
     const unconfirmed = suspects.filter((key) => !known.has(key));
     const confirmed = new Set<string>();
@@ -671,8 +671,8 @@ export class SyncEngine {
     gone.push(...unconfirmed.filter((key) => confirmed.has(key)));
     if (gone.length !== known.size || gone.some((key) => !known.has(key))) {
       await db.transaction(async () => {
-        await db.run("DELETE FROM byob_vanished");
-        for (const key of gone) await db.run("INSERT INTO byob_vanished (key) VALUES (?)", [key]);
+        await db.run("DELETE FROM deaddrop_vanished");
+        for (const key of gone) await db.run("INSERT INTO deaddrop_vanished (key) VALUES (?)", [key]);
       });
     }
     return gone.length;
@@ -689,12 +689,12 @@ export class SyncEngine {
     if (!start && !joining) return undefined;
     await db.transaction(async () => {
       if (joining) {
-        await db.run("UPDATE byob_life SET floor = NULL WHERE id = 1");
+        await db.run("UPDATE deaddrop_life SET floor = NULL WHERE id = 1");
         await db.exec(raiseStampsSql(Math.max(0, joining.raiseTo)));
       }
       if (start) await this.#merge(start.segment, start.key, start.covered);
-      if (joining) await db.run("UPDATE byob_life SET floor = 0, synced_at = ? WHERE id = 1", [BigInt(joining.at)]);
-      if (start?.segment.floor !== undefined) await db.run("UPDATE byob_life SET floor = max(coalesce(floor, 0), ?) WHERE id = 1", [BigInt(start.segment.floor)]);
+      if (joining) await db.run("UPDATE deaddrop_life SET floor = 0, synced_at = ? WHERE id = 1", [BigInt(joining.at)]);
+      if (start?.segment.floor !== undefined) await db.run("UPDATE deaddrop_life SET floor = max(coalesce(floor, 0), ?) WHERE id = 1", [BigInt(start.segment.floor)]);
     });
     if (!start) return undefined;
     for (const key of [start.key, ...start.covered]) applied.add(key);
@@ -714,7 +714,7 @@ export class SyncEngine {
       .sort((a, b) => (b.floor ?? -1) - (a.floor ?? -1) || b.seq - a.seq || (a.key < b.key ? -1 : 1));
     let awaited: ParsedKey | undefined;
     const checkAwaited = (floor = -1) => {
-      if (awaited && floor < awaited.floor!) throw new ByobError("BYOB_NOT_READY", `The snapshot a new device must start from cannot be read yet: ${awaited.key}`);
+      if (awaited && floor < awaited.floor!) throw new DeaddropError("DEADDROP_NOT_READY", `The snapshot a new device must start from cannot be read yet: ${awaited.key}`);
     };
     for (const snapshot of snapshots) {
       checkAwaited(snapshot.floor);
@@ -730,11 +730,11 @@ export class SyncEngine {
   }
 
   /** Will this file, which failed with `code`, never be readable, on any device? */
-  async #isHopeless(code: ByobErrorCode, { key, floor }: ParsedKey): Promise<boolean> {
+  async #isHopeless(code: DeaddropErrorCode, { key, floor }: ParsedKey): Promise<boolean> {
     if (FORGED_CODES.has(code)) return true;
     const { encrypted, forgetting } = await this.#life();
-    if (code === "BYOB_KEY_REQUIRED") return encrypted === false;
-    if (code !== "BYOB_FORMAT") return false;
+    if (code === "DEADDROP_KEY_REQUIRED") return encrypted === false;
+    if (code !== "DEADDROP_FORMAT") return false;
     // After longer than storage takes to show a file, it will stay so, for everyone. But a
     // snapshot with a floor gets time to be replaced as well: see #noteFloorLoss.
     return (await this.#unreadableFor(key)) > (forgetting?.delayMs ?? DEFAULT_DELAY_MS) * (floor === undefined ? 1 : 2);
@@ -744,8 +744,8 @@ export class SyncEngine {
   async #unreadableFor(key: string): Promise<number> {
     const { db } = this.#options;
     const now = await this.#now();
-    await db.run("INSERT OR IGNORE INTO byob_unreadable (key, at) VALUES (?, ?)", [key, BigInt(now)]);
-    const [row] = await db.all("SELECT at FROM byob_unreadable WHERE key = ?", [key]);
+    await db.run("INSERT OR IGNORE INTO deaddrop_unreadable (key, at) VALUES (?, ?)", [key, BigInt(now)]);
+    const [row] = await db.all("SELECT at FROM deaddrop_unreadable WHERE key = ?", [key]);
     return now - Number(row!["at"]);
   }
 
@@ -758,28 +758,28 @@ export class SyncEngine {
     const { db, store, dataset } = this.#options;
     const bytes = await store.get(candidate.key);
     try {
-      if (!bytes) throw new ByobError("BYOB_FORMAT", "File is not visible yet");
+      if (!bytes) throw new DeaddropError("DEADDROP_FORMAT", "File is not visible yet");
       const expected = { dataset, site: candidate.site, name: candidate.name };
       let segment: Segment;
       try {
         segment = decodeSegment(bytes, expected, this.#options.keyring);
       } catch (error) {
-        if (!(this.#options.testHooks?.acceptPlaintext && error instanceof ByobError && error.code === "BYOB_PLAINTEXT")) throw error;
+        if (!(this.#options.testHooks?.acceptPlaintext && error instanceof DeaddropError && error.code === "DEADDROP_PLAINTEXT")) throw error;
         segment = decodeSegment(bytes, expected);
       }
       validateCells(segment.cells);
       return segment;
     } catch (error) {
-      if (!(error instanceof ByobError)) throw error;
+      if (!(error instanceof DeaddropError)) throw error;
       if (!(await this.#isHopeless(error.code, candidate))) counts.blocked += 1;
-      if (error.code === "BYOB_FORMAT_TOO_NEW") {
+      if (error.code === "DEADDROP_FORMAT_TOO_NEW") {
         counts.tooNew += 1;
       } else if (REJECTED_CODES.has(error.code)) {
         counts.rejected += 1;
       } else {
         counts.unreadable += 1;
         if (this.#options.testHooks?.markUnreadableApplied) {
-          await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [candidate.key]);
+          await db.run("INSERT OR IGNORE INTO deaddrop_applied (key) VALUES (?)", [candidate.key]);
         }
       }
       return undefined;
@@ -797,16 +797,16 @@ export class SyncEngine {
     for (let offset = 0; offset < segment.cells.length; offset += 100) {
       const chunk = segment.cells.slice(offset, offset + 100);
       await db.run(
-        `INSERT INTO temp.byob_incoming (tbl, pk, col, hlc, site, value) VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?)").join(", ")}`,
+        `INSERT INTO temp.deaddrop_incoming (tbl, pk, col, hlc, site, value) VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?)").join(", ")}`,
         chunk.flatMap((cell) => [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value]),
       );
     }
     const { floor } = await this.#life();
     if (floor && !this.#options.testHooks?.refuseNothing) await db.exec(refuseSql(floor));
     collect(this.#resolverErrors, await mergeIncoming(db, this.#plan));
-    await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [key]);
-    for (const coveredKey of covered) await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [coveredKey]);
-    await db.run("DELETE FROM byob_unreadable WHERE key = ?", [key]);
+    await db.run("INSERT OR IGNORE INTO deaddrop_applied (key) VALUES (?)", [key]);
+    for (const coveredKey of covered) await db.run("INSERT OR IGNORE INTO deaddrop_applied (key) VALUES (?)", [coveredKey]);
+    await db.run("DELETE FROM deaddrop_unreadable WHERE key = ?", [key]);
   }
 
   /**
@@ -880,7 +880,7 @@ export class SyncEngine {
     // It costs a look at every deleted row, so not at every sync.
     if (next < floor + forgetting.delayMs / 8) return 0;
     return db.transaction(async () => {
-      await db.run("UPDATE byob_life SET floor = ? WHERE id = 1", [BigInt(next)]);
+      await db.run("UPDATE deaddrop_life SET floor = ? WHERE id = 1", [BigInt(next)]);
       return forgetRows(db, schema, next);
     });
   }
@@ -901,7 +901,7 @@ export class SyncEngine {
     await db.transaction(async () => {
       await db.exec(raise);
       // A resolver goes by the times.
-      collect(this.#resolverErrors, await projectAgain(db, this.#plan, `SELECT DISTINCT tbl, pk FROM temp.byob_held WHERE tbl IN (${Object.keys(schema).map(quoteText).join(", ")})`));
+      collect(this.#resolverErrors, await projectAgain(db, this.#plan, `SELECT DISTINCT tbl, pk FROM temp.deaddrop_held WHERE tbl IN (${Object.keys(schema).map(quoteText).join(", ")})`));
     });
   }
 
@@ -915,7 +915,7 @@ export class SyncEngine {
   async #noteSync(at: number): Promise<void> {
     const { syncedAt, forgetting } = await this.#life();
     if (syncedAt !== undefined && at < syncedAt + (forgetting ? forgetting.delayMs / 8 : 3_600_000)) return;
-    await this.#options.db.run("UPDATE byob_life SET synced_at = ? WHERE id = 1", [BigInt(at)]);
+    await this.#options.db.run("UPDATE deaddrop_life SET synced_at = ? WHERE id = 1", [BigInt(at)]);
   }
 
   async #writeSegment(cells: readonly Cell[]): Promise<string> {
@@ -924,53 +924,53 @@ export class SyncEngine {
     // Reserve the seq before writing: a crash after the put can then never make
     // this site reuse a seq, which is what restore detection relies on.
     const { site, seq } = await db.transaction(async () => {
-      await db.run("UPDATE byob_site SET last_seq = last_seq + 1 WHERE id = 1");
+      await db.run("UPDATE deaddrop_site SET last_seq = last_seq + 1 WHERE id = 1");
       const row = await this.#site();
       return { site: String(row["site_id"]), seq: Number(row["last_seq"]) };
     });
     const encoded = encodeSegment({ dataset, site, seq, cells }, keyring ? { keyring, random } : undefined);
     if (encoded.bytes.length > this.#maxBytes) {
-      throw new ByobError("BYOB_INVARIANT", `Segment of ${encoded.bytes.length} bytes exceeds the limit despite packing`);
+      throw new DeaddropError("DEADDROP_INVARIANT", `Segment of ${encoded.bytes.length} bytes exceeds the limit despite packing`);
     }
     const key = `${this.#root}/sites/${site}/seg/${encoded.name}`;
-    await db.run("INSERT OR IGNORE INTO byob_written (key, landed) VALUES (?, 0)", [key]);
+    await db.run("INSERT OR IGNORE INTO deaddrop_written (key, landed) VALUES (?, 0)", [key]);
     await store.put(key, encoded.bytes);
     await db.transaction(async () => {
       await db.exec(FLUSHED_TABLE_SQL);
       for (let offset = 0; offset < cells.length; offset += 100) {
         const chunk = cells.slice(offset, offset + 100);
         await db.run(
-          `INSERT INTO temp.byob_flushed (tbl, pk, col, hlc, site, value) VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?)").join(", ")}`,
+          `INSERT INTO temp.deaddrop_flushed (tbl, pk, col, hlc, site, value) VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?)").join(", ")}`,
           chunk.flatMap((cell) => [cell.table, cell.pk, cell.column, cell.hlc, cell.site, cell.value]),
         );
       }
       // A cell edited again since it was read stays pending.
       await db.run(
-        `DELETE FROM byob_dirty WHERE (tbl, pk, col) IN (
-           SELECT f.tbl, f.pk, f.col FROM temp.byob_flushed f
-           JOIN byob_cells c ON c.tbl = f.tbl AND c.pk = f.pk AND c.col = f.col AND c.hlc = f.hlc)`,
+        `DELETE FROM deaddrop_dirty WHERE (tbl, pk, col) IN (
+           SELECT f.tbl, f.pk, f.col FROM temp.deaddrop_flushed f
+           JOIN deaddrop_cells c ON c.tbl = f.tbl AND c.pk = f.pk AND c.col = f.col AND c.hlc = f.hlc)`,
       );
-      // byob_own stays the fold of this site's written segments. A segment
+      // deaddrop_own stays the fold of this site's written segments. A segment
       // that landed without this transaction committing is dominated by the
       // next one, which re-sends every cell still dirty.
-      await db.exec(foldSql("byob_own", "temp.byob_flushed"));
-      await db.run("UPDATE byob_site SET own_seq = max(own_seq, ?) WHERE id = 1", [seq]);
-      await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [key]);
-      await db.run("UPDATE byob_written SET landed = 1 WHERE key = ?", [key]);
+      await db.exec(foldSql("deaddrop_own", "temp.deaddrop_flushed"));
+      await db.run("UPDATE deaddrop_site SET own_seq = max(own_seq, ?) WHERE id = 1", [seq]);
+      await db.run("INSERT OR IGNORE INTO deaddrop_applied (key) VALUES (?)", [key]);
+      await db.run("UPDATE deaddrop_written SET landed = 1 WHERE key = ?", [key]);
     });
     return key;
   }
 
   /**
    * Once `checkpointEvery` recorded segments are not yet covered, write a
-   * checkpoint: the fold of every segment this site recorded (`byob_own`),
+   * checkpoint: the fold of every segment this site recorded (`deaddrop_own`),
    * listing the names of those still in storage.
    */
   /** `repair`: write one now, because storage lost files this site wrote. */
   async #maybeCheckpoint(repair: boolean): Promise<string | undefined> {
     const { db, store, dataset, keyring, random, clock } = this.#options;
     const every = this.#options.checkpointEvery ?? DEFAULT_CHECKPOINT_EVERY;
-    const [row] = await db.all("SELECT site_id, own_seq, (SELECT count(*) FROM byob_written WHERE ckpt IS NULL AND landed = 1) AS pending FROM byob_site WHERE id = 1");
+    const [row] = await db.all("SELECT site_id, own_seq, (SELECT count(*) FROM deaddrop_written WHERE ckpt IS NULL AND landed = 1) AS pending FROM deaddrop_site WHERE id = 1");
     const pending = Number(row!["pending"]);
     if (!repair && (pending === 0 || pending < every)) return undefined;
     const site = String(row!["site_id"]);
@@ -979,28 +979,28 @@ export class SyncEngine {
     const segPrefix = `${this.#root}/sites/${site}/seg/`;
     // Covers names only recorded segments. One whose put failed may or may not
     // exist; its cells stayed pending, so the checkpoint need not hold them.
-    const written = (await db.all("SELECT key FROM byob_written WHERE landed = 1 ORDER BY key")).map((r) => String(r["key"]));
+    const written = (await db.all("SELECT key FROM deaddrop_written WHERE landed = 1 ORDER BY key")).map((r) => String(r["key"]));
     const covers = written.filter((key) => key.startsWith(segPrefix)).map((key) => key.slice(segPrefix.length));
     const { forgetting } = await this.#life();
     if (forgetting) {
       const visible = await this.#visibleFloor(forgetting);
       if (visible !== undefined) await db.exec(dropOwnSql(visible));
     }
-    const cells = (await db.all("SELECT tbl, pk, col, hlc, site, value FROM byob_own ORDER BY tbl, pk, col")).map(toCell);
+    const cells = (await db.all("SELECT tbl, pk, col, hlc, site, value FROM deaddrop_own ORDER BY tbl, pk, col")).map(toCell);
     const encoded = encodeSegment({ dataset, site, seq, cells, covers }, keyring ? { keyring, random } : undefined, "ckpt");
     // Too large for readers: skip it. Segments stay uncompacted, which is safe.
     if (encoded.bytes.length > this.#maxBytes) return undefined;
     const key = `${this.#root}/sites/${site}/ckpt/${encoded.name}`;
     await store.put(key, encoded.bytes);
     await db.transaction(async () => {
-      await db.run("INSERT OR REPLACE INTO byob_ckpts (seq, key, at) VALUES (?, ?, ?)", [seq, key, clock ? clock.now() : null]);
-      await db.run("INSERT OR IGNORE INTO byob_applied (key) VALUES (?)", [key]);
+      await db.run("INSERT OR REPLACE INTO deaddrop_ckpts (seq, key, at) VALUES (?, ?, ?)", [seq, key, clock ? clock.now() : null]);
+      await db.run("INSERT OR IGNORE INTO deaddrop_applied (key) VALUES (?)", [key]);
       for (const name of covers) {
-        await db.run("UPDATE byob_written SET ckpt = ? WHERE key = ? AND ckpt IS NULL", [seq, segPrefix + name]);
+        await db.run("UPDATE deaddrop_written SET ckpt = ? WHERE key = ? AND ckpt IS NULL", [seq, segPrefix + name]);
       }
       // Readers may have merged a segment whose put failed. Its cells stayed
       // pending, so once nothing is, they are all in this checkpoint.
-      await db.run("UPDATE byob_written SET ckpt = ? WHERE landed = 0 AND ckpt IS NULL AND NOT EXISTS (SELECT 1 FROM byob_dirty)", [seq]);
+      await db.run("UPDATE deaddrop_written SET ckpt = ? WHERE landed = 0 AND ckpt IS NULL AND NOT EXISTS (SELECT 1 FROM deaddrop_dirty)", [seq]);
     });
     return key;
   }
@@ -1014,7 +1014,7 @@ export class SyncEngine {
     const { db, store, dataset, keyring, random, clock } = this.#options;
     const every = this.#options.snapshotEvery ?? DEFAULT_SNAPSHOT_EVERY;
     const [due] = await db.all(
-      `SELECT applied_total - snap_applied AS fresh, (SELECT count(*) FROM byob_dirty) AS dirty FROM byob_site WHERE id = 1`,
+      `SELECT applied_total - snap_applied AS fresh, (SELECT count(*) FROM deaddrop_dirty) AS dirty FROM deaddrop_site WHERE id = 1`,
     );
     if (Number(due!["dirty"]) > 0 || (Number(due!["fresh"]) < every && !(await this.#mustAnnounceFloor()))) return undefined;
     await this.#checkDataset();
@@ -1022,11 +1022,11 @@ export class SyncEngine {
     // One read transaction, so app writes cannot slip in between the cells
     // and the frontier.
     const taken = await db.transaction(async () => {
-      if (Number((await db.all("SELECT count(*) AS n FROM byob_dirty"))[0]!["n"]) > 0) return undefined;
+      if (Number((await db.all("SELECT count(*) AS n FROM deaddrop_dirty"))[0]!["n"]) > 0) return undefined;
       const site = await this.#site();
-      const cells = (await db.all(`SELECT tbl, pk, col, hlc, site, value FROM byob_cells
-        UNION SELECT tbl, pk, col, hlc, site, value FROM byob_parked ORDER BY tbl, pk, col, site`)).map(toCell);
-      const appliedKeys = (await db.all("SELECT key FROM byob_applied ORDER BY key")).map((row) => String(row["key"]));
+      const cells = (await db.all(`SELECT tbl, pk, col, hlc, site, value FROM deaddrop_cells
+        UNION SELECT tbl, pk, col, hlc, site, value FROM deaddrop_parked ORDER BY tbl, pk, col, site`)).map(toCell);
+      const appliedKeys = (await db.all("SELECT key FROM deaddrop_applied ORDER BY key")).map((row) => String(row["key"]));
       const { floor, forgetting } = await this.#life();
       return { site: String(site["site_id"]), cells, appliedKeys, appliedTotal: Number(site["applied_total"]), ...(forgetting && floor ? { floor } : {}) };
     });
@@ -1037,7 +1037,7 @@ export class SyncEngine {
       .filter((key) => { const kind = parseKey(sitesPrefix, key)?.kind; return kind === "seg" || kind === "ckpt"; })
       .map((key) => key.slice(sitesPrefix.length))
       .sort();
-    const [row] = await db.all("UPDATE byob_site SET snap_seq = snap_seq + 1 WHERE id = 1 RETURNING snap_seq");
+    const [row] = await db.all("UPDATE deaddrop_site SET snap_seq = snap_seq + 1 WHERE id = 1 RETURNING snap_seq");
     const seq = Number(row!["snap_seq"]);
     const encoded = encodeSegment({ dataset, site: taken.site, seq, cells: taken.cells, frontier, ...(taken.floor === undefined ? {} : { floor: taken.floor }) }, keyring ? { keyring, random } : undefined, "snap");
     // Snapshots are only an optimisation: skip one readers would refuse.
@@ -1045,14 +1045,14 @@ export class SyncEngine {
     const key = `${sitesPrefix}${taken.site}/snap/${encoded.name}`;
     await store.put(key, encoded.bytes);
     await db.transaction(async () => {
-      await db.run("INSERT OR REPLACE INTO byob_snaps (key, seq, at) VALUES (?, ?, ?)", [key, seq, clock ? clock.now() : null]);
-      await db.run("UPDATE byob_site SET snap_applied = ? WHERE id = 1", [taken.appliedTotal]);
+      await db.run("INSERT OR REPLACE INTO deaddrop_snaps (key, seq, at) VALUES (?, ?, ?)", [key, seq, clock ? clock.now() : null]);
+      await db.run("UPDATE deaddrop_site SET snap_applied = ? WHERE id = 1", [taken.appliedTotal]);
       if (taken.floor !== undefined) {
         this.#floorLost = false;
         // Storage may break this one too. That shows at the next look, not at every sync.
-        await db.run(`UPDATE byob_life SET checked_at = (SELECT ${NOW_MS_SQL} FROM byob_site WHERE id = 1) WHERE id = 1`);
+        await db.run(`UPDATE deaddrop_life SET checked_at = (SELECT ${NOW_MS_SQL} FROM deaddrop_site WHERE id = 1) WHERE id = 1`);
       }
-      if (taken.floor !== undefined) await db.run(`INSERT OR REPLACE INTO byob_floors (key, floor, at) SELECT ?, ?, ${NOW_MS_SQL} FROM byob_site WHERE id = 1`, [key, BigInt(taken.floor)]);
+      if (taken.floor !== undefined) await db.run(`INSERT OR REPLACE INTO deaddrop_floors (key, floor, at) SELECT ?, ?, ${NOW_MS_SQL} FROM deaddrop_site WHERE id = 1`, [key, BigInt(taken.floor)]);
     });
     return key;
   }
@@ -1061,12 +1061,12 @@ export class SyncEngine {
   async #visibleFloor({ delayMs }: Forgetting): Promise<number | undefined> {
     const { db } = this.#options;
     if (this.#options.testHooks?.skipFloor) return (await this.#life()).floor;
-    for (const row of await db.all("SELECT key, floor FROM byob_floors WHERE at <= ? ORDER BY floor DESC", [BigInt((await this.#now()) - delayMs)])) {
+    for (const row of await db.all("SELECT key, floor FROM deaddrop_floors WHERE at <= ? ORDER BY floor DESC", [BigInt((await this.#now()) - delayMs)])) {
       const floor = Number(row["floor"]);
-      if ((await db.all(`SELECT 1 FROM byob_own o WHERE ${forgottenOwn(floor)} LIMIT 1`)).length === 0) return undefined;
+      if ((await db.all(`SELECT 1 FROM deaddrop_own o WHERE ${forgottenOwn(floor)} LIMIT 1`)).length === 0) return undefined;
       if (await this.#readsBack(String(row["key"]))) return floor;
       // It never landed whole, or is gone. The next snapshot announces the floor again.
-      await db.run("DELETE FROM byob_floors WHERE key = ?", [row["key"]!]);
+      await db.run("DELETE FROM deaddrop_floors WHERE key = ?", [row["key"]!]);
     }
     return undefined;
   }
@@ -1091,7 +1091,7 @@ export class SyncEngine {
       if (known) this.#floorLost = (await store.get(known.key)) === undefined;
       return;
     }
-    if (best.floor !== known?.floor) await db.run("UPDATE byob_life SET announced = ? WHERE id = 1", [best.key]);
+    if (best.floor !== known?.floor) await db.run("UPDATE deaddrop_life SET announced = ? WHERE id = 1", [best.key]);
     const now = await this.#now();
     if (checkedAt !== undefined && now - checkedAt < delayMs / 2) return;
     this.#floorLost = true;
@@ -1101,7 +1101,7 @@ export class SyncEngine {
       break;
     }
     // Until it is replaced, look again at the next sync, but only if this device can replace it.
-    if (!this.#floorLost || floor < highest) await db.run("UPDATE byob_life SET checked_at = ? WHERE id = 1", [BigInt(now)]);
+    if (!this.#floorLost || floor < highest) await db.run("UPDATE deaddrop_life SET checked_at = ? WHERE id = 1", [BigInt(now)]);
   }
 
   /** Is this file gone, incomplete or forged? Not merely one this device has no key for, or is too old to read. */
@@ -1114,8 +1114,8 @@ export class SyncEngine {
       decodeSegment(bytes, { dataset, site, name }, keyring);
       return false;
     } catch (error) {
-      if (!(error instanceof ByobError)) throw error;
-      return error.code === "BYOB_FORMAT" || FORGED_CODES.has(error.code);
+      if (!(error instanceof DeaddropError)) throw error;
+      return error.code === "DEADDROP_FORMAT" || FORGED_CODES.has(error.code);
     }
   }
 
@@ -1124,8 +1124,8 @@ export class SyncEngine {
     const { floor, announced } = await this.#life();
     if (!floor || this.#options.testHooks?.skipFloor) return false;
     if (this.#floorLost && floor >= (parseKey(`${this.#root}/sites/`, announced!)?.floor ?? 0)) return true;
-    const [own] = await this.#options.db.all("SELECT coalesce(max(floor), 0) AS floor FROM byob_floors");
-    return (await this.#options.db.all(`SELECT 1 FROM byob_own o WHERE o.hlc >= ${stampAt(Number(own!["floor"]))} AND ${forgottenOwn(floor)} LIMIT 1`)).length > 0;
+    const [own] = await this.#options.db.all("SELECT coalesce(max(floor), 0) AS floor FROM deaddrop_floors");
+    return (await this.#options.db.all(`SELECT 1 FROM deaddrop_own o WHERE o.hlc >= ${stampAt(Number(own!["floor"]))} AND ${forgottenOwn(floor)} LIMIT 1`)).length > 0;
   }
 
   /**
@@ -1146,13 +1146,13 @@ export class SyncEngine {
   /** Delete this site's older snapshots once its newest snapshot past the grace period reads back intact. */
   async #compactSnapshots(cutoff: number): Promise<number> {
     const { db, store } = this.#options;
-    const [newest] = await db.all("SELECT key, seq FROM byob_snaps WHERE at IS NOT NULL AND at <= ? ORDER BY seq DESC LIMIT 1", [cutoff]);
+    const [newest] = await db.all("SELECT key, seq FROM deaddrop_snaps WHERE at IS NOT NULL AND at <= ? ORDER BY seq DESC LIMIT 1", [cutoff]);
     if (!newest) return 0;
-    const older = (await db.all("SELECT key FROM byob_snaps WHERE seq < ?", [newest["seq"] ?? 0])).map((r) => String(r["key"]));
+    const older = (await db.all("SELECT key FROM deaddrop_snaps WHERE seq < ?", [newest["seq"] ?? 0])).map((r) => String(r["key"]));
     if (older.length === 0 || !(await this.#readsBack(String(newest["key"])))) return 0;
     await forEachLimit(older, DELETE_CONCURRENCY, async (key) => {
       await store.delete(key);
-      await db.run("DELETE FROM byob_snaps WHERE key = ?", [key]);
+      await db.run("DELETE FROM deaddrop_snaps WHERE key = ?", [key]);
     });
     return older.length;
   }
@@ -1168,28 +1168,28 @@ export class SyncEngine {
       decodeSegment(bytes, { dataset, site: parsed.site, name: parsed.name }, keyring);
       return true;
     } catch (error) {
-      if (error instanceof ByobError) return false;
+      if (error instanceof DeaddropError) return false;
       throw error;
     }
   }
 
   async #compactCheckpoints(cutoff: number): Promise<number> {
     const { db, store } = this.#options;
-    const [newest] = await db.all("SELECT seq, key FROM byob_ckpts WHERE at IS NOT NULL AND at <= ? ORDER BY seq DESC LIMIT 1", [cutoff]);
+    const [newest] = await db.all("SELECT seq, key FROM deaddrop_ckpts WHERE at IS NOT NULL AND at <= ? ORDER BY seq DESC LIMIT 1", [cutoff]);
     if (!newest) return 0;
     const upto = Number(newest["seq"]);
     const uncovered = this.#options.testHooks?.compactUncovered ? " OR ckpt IS NULL" : "";
-    const segments = (await db.all(`SELECT key FROM byob_written WHERE ckpt <= ?${uncovered}`, [upto])).map((r) => String(r["key"]));
-    const checkpoints = (await db.all("SELECT key FROM byob_ckpts WHERE seq < ?", [upto])).map((r) => String(r["key"]));
+    const segments = (await db.all(`SELECT key FROM deaddrop_written WHERE ckpt <= ?${uncovered}`, [upto])).map((r) => String(r["key"]));
+    const checkpoints = (await db.all("SELECT key FROM deaddrop_ckpts WHERE seq < ?", [upto])).map((r) => String(r["key"]));
     if (segments.length === 0 && checkpoints.length === 0) return 0;
     if (!(await this.#readsBack(String(newest["key"])))) return 0;
     await forEachLimit(segments, DELETE_CONCURRENCY, async (key) => {
       await store.delete(key);
-      await db.run("DELETE FROM byob_written WHERE key = ?", [key]);
+      await db.run("DELETE FROM deaddrop_written WHERE key = ?", [key]);
     });
     await forEachLimit(checkpoints, DELETE_CONCURRENCY, async (key) => {
       await store.delete(key);
-      await db.run("DELETE FROM byob_ckpts WHERE key = ?", [key]);
+      await db.run("DELETE FROM deaddrop_ckpts WHERE key = ?", [key]);
     });
     return segments.length + checkpoints.length;
   }
@@ -1227,23 +1227,23 @@ export class SyncEngine {
     const fresh = newId(random);
     const again = new Set(keys);
     // A listing can miss files. Those that are gone stay on record, to be reported as vanished.
-    const unlisted = (await db.all("SELECT key FROM byob_applied")).map((row) => String(row["key"])).filter((key) => !again.has(key));
+    const unlisted = (await db.all("SELECT key FROM deaddrop_applied")).map((row) => String(row["key"])).filter((key) => !again.has(key));
     await forEachLimit(unlisted, FETCH_CONCURRENCY, async (key) => {
       if ((await store.get(key)) !== undefined) again.add(key);
     });
     await db.transaction(async () => {
-      await db.run("UPDATE byob_site SET site_id = ?, last_seq = 0, own_seq = 0 WHERE id = 1 AND site_id = ?", [fresh, siteId]);
+      await db.run("UPDATE deaddrop_site SET site_id = ?, last_seq = 0, own_seq = 0 WHERE id = 1 AND site_id = ?", [fresh, siteId]);
       await this.#adoptPending(siteId, fresh);
-      await db.run("DELETE FROM byob_own");
-      await db.run("DELETE FROM byob_ckpts");
-      await db.run("DELETE FROM byob_written");
-      await db.run("DELETE FROM byob_snaps");
-      await db.run("DELETE FROM byob_floors");
-      await db.run("DELETE FROM byob_republished");
+      await db.run("DELETE FROM deaddrop_own");
+      await db.run("DELETE FROM deaddrop_ckpts");
+      await db.run("DELETE FROM deaddrop_written");
+      await db.run("DELETE FROM deaddrop_snaps");
+      await db.run("DELETE FROM deaddrop_floors");
+      await db.run("DELETE FROM deaddrop_republished");
       // This copy may have merged files it never recorded writing, which
       // moving values to the new id undid. And a value of any site from the
       // same time as one of those may win from the new id, though not from the old.
-      for (const key of again) await db.run("DELETE FROM byob_applied WHERE key = ?", [key]);
+      for (const key of again) await db.run("DELETE FROM deaddrop_applied WHERE key = ?", [key]);
     });
     return fresh;
   }
@@ -1258,39 +1258,39 @@ export class SyncEngine {
    */
   async #adoptPending(old: string, fresh: string): Promise<void> {
     const { db, schema } = this.#options;
-    const pending = (column: string) => `EXISTS (SELECT 1 FROM byob_dirty d WHERE d.tbl = byob_cells.tbl AND d.pk = byob_cells.pk AND d.col = ${column})`;
+    const pending = (column: string) => `EXISTS (SELECT 1 FROM deaddrop_dirty d WHERE d.tbl = deaddrop_cells.tbl AND d.pk = deaddrop_cells.pk AND d.col = ${column})`;
     const statements: string[] = [];
     for (const [table, spec] of Object.entries(schema)) {
       for (const [column, policy] of Object.entries(spec.columns)) {
-        const from = `byob_cells.tbl = ${quoteText(table)} AND byob_cells.site = '${old}'`;
+        const from = `deaddrop_cells.tbl = ${quoteText(table)} AND deaddrop_cells.site = '${old}'`;
         if (policy.kind === "counter") {
           const before = quoteText(`${column}+${old}`);
           const after = quoteText(`${column}+${fresh}`);
-          const own = "o.tbl = byob_cells.tbl AND o.pk = byob_cells.pk AND o.col = byob_cells.col";
-          const mine = `${from} AND byob_cells.col = ${before} AND ${pending(before)}`;
+          const own = "o.tbl = deaddrop_cells.tbl AND o.pk = deaddrop_cells.pk AND o.col = deaddrop_cells.col";
+          const mine = `${from} AND deaddrop_cells.col = ${before} AND ${pending(before)}`;
           statements.push(
             // The part not published yet, then the published part as it was.
-            `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
-              SELECT tbl, pk, ${after}, (SELECT hlc FROM byob_site WHERE id = 1), '${fresh}', value - coalesce((SELECT o.value FROM byob_own o WHERE ${own}), 0) FROM byob_cells WHERE ${mine};`,
-            `INSERT INTO byob_dirty (tbl, pk, col) SELECT tbl, pk, ${after} FROM byob_cells WHERE ${mine};`,
-            `UPDATE byob_cells SET (hlc, value) = (SELECT o.hlc, o.value FROM byob_own o WHERE ${own}) WHERE ${mine} AND EXISTS (SELECT 1 FROM byob_own o WHERE ${own});`,
-            `DELETE FROM byob_cells WHERE ${mine} AND NOT EXISTS (SELECT 1 FROM byob_own o WHERE ${own});`,
-            `DELETE FROM byob_dirty WHERE tbl = ${quoteText(table)} AND col = ${before};`,
+            `INSERT INTO deaddrop_cells (tbl, pk, col, hlc, site, value)
+              SELECT tbl, pk, ${after}, (SELECT hlc FROM deaddrop_site WHERE id = 1), '${fresh}', value - coalesce((SELECT o.value FROM deaddrop_own o WHERE ${own}), 0) FROM deaddrop_cells WHERE ${mine};`,
+            `INSERT INTO deaddrop_dirty (tbl, pk, col) SELECT tbl, pk, ${after} FROM deaddrop_cells WHERE ${mine};`,
+            `UPDATE deaddrop_cells SET (hlc, value) = (SELECT o.hlc, o.value FROM deaddrop_own o WHERE ${own}) WHERE ${mine} AND EXISTS (SELECT 1 FROM deaddrop_own o WHERE ${own});`,
+            `DELETE FROM deaddrop_cells WHERE ${mine} AND NOT EXISTS (SELECT 1 FROM deaddrop_own o WHERE ${own});`,
+            `DELETE FROM deaddrop_dirty WHERE tbl = ${quoteText(table)} AND col = ${before};`,
           );
         } else if (tracksVersions(policy)) {
-          const replaced = `FROM byob_cells JOIN byob_own w ON w.tbl = byob_cells.tbl AND w.pk = byob_cells.pk AND w.col = byob_cells.col AND w.site = '${old}' AND w.hlc < byob_cells.hlc
-            JOIN byob_own r ON ${runOf("r", "w", column)}
-            JOIN byob_cells n ON n.tbl = w.tbl AND n.pk = w.pk AND n.col = r.col AND n.value = r.value
-            WHERE ${from} AND byob_cells.col = ${quoteText(column)} AND ${pending(quoteText(column))}`;
+          const replaced = `FROM deaddrop_cells JOIN deaddrop_own w ON w.tbl = deaddrop_cells.tbl AND w.pk = deaddrop_cells.pk AND w.col = deaddrop_cells.col AND w.site = '${old}' AND w.hlc < deaddrop_cells.hlc
+            JOIN deaddrop_own r ON ${runOf("r", "w", column)}
+            JOIN deaddrop_cells n ON n.tbl = w.tbl AND n.pk = w.pk AND n.col = r.col AND n.value = r.value
+            WHERE ${from} AND deaddrop_cells.col = ${quoteText(column)} AND ${pending(quoteText(column))}`;
           const name = versionColumn(column, "r.value", "w.site");
           statements.push(
             // A value that continues the run published last replaced it knowingly. When
             // a new run was started, the triggers already recorded what became of the old one.
-            `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${replaced};`,
-            `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value) SELECT w.tbl, w.pk, ${name}, ${tickAfter("w.hlc")}, w.site, NULL ${replaced}
-              ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, value = NULL WHERE excluded.hlc > byob_cells.hlc;`,
-            `UPDATE byob_cells SET value = CASE WHEN col = ${quoteText(column)} THEN value ELSE hlc END, site = '${fresh}'
-              WHERE ${from} AND byob_cells.col IN (${quoteText(column)}, ${quoteText(runColumn(column))}) AND ${pending(quoteText(column))};`,
+            `INSERT OR IGNORE INTO deaddrop_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${replaced};`,
+            `INSERT INTO deaddrop_cells (tbl, pk, col, hlc, site, value) SELECT w.tbl, w.pk, ${name}, ${tickAfter("w.hlc")}, w.site, NULL ${replaced}
+              ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, value = NULL WHERE excluded.hlc > deaddrop_cells.hlc;`,
+            `UPDATE deaddrop_cells SET value = CASE WHEN col = ${quoteText(column)} THEN value ELSE hlc END, site = '${fresh}'
+              WHERE ${from} AND deaddrop_cells.col IN (${quoteText(column)}, ${quoteText(runColumn(column))}) AND ${pending(quoteText(column))};`,
           );
         }
       }
@@ -1308,16 +1308,16 @@ export class SyncEngine {
     if (this.#options.testHooks?.skipRepair) return [];
     const { db, store } = this.#options;
     const present = new Set(listed);
-    const handled = new Set((await db.all("SELECT key FROM byob_republished")).map((row) => String(row["key"])));
+    const handled = new Set((await db.all("SELECT key FROM deaddrop_republished")).map((row) => String(row["key"])));
     const lost: string[] = [];
     const check = async (key: string) => {
       if (!handled.has(key) && !present.has(key) && (await store.get(key)) === undefined) lost.push(key);
     };
-    const [newest] = await db.all("SELECT seq, key FROM byob_ckpts ORDER BY seq DESC LIMIT 1");
+    const [newest] = await db.all("SELECT seq, key FROM deaddrop_ckpts ORDER BY seq DESC LIMIT 1");
     if (newest) await check(String(newest["key"]));
     const after = newest ? Number(newest["seq"]) : 0;
     const own = await db.all(
-      "SELECT key FROM byob_written WHERE landed = 1 UNION SELECT key FROM byob_applied WHERE key > ? AND key < ?",
+      "SELECT key FROM deaddrop_written WHERE landed = 1 UNION SELECT key FROM deaddrop_applied WHERE key > ? AND key < ?",
       [`${prefix}seg/`, `${prefix}seg0`],
     );
     for (const row of own) {
@@ -1338,12 +1338,12 @@ export class SyncEngine {
     const { db } = this.#options;
     await db.transaction(async () => {
       await db.run(
-        `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col)
-         SELECT o.tbl, o.pk, o.col FROM byob_own o
-         JOIN byob_cells c ON c.tbl = o.tbl AND c.pk = o.pk AND c.col = o.col
+        `INSERT OR IGNORE INTO deaddrop_dirty (tbl, pk, col)
+         SELECT o.tbl, o.pk, o.col FROM deaddrop_own o
+         JOIN deaddrop_cells c ON c.tbl = o.tbl AND c.pk = o.pk AND c.col = o.col
          WHERE c.hlc = o.hlc AND c.site = o.site`,
       );
-      for (const key of lost) await db.run("INSERT OR IGNORE INTO byob_republished (key) VALUES (?)", [key]);
+      for (const key of lost) await db.run("INSERT OR IGNORE INTO deaddrop_republished (key) VALUES (?)", [key]);
     });
   }
 
@@ -1369,7 +1369,7 @@ export class SyncEngine {
     for (;;) {
       const page = (await db.all(
         `SELECT d.tbl, d.pk, d.col, c.hlc, c.site, c.value
-         FROM byob_dirty d JOIN byob_cells c ON c.tbl = d.tbl AND c.pk = d.pk AND c.col = d.col
+         FROM deaddrop_dirty d JOIN deaddrop_cells c ON c.tbl = d.tbl AND c.pk = d.pk AND c.col = d.col
          ${cursor ? "WHERE (d.tbl, d.pk, d.col) > (?, ?, ?)" : ""}
          ORDER BY d.tbl, d.pk, d.col LIMIT ?`,
         cursor ? [cursor.table, cursor.pk, cursor.column, pageSize] : [pageSize],
@@ -1390,7 +1390,7 @@ export class SyncEngine {
       }
       if (!full) return { cells, oversized, more: false };
       cursor = rows.at(-1)?.at(-1);
-      if (!cursor) throw new ByobError("BYOB_INVARIANT", "A row has more cells than a page holds");
+      if (!cursor) throw new DeaddropError("DEADDROP_INVARIANT", "A row has more cells than a page holds");
     }
   }
 
@@ -1400,7 +1400,7 @@ export class SyncEngine {
    * Before the first write: make sure this device's encryption setting
    * matches the dataset's, and that its current key is the one storage knows
    * under that id. Creates `dataset.cbor` if no device has yet. A partial or
-   * unreadable file refuses the write (`BYOB_FORMAT`); retry later.
+   * unreadable file refuses the write (`DEADDROP_FORMAT`); retry later.
    */
   async #checkDataset(): Promise<void> {
     const { store, dataset, keyring } = this.#options;
@@ -1412,19 +1412,19 @@ export class SyncEngine {
       const { forgetting } = await this.#life();
       await store.put(datasetMarkerKey(dataset), datasetMarkerBytes(dataset, { encrypted: keyring !== undefined, ...(forgetting ? { forgetting } : {}) }));
     } else if (parseDatasetMarker(marker, dataset).encrypted !== (keyring !== undefined)) {
-      throw new ByobError("BYOB_ENCRYPTION_MISMATCH", keyring
+      throw new DeaddropError("DEADDROP_ENCRYPTION_MISMATCH", keyring
         ? "This dataset is not encrypted, but a keyring was given"
         : "This dataset is encrypted; open it with a keyring");
     }
     if (keyring && (await checkKeyring(store, dataset, keyring, [keyring.current])).length > 0) {
-      throw new ByobError("BYOB_KEY_MISMATCH", `Key ${keyring.current} is not the key this dataset uses under that id`);
+      throw new DeaddropError("DEADDROP_KEY_MISMATCH", `Key ${keyring.current} is not the key this dataset uses under that id`);
     }
     this.#checkedFor = current ?? "";
   }
 
   async #site(): Promise<SqlRow> {
-    const [row] = await this.#options.db.all("SELECT site_id, last_seq, hlc, applied_total FROM byob_site WHERE id = 1");
-    if (!row) throw new ByobError("BYOB_INVARIANT", "byob-sync is not installed in this database");
+    const [row] = await this.#options.db.all("SELECT site_id, last_seq, hlc, applied_total FROM deaddrop_site WHERE id = 1");
+    if (!row) throw new DeaddropError("DEADDROP_INVARIANT", "deaddrop is not installed in this database");
     return row;
   }
 
@@ -1445,12 +1445,12 @@ function toCell(row: SqlRow): Cell {
 function validateCells(cells: readonly Cell[]): void {
   for (const cell of cells) {
     if (cell.column === EXISTS_COLUMN && cell.value !== 0n && cell.value !== 1n) {
-      throw new ByobError("BYOB_FORMAT", "Row-existence cell must be 0 or 1");
+      throw new DeaddropError("DEADDROP_FORMAT", "Row-existence cell must be 0 or 1");
     }
     // It becomes part of a column name.
-    if (cell.column.endsWith("^") && typeof cell.value !== "bigint") throw new ByobError("BYOB_FORMAT", "A run must be an integer");
+    if (cell.column.endsWith("^") && typeof cell.value !== "bigint") throw new DeaddropError("DEADDROP_FORMAT", "A run must be an integer");
     if (cell.pk === null || !/^[0-9a-f]{32}$/.test(cell.site) || cell.table.length === 0 || cell.column.length === 0) {
-      throw new ByobError("BYOB_FORMAT", "Segment cell is invalid");
+      throw new DeaddropError("DEADDROP_FORMAT", "Segment cell is invalid");
     }
   }
 }

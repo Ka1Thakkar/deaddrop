@@ -13,7 +13,7 @@
  * byte comes from untrusted storage.
  */
 
-import { ByobError } from "./errors.ts";
+import { DeaddropError } from "./errors.ts";
 
 export type CborValue =
   | null
@@ -98,17 +98,17 @@ export function encodeCbor(value: CborValue): Uint8Array {
 }
 
 function write(writer: Writer, value: CborValue, depth: number): void {
-  if (depth > MAX_DEPTH) throw new ByobError("BYOB_FORMAT", "CBOR value is nested too deeply");
+  if (depth > MAX_DEPTH) throw new DeaddropError("DEADDROP_FORMAT", "CBOR value is nested too deeply");
   if (value === null) return writer.byte(0xf6);
   if (value === false) return writer.byte(0xf4);
   if (value === true) return writer.byte(0xf5);
   if (typeof value === "bigint") {
     if (value >= 0n) {
-      if (value > MAX_U64) throw new ByobError("BYOB_FORMAT", "Integer exceeds 64 bits");
+      if (value > MAX_U64) throw new DeaddropError("DEADDROP_FORMAT", "Integer exceeds 64 bits");
       return writer.head(0, value);
     }
     const argument = -1n - value;
-    if (argument > MAX_U64) throw new ByobError("BYOB_FORMAT", "Integer exceeds 64 bits");
+    if (argument > MAX_U64) throw new DeaddropError("DEADDROP_FORMAT", "Integer exceeds 64 bits");
     return writer.head(1, argument);
   }
   if (typeof value === "number") {
@@ -157,8 +157,8 @@ export function decodeCbor(bytes: Uint8Array): CborValue {
   return value;
 }
 
-function malformed(reason: string): ByobError {
-  return new ByobError("BYOB_FORMAT", `Malformed CBOR: ${reason}`);
+function malformed(reason: string): DeaddropError {
+  return new DeaddropError("DEADDROP_FORMAT", `Malformed CBOR: ${reason}`);
 }
 
 class Reader {

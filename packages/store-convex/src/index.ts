@@ -1,15 +1,15 @@
 import { ConvexClient, ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
 import { ConvexError } from "convex/values";
-import { ByobError, type BlobStore, type ByobErrorCode, type Watch } from "@byob-sync/core";
+import { DeaddropError, type BlobStore, type DeaddropErrorCode, type Watch } from "@deaddrop/core";
 import type { StoreFunctions } from "./api.ts";
 
 export interface ConvexStoreOptions {
   /** Deployment URL, such as `https://happy-otter-123.convex.cloud`. */
   readonly url: string;
-  /** The deployment's `BYOB_SYNC_KEY`. */
+  /** The deployment's `DEADDROP_SYNC_KEY`. */
   readonly syncKey: string;
-  /** The file in the deployment's `convex/` folder that exports `byobFunctions`. Default `byob`. */
+  /** The file in the deployment's `convex/` folder that exports `deaddropFunctions`. Default `deaddrop`. */
   readonly module?: string;
   /** Defaults to the global `fetch`. */
   readonly fetch?: typeof fetch;
@@ -26,7 +26,7 @@ const CHUNK_BYTES = 1_000_000;
 const READ_ATTEMPTS = 3;
 /** Convex's HTTP status for an error the function itself threw. */
 const FUNCTION_FAILED = 560;
-const CODES: readonly string[] = ["BYOB_AUTH", "BYOB_STORAGE"] satisfies ByobErrorCode[];
+const CODES: readonly string[] = ["DEADDROP_AUTH", "DEADDROP_STORAGE"] satisfies DeaddropErrorCode[];
 
 /**
  * `BlobStore` in the user's own Convex deployment, holding the same files as
@@ -38,7 +38,7 @@ const CODES: readonly string[] = ["BYOB_AUTH", "BYOB_STORAGE"] satisfies ByobErr
  */
 export function convexStore(options: ConvexStoreOptions): ConvexStore {
   const { syncKey } = options;
-  const module = options.module ?? "byob";
+  const module = options.module ?? "deaddrop";
   const doFetch = options.fetch ?? ((input, init) => fetch(input, init));
   const http = new ConvexHttpClient(options.url, {
     // The check only accepts Convex's own domains and ports, not every self-hosted one.
@@ -51,10 +51,10 @@ export function convexStore(options: ConvexStoreOptions): ConvexStore {
         // Read the body here, so an answer cut off halfway is known to be a network failure.
         response = new Response(await answer.arrayBuffer(), { status: answer.status, headers: answer.headers });
       } catch (error) {
-        throw new ByobError("BYOB_UNREACHABLE", `Convex request failed: ${error instanceof Error ? error.message : String(error)}`);
+        throw new DeaddropError("DEADDROP_UNREACHABLE", `Convex request failed: ${error instanceof Error ? error.message : String(error)}`);
       }
       if (response.status === 429 || (response.status >= 500 && response.status !== FUNCTION_FAILED)) {
-        throw new ByobError("BYOB_UNREACHABLE", `Convex answered ${response.status}`);
+        throw new DeaddropError("DEADDROP_UNREACHABLE", `Convex answered ${response.status}`);
       }
       return response;
     },
@@ -97,7 +97,7 @@ export function convexStore(options: ConvexStoreOptions): ConvexStore {
         }
         if (index === found.chunks) return bytes;
       }
-      throw new ByobError("BYOB_UNREACHABLE", "A file on Convex kept changing while it was read");
+      throw new DeaddropError("DEADDROP_UNREACHABLE", "A file on Convex kept changing while it was read");
     },
     async list(prefix) {
       const keys: string[] = [];
@@ -140,10 +140,10 @@ async function coded<T>(call: Promise<T>): Promise<T> {
   try {
     return await call;
   } catch (error) {
-    if (error instanceof ByobError) throw error;
+    if (error instanceof DeaddropError) throw error;
     const data: unknown = error instanceof ConvexError ? error.data : undefined;
     const { code, message } = (typeof data === "object" && data !== null ? data : {}) as { code?: unknown; message?: unknown };
-    if (typeof code === "string" && CODES.includes(code)) throw new ByobError(code as ByobErrorCode, `Convex refused: ${String(message)}`);
-    throw new ByobError("BYOB_STORAGE", `Convex failed: ${error instanceof Error ? error.message : String(error)}`);
+    if (typeof code === "string" && CODES.includes(code)) throw new DeaddropError(code as DeaddropErrorCode, `Convex refused: ${String(message)}`);
+    throw new DeaddropError("DEADDROP_STORAGE", `Convex failed: ${error instanceof Error ? error.message : String(error)}`);
   }
 }

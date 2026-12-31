@@ -1,14 +1,14 @@
 /**
  * Deterministic simulation: several devices, each with a real SQLite database
  * and the real sync engine, sharing one faulty `SimStore`. One seed fixes every
- * choice, so any failure replays exactly with `BYOB_SEED=<seed>`.
+ * choice, so any failure replays exactly with `DEADDROP_SEED=<seed>`.
  *
  * After a random run of edits, syncs, crashes, restores, clock jumps and
  * outages, all faults are healed and every device syncs to a fixpoint. Then:
  *
  * 1. Convergence and oracle: every device's app tables equal the projection
  *    of an independent TypeScript fold over every segment in storage, and its
- *    `byob_cells` equal that fold's winners exactly.
+ *    `deaddrop_cells` equal that fold's winners exactly.
  * 2. Durability: every local edit that was not undone by restoring a backup
  *    is in storage, or superseded by a winning stamp.
  * 3. No echo: the engine asserts this itself on every apply.
@@ -16,7 +16,7 @@
  *    file only when a checkpoint of the same site that it also applied has
  *    an equal or higher seq, or when the file is a snapshot. Restoring a
  *    backup is the exception.
- * 5. Nothing is left pending: `byob_dirty` is empty everywhere.
+ * 5. Nothing is left pending: `deaddrop_dirty` is empty everywhere.
  * The oracle folds every segment and checkpoint left in storage, so a
  * compaction that deletes anything a checkpoint does not cover shows up as
  * a device holding cells the oracle lacks, or as a lost edit.
@@ -66,7 +66,7 @@
 
 import { DatabaseSync } from "node:sqlite";
 import {
-  ByobError,
+  DeaddropError,
   createDataset,
   enableForgetting,
   datasetRoot,
@@ -87,8 +87,8 @@ import {
   type SqlValue,
   type SyncEngine,
   type TestHooks,
-} from "@byob-sync/core";
-import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
+} from "@deaddrop/core";
+import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
 import { canonicalRow, canonicalValue, cellKey, compareStamps, expectedConflicts, foldCells, foldVersions, isRegistered, projectRows } from "./oracle.ts";
 import { Prng } from "./prng.ts";
 import { DEFAULT_FAULTS, NO_FAULTS, SimFault, SimStore, type FaultRates } from "./sim-store.ts";
@@ -354,7 +354,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       // readers that saw it are right to keep reporting it until the writer's
       // next checkpoint covers its seq.
       await device.engine.pull();
-      const keys = readAll(device.database, "SELECT key FROM byob_vanished")
+      const keys = readAll(device.database, "SELECT key FROM deaddrop_vanished")
         .map((row) => String(row["key"])).filter((key) => !store.landedButFailed.has(key) || writerKnows(key));
       if (keys.length > 0) {
         throw new InvariantViolation(`${device.name} still reports ${keys.length} vanished files after healing: ${keys.join(", ")}`);
@@ -408,7 +408,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
 
   /** The engine goes by the time the triggers see. Runs without forgetting only tell it before an edit. */
   function tellTime(device: Device): void {
-    if (forgetting) device.database.prepare("UPDATE byob_site SET clock_ms = ? WHERE id = 1").run(deviceClock(device));
+    if (forgetting) device.database.prepare("UPDATE deaddrop_site SET clock_ms = ? WHERE id = 1").run(deviceClock(device));
   }
 
   async function noteForgetting(device: Device, pull?: PullResult, flush?: FlushResult): Promise<void> {
@@ -450,7 +450,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   /** Every text in a `preserve` column this device shows its user, as a value or as a conflict, or will once the row stops waiting. */
   async function shownTexts(device: Device): Promise<Set<SqlValue>> {
     const current = readAll(device.database, `SELECT body AS v FROM items UNION ALL SELECT text FROM notes UNION ALL SELECT label FROM tags
-      UNION ALL SELECT c.value FROM byob_waiting w JOIN byob_cells c ON c.tbl = w.tbl AND c.pk = w.pk AND c.col IN ('text', 'label')`).map((row) => row["v"]!);
+      UNION ALL SELECT c.value FROM deaddrop_waiting w JOIN deaddrop_cells c ON c.tbl = w.tbl AND c.pk = w.pk AND c.col IN ('text', 'label')`).map((row) => row["v"]!);
     return new Set([...current, ...(await device.engine.conflicts()).map((conflict) => conflict.value)]);
   }
 
@@ -483,9 +483,9 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   function writerKnows(key: string): boolean {
     const site = key.slice(`${datasetRoot(DATASET)}/sites/`.length).split("/")[0];
     return devices.some((device) => {
-      const row = device.database.prepare("SELECT site_id FROM byob_site WHERE id = 1").get() as { site_id: string } | undefined;
+      const row = device.database.prepare("SELECT site_id FROM deaddrop_site WHERE id = 1").get() as { site_id: string } | undefined;
       return row?.site_id === site && device.database.prepare(
-        "SELECT 1 FROM byob_applied WHERE key = ? UNION SELECT 1 FROM byob_written WHERE key = ? AND landed = 1").get(key, key) !== undefined;
+        "SELECT 1 FROM deaddrop_applied WHERE key = ? UNION SELECT 1 FROM deaddrop_written WHERE key = ? AND landed = 1").get(key, key) !== undefined;
     });
   }
 
@@ -494,7 +494,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     const root = `${datasetRoot(DATASET)}/sites/`;
     const since = now - rng.int(0, 3_000);
     const sites = new Map(devices.map((device) => {
-      const row = device.database.prepare("SELECT site_id, last_seq FROM byob_site WHERE id = 1").get() as { site_id: string; last_seq: number } | undefined;
+      const row = device.database.prepare("SELECT site_id, last_seq FROM deaddrop_site WHERE id = 1").get() as { site_id: string; last_seq: number } | undefined;
       return [row?.site_id ?? "", Number(row?.last_seq ?? 0)] as const;
     }));
     const doomed = [...store.allObjects().keys()].filter((key) => key.startsWith(root) && !forged.has(key));
@@ -544,7 +544,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
 
   function editRandomly(device: Device, step: number): void {
     const { database } = device;
-    database.prepare("UPDATE byob_site SET clock_ms = ? WHERE id = 1").run(deviceClock(device));
+    database.prepare("UPDATE deaddrop_site SET clock_ms = ? WHERE id = 1").run(deviceClock(device));
     const { schema } = device;
     const roll = rng.float();
     const table = roll < 0.6 ? "items" : roll < 0.8 || !schema["notes"] ? "tags" : "notes";
@@ -603,10 +603,10 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
     }
     for (const statement of statements) {
       const contribution = () => (columns.includes("likes")
-        ? readAll(database, `SELECT coalesce(sum(value), 0) AS n FROM byob_cells WHERE tbl = 'items' AND pk = '${pk}' AND col LIKE 'likes+%'`)[0]!["n"] as bigint : 0n);
+        ? readAll(database, `SELECT coalesce(sum(value), 0) AS n FROM deaddrop_cells WHERE tbl = 'items' AND pk = '${pk}' AND col LIKE 'likes+%'`)[0]!["n"] as bigint : 0n);
       const start = contribution();
       // An insert replaces the count of a row that was known here, and adds to one that was not.
-      const known = readAll(database, `SELECT 1 FROM byob_cells WHERE tbl = 'items' AND pk = '${pk}' AND col = '-'`).length > 0;
+      const known = readAll(database, `SELECT 1 FROM deaddrop_cells WHERE tbl = 'items' AND pk = '${pk}' AND col = '-'`).length > 0;
       const inserted = statement.sql.startsWith("INSERT") && columns.includes("likes") ? statement.params[1 + columns.indexOf("likes")] as bigint : undefined;
       database.prepare(statement.sql).run(...statement.params);
       const [after] = columns.includes("likes") ? readAll(database, `SELECT likes FROM items WHERE id = '${pk}'`) : [];
@@ -620,8 +620,8 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
 
   function recordWitnesses(device: Device, table: string, pk: string, step: number): void {
     const statement = device.database.prepare(
-      `SELECT tbl, pk, col, hlc, site, value FROM byob_cells
-       WHERE tbl = ? AND pk = ? AND hlc = (SELECT hlc FROM byob_site WHERE id = 1)`,
+      `SELECT tbl, pk, col, hlc, site, value FROM deaddrop_cells
+       WHERE tbl = ? AND pk = ? AND hlc = (SELECT hlc FROM deaddrop_site WHERE id = 1)`,
     );
     statement.setReadBigInts(true);
     for (const row of statement.all(table, pk) as Record<string, SqlValue>[]) {
@@ -631,7 +631,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
 
   async function runEngine(device: Device, operation: "pull" | "flush" | "sync", step: number): Promise<void> {
     tellTime(device);
-    const standing = () => device.database.prepare("SELECT site_id, synced_at, (SELECT count(*) FROM byob_dirty) AS dirty FROM byob_site, byob_life").get() as { site_id: string; synced_at: number | null; dirty: number };
+    const standing = () => device.database.prepare("SELECT site_id, synced_at, (SELECT count(*) FROM deaddrop_dirty) AS dirty FROM deaddrop_site, deaddrop_life").get() as { site_id: string; synced_at: number | null; dirty: number };
     const before = standing();
     try {
       const result = await device.engine[operation]();
@@ -639,9 +639,9 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       log(`${step} ${device.name} ${operation} ${JSON.stringify(result, (_, value) => typeof value === "bigint" ? String(value) : value)}`);
     } catch (error) {
       // A partial read of dataset.cbor or a key file makes flush refuse to write.
-      const partialRead = error instanceof ByobError && error.code === "BYOB_FORMAT" && operation !== "pull";
+      const partialRead = error instanceof DeaddropError && error.code === "DEADDROP_FORMAT" && operation !== "pull";
       // So does one that is missing, or is read partly, for a device that has rows but is new. Only a dataset that forgets has more to wait for.
-      const notReady = error instanceof ByobError && error.code === "BYOB_NOT_READY" && (forgetting || error.message.includes("dataset.cbor"));
+      const notReady = error instanceof DeaddropError && error.code === "DEADDROP_NOT_READY" && (forgetting || error.message.includes("dataset.cbor"));
       if (!(error instanceof SimFault) && !partialRead && !notReady) throw error;
       faults += 1;
       log(`${step} ${device.name} ${operation} fault: ${error.message}`);
@@ -655,7 +655,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
 
   function checkFrontier(device: Device): void {
     const root = `${datasetRoot(DATASET)}/sites/`;
-    const applied = new Set(readAll(device.database, "SELECT key FROM byob_applied").map((row) => String(row["key"])));
+    const applied = new Set(readAll(device.database, "SELECT key FROM deaddrop_applied").map((row) => String(row["key"])));
     const parse = (key: string) => {
       const [site, , name] = key.slice(root.length).split("/");
       const parsed = name ? parseSegmentName(name) : undefined;
@@ -693,7 +693,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
   }
 
   function siteOf(device: Device): string {
-    return String((device.database.prepare("SELECT site_id FROM byob_site WHERE id = 1").get() as { site_id: string }).site_id);
+    return String((device.database.prepare("SELECT site_id FROM deaddrop_site WHERE id = 1").get() as { site_id: string }).site_id);
   }
 
   /** Whether two databases wrote as one site: it then used some segment seq twice. */
@@ -722,7 +722,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
         if (!forgetting) cells.push(...decoded);
         segments += 1;
       } catch (error) {
-        if (!(error instanceof ByobError)) throw error;
+        if (!(error instanceof DeaddropError)) throw error;
         throw new InvariantViolation(`storage holds an invalid file ${key}: ${error.message}`);
       }
     }
@@ -762,9 +762,9 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
 
     for (const device of devices) {
       const { rows: expectedRows, orphans, cells: allCells, losers: allLosers, conflicts: expectedList } = expected.get(device.schema)!;
-      const dirty = device.database.prepare("SELECT count(*) AS n FROM byob_dirty").get() as { n: number };
+      const dirty = device.database.prepare("SELECT count(*) AS n FROM deaddrop_dirty").get() as { n: number };
       if (dirty.n !== 0) throw new InvariantViolation(`${device.name} still has ${dirty.n} pending cells`);
-      const held = readAll(device.database, "SELECT tbl, pk, col, hlc, site, value FROM byob_cells").map(toCell);
+      const held = readAll(device.database, "SELECT tbl, pk, col, hlc, site, value FROM deaddrop_cells").map(toCell);
       const actualCells = held.filter((cell) => !cell.column.includes("!")).map(canonicalCell).sort();
       const rowOf = (key: string) => key.split("\u0000").slice(0, 2).join("\u0000");
       const heldRows = new Set(actualCells.map(rowOf));
@@ -783,7 +783,7 @@ export async function simulate(options: SimOptions): Promise<SimResult> {
       if (actualCells.join("\n") !== expectedCells.join("\n")) {
         const extra = actualCells.filter((cell) => !expectedCells.includes(cell)).slice(0, 3);
         const missing = expectedCells.filter((cell) => !actualCells.includes(cell)).slice(0, 3);
-        throw new InvariantViolation(`${device.name} byob_cells differ from the oracle (${actualCells.length} vs ${expectedCells.length} cells)\n  device has ${extra.join(" ; ")}\n  oracle has ${missing.join(" ; ")}`);
+        throw new InvariantViolation(`${device.name} deaddrop_cells differ from the oracle (${actualCells.length} vs ${expectedCells.length} cells)\n  device has ${extra.join(" ; ")}\n  oracle has ${missing.join(" ; ")}`);
       }
       for (const [table, spec] of Object.entries(comparable(device.schema))) {
         const columns = [spec.pk, ...Object.keys(spec.columns)].map(quoteIdentifier).join(", ");

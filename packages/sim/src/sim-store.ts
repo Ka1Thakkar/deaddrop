@@ -1,5 +1,5 @@
 /**
- * Simulated dumb storage with the faults byob-sync must survive:
+ * Simulated dumb storage with the faults deaddrop must survive:
  *
  * - each observer sees a new object only after its own random delay, in
  *   `list` and `get` alike (eventual consistency, slow folder sync);
@@ -16,7 +16,7 @@
  * is a real bug.
  */
 
-import type { BlobStore } from "@byob-sync/core";
+import type { BlobStore } from "@deaddrop/core";
 import type { Prng } from "./prng.ts";
 
 export class SimFault extends Error {

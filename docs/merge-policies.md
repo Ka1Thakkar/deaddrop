@@ -5,7 +5,7 @@ it without having seen each other's change. The app keeps using ordinary SQL:
 triggers capture every write.
 
 ```ts
-import { counter, custom, lww, openSync } from "@byob-sync/core";
+import { counter, custom, lww, openSync } from "@deaddrop/core";
 
 const schema = {
   books: { pk: "id", columns: { title: lww(), opened: counter() } },
@@ -101,22 +101,23 @@ Devices may run different versions of the app.
   has already received a value for that column of the row. They count as written
   at the time of the upgrade, so they win over a value that arrives later but
   was written before.
-- **Changing a column's policy** is refused (`BYOB_SCHEMA`), because older
+- **Changing a column's policy** is refused (`DEADDROP_SCHEMA`), because older
   devices would keep merging it the old way. Add a new column and copy.
 - **Renaming** a column is the same: add, then copy.
-- **Dropping** a column: drop the triggers `byob_<table>_ai`, `_au` and `_ad`
+- **Dropping** a column: drop the triggers `deaddrop_<table>_ai`, `_au` and `_ad`
   first, then the column. `openSync` creates the triggers again.
 
 ## Limits
 
 - Every synced row needs a primary key. An insert without one is refused, also
   with `INSERT OR IGNORE`. If a table already has such rows, `openSync` fails
-  with `BYOB_SCHEMA`. Give each of them a key that was never used before, or
+  with `DEADDROP_SCHEMA`. Give each of them a key that was never used before, or
   delete it, and change nothing else in them until `openSync` succeeds. If the
   table synced before, do that in one transaction between
-  `UPDATE byob_site SET capture = 0;` and `UPDATE byob_site SET capture = 1;`, and
+  `UPDATE deaddrop_site SET capture = 0;` and `UPDATE deaddrop_site SET capture = 1;`, and
   change nothing else in it, as that would not sync. If a migration dropped the
-  table's triggers, nothing in the table is recorded until `openSync` succeeds.
+  triggers of this or any other table, nothing in those tables is recorded until
+  `openSync` succeeds.
 - No uniqueness beyond the primary key, and no rules across rows, such as
   "balance at least 0".
 - Conflicts and counters tell devices apart by site id. A restored backup

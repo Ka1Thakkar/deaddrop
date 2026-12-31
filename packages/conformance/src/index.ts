@@ -7,12 +7,12 @@
  * Each test works under its own random prefix, so the suite can share a
  * bucket or folder with other data. Stores that show new objects late pass
  * `settleMs`: reads and listings are then retried until they match or the
- * time runs out. byob-sync tolerates such stores, but the contract still
+ * time runs out. deaddrop tolerates such stores, but the contract still
  * requires that a write becomes visible eventually.
  */
 
 import { afterAll, describe, expect, it } from "vitest";
-import type { BlobStore } from "@byob-sync/core";
+import type { BlobStore } from "@deaddrop/core";
 
 export { describeSqlDriver, type DriverTarget } from "./driver.ts";
 

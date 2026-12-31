@@ -4,7 +4,7 @@
  * so a bug has to appear identically in both to go unnoticed.
  */
 
-import { EXISTS_COLUMN, compareBytes, hlcPhysical, type Cell, type ColumnPolicy, type Schema, type SqlValue } from "@byob-sync/core";
+import { EXISTS_COLUMN, compareBytes, hlcPhysical, type Cell, type ColumnPolicy, type Schema, type SqlValue } from "@deaddrop/core";
 
 const utf8 = new TextEncoder();
 

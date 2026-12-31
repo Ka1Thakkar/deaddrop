@@ -13,27 +13,27 @@ published either, so for now they need a checkout of this repository.
 
    ```ts
    import { defineApp } from "convex/server";
-   import byob from "@byob-sync/store-convex/convex.config";
+   import deaddrop from "@deaddrop/store-convex/convex.config";
 
    const app = defineApp();
-   app.use(byob);
+   app.use(deaddrop);
    export default app;
    ```
 
-2. Export its functions from `convex/byob.ts`:
+2. Export its functions from `convex/deaddrop.ts`:
 
    ```ts
-   import { byobFunctions } from "@byob-sync/store-convex/server";
+   import { deaddropFunctions } from "@deaddrop/store-convex/server";
    import { components } from "./_generated/api";
 
    export const { put, begin, append, commit, remove, get, chunk, list, latest } =
-     byobFunctions(components.byob);
+     deaddropFunctions(components.deaddrop);
    ```
 
 3. Set a sync key, deploy, and enter the same key on each device:
 
    ```sh
-   npx convex env set BYOB_SYNC_KEY "$(openssl rand -base64 32)"
+   npx convex env set DEADDROP_SYNC_KEY "$(openssl rand -base64 32)"
    npx convex deploy
    ```
 
@@ -57,7 +57,7 @@ deployment.
   call.
 - The key gives access to the stored files only. Deploying code and changing
   environment variables still need the owner's Convex account.
-- The key never belongs in a connection URI. `byob+convex://happy-otter-123`
+- The key never belongs in a connection URI. `deaddrop+convex://happy-otter-123`
   names the deployment, and the key is stored with the device's other secrets.
 
 What follows from sharing one key:

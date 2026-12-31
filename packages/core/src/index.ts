@@ -1,5 +1,5 @@
 export type { BlobStore, Clock, Random, SqlDriver, SqlRow, SqlValue, Timer, Watch } from "./ports.ts";
-export { ByobError, type ByobErrorCode } from "./errors.ts";
+export { DeaddropError, type DeaddropErrorCode } from "./errors.ts";
 export { hlcFromParts, hlcNext, hlcNextSql, hlcObserve, hlcPhysical } from "./hlc.ts";
 export { KEY_LENGTH, padmeLength, validateKeyring, type Keyring } from "./crypto.ts";
 export { compareBytes, decodeCbor, encodeCbor, type CborValue } from "./cbor.ts";

@@ -1,4 +1,4 @@
-import { ByobError, type BlobStore } from "@byob-sync/core";
+import { DeaddropError, type BlobStore } from "@deaddrop/core";
 import { encodeKey, sha256Hex, signRequest, uriEncode, type Credentials } from "./sigv4.ts";
 
 export interface S3StoreOptions {
@@ -37,7 +37,7 @@ export function s3Store(options: S3StoreOptions): BlobStore {
   const prefix = options.prefix ?? "";
   // URLs resolve these away, so files would be written to one place and listed in another.
   if (prefix.split("/").some((part) => part === "." || part === "..")) {
-    throw new ByobError("BYOB_TARGET", "An S3 prefix cannot have a . or .. segment");
+    throw new DeaddropError("DEADDROP_TARGET", "An S3 prefix cannot have a . or .. segment");
   }
   const doFetch = options.fetch ?? ((input, init) => fetch(input, init));
   const now = options.now ?? (() => Date.now());
@@ -52,7 +52,7 @@ export function s3Store(options: S3StoreOptions): BlobStore {
     try {
       response = await doFetch(url, { method, headers: signed.headers, ...(body ? { body } : {}) });
     } catch (error) {
-      throw new ByobError("BYOB_UNREACHABLE", `S3 ${method} failed: ${error instanceof Error ? error.message : String(error)}`);
+      throw new DeaddropError("DEADDROP_UNREACHABLE", `S3 ${method} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     return response;
   }
@@ -62,7 +62,7 @@ export function s3Store(options: S3StoreOptions): BlobStore {
     try {
       return await body;
     } catch (error) {
-      throw new ByobError("BYOB_UNREACHABLE", `S3 ${method} was cut off: ${error instanceof Error ? error.message : String(error)}`);
+      throw new DeaddropError("DEADDROP_UNREACHABLE", `S3 ${method} was cut off: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -70,9 +70,9 @@ export function s3Store(options: S3StoreOptions): BlobStore {
     const text = await response.text().catch(() => "");
     const code = /<Code>([^<]*)<\/Code>/.exec(text)?.[1] ?? String(response.status);
     const message = `S3 ${method} answered ${response.status} ${code}`;
-    if (response.status === 401 || response.status === 403 || code === "ExpiredToken" || code === "InvalidToken") throw new ByobError("BYOB_AUTH", message);
-    if (response.status === 429 || response.status >= 500 || code === "RequestTimeout") throw new ByobError("BYOB_UNREACHABLE", message);
-    throw new ByobError("BYOB_STORAGE", message);
+    if (response.status === 401 || response.status === 403 || code === "ExpiredToken" || code === "InvalidToken") throw new DeaddropError("DEADDROP_AUTH", message);
+    if (response.status === 429 || response.status >= 500 || code === "RequestTimeout") throw new DeaddropError("DEADDROP_UNREACHABLE", message);
+    throw new DeaddropError("DEADDROP_STORAGE", message);
   }
 
   const objectUrl = (key: string) => `${base}/${encodeKey(prefix + key)}`;
@@ -89,7 +89,7 @@ export function s3Store(options: S3StoreOptions): BlobStore {
         const text = await received("GET", response.text());
         // A missing bucket is a setup error, not a missing object.
         if (!text.includes("<Code>NoSuchBucket</Code>")) return undefined;
-        throw new ByobError("BYOB_STORAGE", "S3 GET answered 404 NoSuchBucket");
+        throw new DeaddropError("DEADDROP_STORAGE", "S3 GET answered 404 NoSuchBucket");
       }
       if (!response.ok) await fail("GET", response);
       return new Uint8Array(await received("GET", response.arrayBuffer()));
@@ -108,7 +108,7 @@ export function s3Store(options: S3StoreOptions): BlobStore {
         token = /<IsTruncated>true<\/IsTruncated>/.test(xml)
           ? decodeXml(/<NextContinuationToken>([^<]*)<\/NextContinuationToken>/.exec(xml)?.[1] ?? "")
           : undefined;
-        if (token === "") throw new ByobError("BYOB_STORAGE", "S3 listing is truncated but has no continuation token");
+        if (token === "") throw new DeaddropError("DEADDROP_STORAGE", "S3 listing is truncated but has no continuation token");
       } while (token !== undefined);
       return keys;
     },

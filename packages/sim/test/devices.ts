@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
-import { openSync, type BlobStore, type Schema, type SyncOptions } from "@byob-sync/core";
-import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
-import { Prng } from "@byob-sync/sim";
+import { openSync, type BlobStore, type Schema, type SyncOptions } from "@deaddrop/core";
+import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
+import { Prng } from "@deaddrop/sim";
 
 export function memoryStore(): BlobStore & { files: Map<string, Uint8Array> } {
   const files = new Map<string, Uint8Array>();
@@ -27,7 +27,7 @@ export async function openDevice(store: BlobStore, schema: Schema, ddl: string, 
     get engine() { return engine; },
     /** Set this device's clock, in seconds, then run an app statement. */
     at(seconds: number, sql: string) {
-      database.exec(`UPDATE byob_site SET clock_ms = ${1_000_000 + seconds * 1000}`);
+      database.exec(`UPDATE deaddrop_site SET clock_ms = ${1_000_000 + seconds * 1000}`);
       database.exec(sql);
     },
     async upgrade(nextSchema: Schema, migration = "") {

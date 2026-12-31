@@ -1,8 +1,8 @@
 /**
- * Table registration, the byob-owned tables, and the capture triggers. The
+ * Table registration, the deaddrop-owned tables, and the capture triggers. The
  * merge that applies incoming cells is in `merge.ts`.
  *
- * The CRDT state lives in `byob_cells`, one row per (table, pk, column) holding
+ * The CRDT state lives in `deaddrop_cells`, one row per (table, pk, column) holding
  * the winning value and the (hlc, site) stamp that wrote it. Column `-` is the
  * row-existence register (1 = alive, 0 = deleted). App tables are projections
  * of that state.
@@ -23,7 +23,7 @@
  * To every other device, and to the storage format, these are ordinary LWW cells.
  */
 
-import { ByobError } from "./errors.ts";
+import { DeaddropError } from "./errors.ts";
 import { hlcNextSql } from "./hlc.ts";
 import type { SqlValue } from "./ports.ts";
 
@@ -111,7 +111,7 @@ export interface TestHooks {
   readonly snapshotClaimsListed?: boolean;
   /** Never republish files storage lost. */
   readonly skipRepair?: boolean;
-  /** Drop every missing file from byob_applied, explained or not. */
+  /** Drop every missing file from deaddrop_applied, explained or not. */
   readonly pruneUnexplained?: boolean;
   /** Drop cells of unknown tables and columns instead of parking them. */
   readonly dropParked?: boolean;
@@ -137,23 +137,23 @@ const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export function validateSchema(schema: Schema): void {
   const tables = Object.entries(schema);
-  if (tables.length === 0) throw new ByobError("BYOB_SCHEMA", "Register at least one table");
+  if (tables.length === 0) throw new DeaddropError("DEADDROP_SCHEMA", "Register at least one table");
   for (const [table, spec] of tables) {
     assertIdentifier(table, "table");
-    if (table.toLowerCase().startsWith("byob_")) throw new ByobError("BYOB_SCHEMA", `Table name ${table} is reserved`);
+    if (table.toLowerCase().startsWith("deaddrop_")) throw new DeaddropError("DEADDROP_SCHEMA", `Table name ${table} is reserved`);
     assertIdentifier(spec.pk, "primary key");
     const columns = Object.keys(spec.columns);
-    if (columns.length === 0) throw new ByobError("BYOB_SCHEMA", `Table ${table} registers no columns`);
+    if (columns.length === 0) throw new DeaddropError("DEADDROP_SCHEMA", `Table ${table} registers no columns`);
     for (const column of columns) {
       assertIdentifier(column, "column");
-      if (column === spec.pk) throw new ByobError("BYOB_SCHEMA", `Primary key ${table}.${column} is not a synced column`);
+      if (column === spec.pk) throw new DeaddropError("DEADDROP_SCHEMA", `Primary key ${table}.${column} is not a synced column`);
       const policy = spec.columns[column];
       if (!policy || !["lww", "counter", "custom"].includes(policy.kind) || (policy.kind === "custom" && typeof policy.resolve !== "function")) {
-        throw new ByobError("BYOB_SCHEMA", `Unsupported policy for ${table}.${column}`);
+        throw new DeaddropError("DEADDROP_SCHEMA", `Unsupported policy for ${table}.${column}`);
       }
     }
     if (spec.parent && (!Object.hasOwn(schema, spec.parent.table) || !Object.hasOwn(spec.columns, spec.parent.column) || policyName(spec.columns[spec.parent.column]!) !== "lww")) {
-      throw new ByobError("BYOB_SCHEMA", `The parent of ${table} must name a registered table and a plain lww column of ${table}`);
+      throw new DeaddropError("DEADDROP_SCHEMA", `The parent of ${table} must name a registered table and a plain lww column of ${table}`);
     }
   }
 }
@@ -202,14 +202,14 @@ const MIGRATED = "0".repeat(32);
 /** The largest contribution counted: far from where integer sums would overflow. */
 const MAX_CONTRIBUTION = 2 ** 53;
 
-/** SQL: a counter's value, from `byob_cells`. */
+/** SQL: a counter's value, from `deaddrop_cells`. */
 export function counterSum(table: string, pkExpr: string, column: string): string {
   return `(SELECT coalesce(sum(CASE WHEN typeof(k.value) = 'integer' AND k.value BETWEEN -${MAX_CONTRIBUTION} AND ${MAX_CONTRIBUTION} THEN k.value ELSE 0 END), 0)
-    FROM byob_cells k WHERE k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND ${isContributionTo("k.col", column)})`;
+    FROM deaddrop_cells k WHERE k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND ${isContributionTo("k.col", column)})`;
 }
 
 function assertIdentifier(name: string, what: string): void {
-  if (!IDENTIFIER.test(name)) throw new ByobError("BYOB_SCHEMA", `Invalid ${what} name: ${JSON.stringify(name)}`);
+  if (!IDENTIFIER.test(name)) throw new DeaddropError("DEADDROP_SCHEMA", `Invalid ${what} name: ${JSON.stringify(name)}`);
 }
 
 export function quoteIdentifier(name: string): string {
@@ -221,13 +221,13 @@ export function quoteText(value: string): string {
 }
 
 /**
- * Trigger time source: SQLite's own clock, unless `byob_site.clock_ms` is set.
+ * Trigger time source: SQLite's own clock, unless `deaddrop_site.clock_ms` is set.
  * Only tests and the simulator set it.
  */
 export const NOW_MS_SQL = "coalesce(clock_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER))";
 
-export const BYOB_TABLES_SQL = `
-CREATE TABLE IF NOT EXISTS byob_site (
+export const DEADDROP_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS deaddrop_site (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   dataset TEXT NOT NULL,
   site_id TEXT NOT NULL,
@@ -237,12 +237,12 @@ CREATE TABLE IF NOT EXISTS byob_site (
   clock_ms INTEGER,
   own_seq INTEGER NOT NULL DEFAULT 0,
   snap_seq INTEGER NOT NULL DEFAULT 0,
-  -- Files ever recorded as applied (byob_applied is pruned, this never
+  -- Files ever recorded as applied (deaddrop_applied is pruned, this never
   -- shrinks), and its value when the last snapshot was taken.
   applied_total INTEGER NOT NULL DEFAULT 0,
   snap_applied INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS byob_cells (
+CREATE TABLE IF NOT EXISTS deaddrop_cells (
   tbl TEXT NOT NULL,
   pk NOT NULL,
   col TEXT NOT NULL,
@@ -251,7 +251,7 @@ CREATE TABLE IF NOT EXISTS byob_cells (
   value,
   PRIMARY KEY (tbl, pk, col)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS byob_dirty (
+CREATE TABLE IF NOT EXISTS deaddrop_dirty (
   tbl TEXT NOT NULL,
   pk NOT NULL,
   col TEXT NOT NULL,
@@ -260,16 +260,16 @@ CREATE TABLE IF NOT EXISTS byob_dirty (
 -- Files merged into this database. A pull drops those storage no longer has
 -- once a checkpoint it applied explains their deletion: if one reappears,
 -- merging it again changes nothing.
-CREATE TABLE IF NOT EXISTS byob_applied (
+CREATE TABLE IF NOT EXISTS deaddrop_applied (
   key TEXT PRIMARY KEY
 ) WITHOUT ROWID;
-CREATE TRIGGER IF NOT EXISTS byob_applied_total AFTER INSERT ON byob_applied
+CREATE TRIGGER IF NOT EXISTS deaddrop_applied_total AFTER INSERT ON deaddrop_applied
 BEGIN
-  UPDATE byob_site SET applied_total = applied_total + 1 WHERE id = 1;
+  UPDATE deaddrop_site SET applied_total = applied_total + 1 WHERE id = 1;
 END;
--- The fold of every segment this site has written, up to byob_site.own_seq:
+-- The fold of every segment this site has written, up to deaddrop_site.own_seq:
 -- exactly what its next checkpoint must hold.
-CREATE TABLE IF NOT EXISTS byob_own (
+CREATE TABLE IF NOT EXISTS deaddrop_own (
   tbl TEXT NOT NULL,
   pk NOT NULL,
   col TEXT NOT NULL,
@@ -279,13 +279,13 @@ CREATE TABLE IF NOT EXISTS byob_own (
   PRIMARY KEY (tbl, pk, col)
 ) WITHOUT ROWID;
 -- Checkpoints this site wrote, with the local clock time, for the grace period.
-CREATE TABLE IF NOT EXISTS byob_ckpts (
+CREATE TABLE IF NOT EXISTS deaddrop_ckpts (
   seq INTEGER PRIMARY KEY,
   key TEXT NOT NULL,
   at INTEGER
 );
 -- Snapshots this site wrote, with the local clock time, for the grace period.
-CREATE TABLE IF NOT EXISTS byob_snaps (
+CREATE TABLE IF NOT EXISTS deaddrop_snaps (
   key TEXT PRIMARY KEY,
   seq INTEGER NOT NULL,
   at INTEGER
@@ -294,25 +294,25 @@ CREATE TABLE IF NOT EXISTS byob_snaps (
 -- Compaction deletes only these, never another writer's files. A key is
 -- recorded before its put, with landed = 0, so a put that lands but reports
 -- failure leaves no file compaction does not know about.
-CREATE TABLE IF NOT EXISTS byob_written (
+CREATE TABLE IF NOT EXISTS deaddrop_written (
   key TEXT PRIMARY KEY,
   ckpt INTEGER,
   landed INTEGER NOT NULL
 ) WITHOUT ROWID;
 -- Applied files storage no longer has and nothing explains: no newer
 -- checkpoint of their site is known. Kept so a pull does not fetch them again.
-CREATE TABLE IF NOT EXISTS byob_vanished (
+CREATE TABLE IF NOT EXISTS deaddrop_vanished (
   key TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 -- Own files storage lost whose cells were queued to be written again,
 -- because a checkpoint holding them all would be too large.
-CREATE TABLE IF NOT EXISTS byob_republished (
+CREATE TABLE IF NOT EXISTS deaddrop_republished (
   key TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 -- Cells of tables and columns this app version does not register. How they
 -- merge is unknown here, so the latest from every site is kept. Merged once an
 -- upgrade registers them.
-CREATE TABLE IF NOT EXISTS byob_parked (
+CREATE TABLE IF NOT EXISTS deaddrop_parked (
   tbl TEXT NOT NULL,
   pk NOT NULL,
   col TEXT NOT NULL,
@@ -326,7 +326,7 @@ CREATE TABLE IF NOT EXISTS byob_parked (
 -- inserts such a row itself, or one of which only later changes had arrived, a
 -- custom column still has to take in the other values: the row then names
 -- itself as parent until the next pull.
-CREATE TABLE IF NOT EXISTS byob_waiting (
+CREATE TABLE IF NOT EXISTS deaddrop_waiting (
   tbl TEXT NOT NULL,
   pk NOT NULL,
   parent_tbl TEXT NOT NULL,
@@ -334,7 +334,7 @@ CREATE TABLE IF NOT EXISTS byob_waiting (
   PRIMARY KEY (tbl, pk)
 ) WITHOUT ROWID;
 -- Every column ever registered, to notice upgrades and refuse policy changes.
-CREATE TABLE IF NOT EXISTS byob_columns (
+CREATE TABLE IF NOT EXISTS deaddrop_columns (
   tbl TEXT NOT NULL,
   col TEXT NOT NULL,
   policy TEXT NOT NULL,
@@ -344,7 +344,7 @@ CREATE TABLE IF NOT EXISTS byob_columns (
 -- This device's place in a dataset that forgets deletions (see forget.ts). Times
 -- in ms: when its last completed sync began, and its floor, null until it has
 -- joined. The settings are null until it has seen them in storage.
-CREATE TABLE IF NOT EXISTS byob_life (
+CREATE TABLE IF NOT EXISTS deaddrop_life (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   synced_at INTEGER,
   floor INTEGER,
@@ -357,42 +357,42 @@ CREATE TABLE IF NOT EXISTS byob_life (
   -- When it was last read to see that it is intact.
   checked_at INTEGER
 );
-INSERT OR IGNORE INTO byob_life (id) VALUES (1);
+INSERT OR IGNORE INTO deaddrop_life (id) VALUES (1);
 -- The floor of each snapshot this site wrote, and when.
-CREATE TABLE IF NOT EXISTS byob_floors (
+CREATE TABLE IF NOT EXISTS deaddrop_floors (
   key TEXT PRIMARY KEY,
   floor INTEGER NOT NULL,
   at INTEGER NOT NULL
 ) WITHOUT ROWID;
 -- Files that could not be read, and since when. After a while one counts as broken for good.
-CREATE TABLE IF NOT EXISTS byob_unreadable (
+CREATE TABLE IF NOT EXISTS deaddrop_unreadable (
   key TEXT PRIMARY KEY,
   at INTEGER NOT NULL
 ) WITHOUT ROWID;
 -- Rows of tables this app version does not register, from before this device
 -- started again. Whether they still exist is known once an upgrade registers them.
-CREATE TABLE IF NOT EXISTS byob_stale (
+CREATE TABLE IF NOT EXISTS deaddrop_stale (
   tbl TEXT NOT NULL,
   pk NOT NULL,
   PRIMARY KEY (tbl, pk)
 ) WITHOUT ROWID;
 -- When a mark that settles a value last arrived or was made here, per row. The
 -- mark itself carries the time of the value.
-CREATE TABLE IF NOT EXISTS byob_settled (
+CREATE TABLE IF NOT EXISTS deaddrop_settled (
   tbl TEXT NOT NULL,
   pk NOT NULL,
   at INTEGER NOT NULL,
   PRIMARY KEY (tbl, pk)
 ) WITHOUT ROWID;
-${["INSERT", "UPDATE"].map((event) => `CREATE TRIGGER IF NOT EXISTS byob_settled_${event.toLowerCase()} AFTER ${event} ON byob_cells
+${["INSERT", "UPDATE"].map((event) => `CREATE TRIGGER IF NOT EXISTS deaddrop_settled_${event.toLowerCase()} AFTER ${event} ON deaddrop_cells
 WHEN instr(NEW.col, '!') > 0 AND NEW.value IS NULL
 BEGIN
-  INSERT INTO byob_settled (tbl, pk, at) SELECT NEW.tbl, NEW.pk, ${NOW_MS_SQL} FROM byob_site WHERE id = 1
+  INSERT INTO deaddrop_settled (tbl, pk, at) SELECT NEW.tbl, NEW.pk, ${NOW_MS_SQL} FROM deaddrop_site WHERE id = 1
     ON CONFLICT (tbl, pk) DO UPDATE SET at = excluded.at;
 END;`).join("\n")}
 -- Changes this device had not sent when it started again from storage, for
 -- review. kind: value, added (to a counter), inserted or deleted.
-CREATE TABLE IF NOT EXISTS byob_unsent (
+CREATE TABLE IF NOT EXISTS deaddrop_unsent (
   id INTEGER PRIMARY KEY,
   tbl TEXT NOT NULL,
   pk NOT NULL,
@@ -401,12 +401,12 @@ CREATE TABLE IF NOT EXISTS byob_unsent (
   value,
   hlc INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS byob_versions_idx ON byob_cells (tbl, pk, col) WHERE instr(col, '!') > 0 AND value IS NOT NULL;
-CREATE INDEX IF NOT EXISTS byob_deleted_idx ON byob_cells (tbl, pk) WHERE col = '-' AND value = 0;
+CREATE INDEX IF NOT EXISTS deaddrop_versions_idx ON deaddrop_cells (tbl, pk, col) WHERE instr(col, '!') > 0 AND value IS NOT NULL;
+CREATE INDEX IF NOT EXISTS deaddrop_deleted_idx ON deaddrop_cells (tbl, pk) WHERE col = '-' AND value = 0;
 `;
 
 export const INCOMING_TABLE_SQL = `
-CREATE TEMP TABLE IF NOT EXISTS byob_incoming (
+CREATE TEMP TABLE IF NOT EXISTS deaddrop_incoming (
   tbl TEXT NOT NULL,
   pk NOT NULL,
   col TEXT NOT NULL,
@@ -414,32 +414,32 @@ CREATE TEMP TABLE IF NOT EXISTS byob_incoming (
   site TEXT NOT NULL,
   value
 );
-CREATE INDEX IF NOT EXISTS temp.byob_incoming_idx ON byob_incoming (tbl, pk, col);
-DELETE FROM temp.byob_incoming;
+CREATE INDEX IF NOT EXISTS temp.deaddrop_incoming_idx ON deaddrop_incoming (tbl, pk, col);
+DELETE FROM temp.deaddrop_incoming;
 `;
 
-export const STAMP_SQL = `UPDATE byob_site SET hlc = ${hlcNextSql("hlc", NOW_MS_SQL)} WHERE id = 1;`;
-const CAPTURE_ON = "(SELECT capture FROM byob_site WHERE id = 1) = 1";
+export const STAMP_SQL = `UPDATE deaddrop_site SET hlc = ${hlcNextSql("hlc", NOW_MS_SQL)} WHERE id = 1;`;
+const CAPTURE_ON = "(SELECT capture FROM deaddrop_site WHERE id = 1) = 1";
 
 function upsertCell(table: string, pkExpr: string, column: string, valueExpr: string, condition = ""): string {
-  return `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
+  return `INSERT INTO deaddrop_cells (tbl, pk, col, hlc, site, value)
     SELECT ${quoteText(table)}, ${pkExpr}, ${quoteText(column)}, hlc, site_id, ${valueExpr}
-    FROM byob_site WHERE id = 1${condition ? ` AND ${condition}` : ""}
+    FROM deaddrop_site WHERE id = 1${condition ? ` AND ${condition}` : ""}
     ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = excluded.value;`;
 }
 
 /**
- * For every insert into byob_dirty from a trigger. Not `INSERT OR IGNORE`: the
+ * For every insert into deaddrop_dirty from a trigger. Not `INSERT OR IGNORE`: the
  * conflict clause of the app's own statement, an upsert say, overrides that.
  */
 const ONCE = "ON CONFLICT (tbl, pk, col) DO NOTHING";
 
 function markDirty(table: string, pkExpr: string, column: string, condition = ""): string {
-  return `INSERT INTO byob_dirty (tbl, pk, col)
+  return `INSERT INTO deaddrop_dirty (tbl, pk, col)
     SELECT ${quoteText(table)}, ${pkExpr}, ${quoteText(column)} WHERE ${condition || "true"} ${ONCE};`;
 }
 
-const ME = "(SELECT site_id FROM byob_site WHERE id = 1)";
+const ME = "(SELECT site_id FROM deaddrop_site WHERE id = 1)";
 
 /**
  * Mark the current value of a version-tracking column as seen and dealt with,
@@ -449,21 +449,21 @@ const ME = "(SELECT site_id FROM byob_site WHERE id = 1)";
  * the mark too: some device may know only an older text of its run.
  */
 function supersede(table: string, pkExpr: string, column: string, condition: string): string {
-  const from = `FROM byob_cells w JOIN byob_cells r ON ${runOf("r", "w", column)}
+  const from = `FROM deaddrop_cells w JOIN deaddrop_cells r ON ${runOf("r", "w", column)}
     WHERE w.tbl = ${quoteText(table)} AND w.pk = ${pkExpr} AND w.col = ${quoteText(column)} AND ${condition}`;
   const name = versionColumn(column, "r.value", "w.site");
-  return `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
+  return `INSERT INTO deaddrop_cells (tbl, pk, col, hlc, site, value)
     SELECT w.tbl, w.pk, ${name}, ${tickAfter("w.hlc")}, w.site, NULL ${from}
-    ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = NULL WHERE excluded.hlc > byob_cells.hlc;
-  INSERT INTO byob_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${from} ${ONCE};`;
+    ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = NULL WHERE excluded.hlc > deaddrop_cells.hlc;
+  INSERT INTO deaddrop_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${from} ${ONCE};`;
 }
 
-/** Settle the live conflicts of one column that `condition`, over `byob_cells`, picks. */
+/** Settle the live conflicts of one column that `condition`, over `deaddrop_cells`, picks. */
 export function settleVersions(table: string, pkExpr: string, column: string, condition: string): string[] {
   const where = `WHERE tbl = ${quoteText(table)} AND pk = ${pkExpr} AND ${isVersionOf("col", column)} AND value IS NOT NULL AND ${condition}`;
   return [
-    `INSERT INTO byob_dirty (tbl, pk, col) SELECT tbl, pk, col FROM byob_cells ${where} ${ONCE};`,
-    `UPDATE byob_cells SET hlc = ${tickAfter("hlc")}, value = NULL ${where};`,
+    `INSERT INTO deaddrop_dirty (tbl, pk, col) SELECT tbl, pk, col FROM deaddrop_cells ${where} ${ONCE};`,
+    `UPDATE deaddrop_cells SET hlc = ${tickAfter("hlc")}, value = NULL ${where};`,
   ];
 }
 
@@ -473,20 +473,20 @@ export function settleVersions(table: string, pkExpr: string, column: string, co
  */
 function keepUnseen(table: string, pkExpr: string, column: string, condition: string): string[] {
   const name = versionColumn(column, "r.value", "w.site");
-  const from = `FROM byob_cells w JOIN byob_cells r ON ${runOf("r", "w", column)}
+  const from = `FROM deaddrop_cells w JOIN deaddrop_cells r ON ${runOf("r", "w", column)}
     WHERE w.tbl = ${quoteText(table)} AND w.pk = ${pkExpr} AND w.col = ${quoteText(column)} AND ${condition}`;
   return [
-    `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
+    `INSERT INTO deaddrop_cells (tbl, pk, col, hlc, site, value)
       SELECT w.tbl, w.pk, ${name}, w.hlc, w.site, w.value ${from}
-      ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = excluded.value WHERE excluded.hlc > byob_cells.hlc;`,
-    `INSERT INTO byob_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${from}
-      AND EXISTS (SELECT 1 FROM byob_cells k WHERE k.tbl = w.tbl AND k.pk = w.pk AND k.col = ${name} AND k.hlc = w.hlc) ${ONCE};`,
+      ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = excluded.value WHERE excluded.hlc > deaddrop_cells.hlc;`,
+    `INSERT INTO deaddrop_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${from}
+      AND EXISTS (SELECT 1 FROM deaddrop_cells k WHERE k.tbl = w.tbl AND k.pk = w.pk AND k.col = ${name} AND k.hlc = w.hlc) ${ONCE};`,
   ];
 }
 
 /**
  * Capture one column's new value; `condition` says whether it changed.
- * `canWait`: rows of this table can be in `byob_waiting`. Inserting over one is
+ * `canWait`: rows of this table can be in `deaddrop_waiting`. Inserting over one is
  * a concurrent insert: the user was not shown what is there. So is inserting a
  * row without an existence cell, when files with later changes to it arrived
  * before the one that created it.
@@ -494,10 +494,10 @@ function keepUnseen(table: string, pkExpr: string, column: string, condition: st
 function captureColumn(table: string, pkExpr: string, column: string, policy: ColumnPolicy, statement: "insert" | "update", canWait: boolean): string[] {
   const condition = statement === "update" ? changed(column) : "1";
   const name = quoteIdentifier(column);
-  const waits = (which = "") => (canWait ? `EXISTS (SELECT 1 FROM byob_waiting q WHERE q.tbl = ${quoteText(table)} AND q.pk = ${pkExpr}${which})` : "0");
+  const waits = (which = "") => (canWait ? `EXISTS (SELECT 1 FROM deaddrop_waiting q WHERE q.tbl = ${quoteText(table)} AND q.pk = ${pkExpr}${which})` : "0");
   const insertedHere = ` AND q.parent_tbl = ${quoteText(table)} AND q.parent_pk = ${pkExpr}`;
   const hidden = `(${waits()} AND NOT ${waits(insertedHere)})`;
-  const known = `EXISTS (SELECT 1 FROM byob_cells e WHERE e.tbl = ${quoteText(table)} AND e.pk = ${pkExpr} AND e.col = '${EXISTS_COLUMN}')`;
+  const known = `EXISTS (SELECT 1 FROM deaddrop_cells e WHERE e.tbl = ${quoteText(table)} AND e.pk = ${pkExpr} AND e.col = '${EXISTS_COLUMN}')`;
   if (policy.kind === "counter") {
     const own = `${quoteText(`${column}+`)} || site_id`;
     const sum = counterSum(table, pkExpr, column);
@@ -507,14 +507,14 @@ function captureColumn(table: string, pkExpr: string, column: string, policy: Co
     // Showing the recorded count (see showCounts) is no change to it.
     const counts = statement === "update" ? `${condition} AND NOT (NEW.${name} = ${sum} AND OLD.${name} <> ${sum})` : condition;
     return [
-      `SELECT RAISE(ABORT, 'byob-sync: a counter column must hold an integer') WHERE typeof(NEW.${name}) <> 'integer';`,
-      `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
-        SELECT ${quoteText(table)}, ${pkExpr}, ${own}, hlc, site_id, ${delta} FROM byob_site WHERE id = 1 AND ${counts}
-        ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = byob_cells.value + excluded.value;`,
-      `SELECT RAISE(ABORT, 'byob-sync: counter out of range') FROM byob_site s JOIN byob_cells k ON k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND k.col = ${quoteText(`${column}+`)} || s.site_id
+      `SELECT RAISE(ABORT, 'deaddrop: a counter column must hold an integer') WHERE typeof(NEW.${name}) <> 'integer';`,
+      `INSERT INTO deaddrop_cells (tbl, pk, col, hlc, site, value)
+        SELECT ${quoteText(table)}, ${pkExpr}, ${own}, hlc, site_id, ${delta} FROM deaddrop_site WHERE id = 1 AND ${counts}
+        ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = deaddrop_cells.value + excluded.value;`,
+      `SELECT RAISE(ABORT, 'deaddrop: counter out of range') FROM deaddrop_site s JOIN deaddrop_cells k ON k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND k.col = ${quoteText(`${column}+`)} || s.site_id
         WHERE s.id = 1 AND (typeof(k.value) <> 'integer' OR k.value NOT BETWEEN -${MAX_CONTRIBUTION} AND ${MAX_CONTRIBUTION});`,
-      `INSERT INTO byob_dirty (tbl, pk, col) SELECT ${quoteText(table)}, ${pkExpr}, ${own} FROM byob_site s WHERE id = 1 AND ${condition}
-        AND EXISTS (SELECT 1 FROM byob_cells k WHERE k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND k.col = ${own} AND k.hlc = s.hlc) ${ONCE};`,
+      `INSERT INTO deaddrop_dirty (tbl, pk, col) SELECT ${quoteText(table)}, ${pkExpr}, ${own} FROM deaddrop_site s WHERE id = 1 AND ${condition}
+        AND EXISTS (SELECT 1 FROM deaddrop_cells k WHERE k.tbl = ${quoteText(table)} AND k.pk = ${pkExpr} AND k.col = ${own} AND k.hlc = s.hlc) ${ONCE};`,
     ];
   }
   const write = [
@@ -524,12 +524,12 @@ function captureColumn(table: string, pkExpr: string, column: string, policy: Co
   if (!tracksVersions(policy)) return write;
   // The writer saw the current value: with preserve, also every conflict with
   // the same text; with custom, everything the resolver chose between.
-  const current = `(SELECT w.value FROM byob_cells w WHERE w.tbl = ${quoteText(table)} AND w.pk = ${pkExpr} AND w.col = ${quoteText(column)})`;
+  const current = `(SELECT w.value FROM deaddrop_cells w WHERE w.tbl = ${quoteText(table)} AND w.pk = ${pkExpr} AND w.col = ${quoteText(column)})`;
   const run = quoteText(runColumn(column));
   // An insert starts a new run. INSERT OR REPLACE fires only the insert
   // trigger, so a row that was in the app table was seen and replaced.
-  const visible = `(EXISTS (SELECT 1 FROM byob_cells v WHERE v.tbl = ${quoteText(table)} AND v.pk = ${pkExpr} AND v.col = '${EXISTS_COLUMN}' AND v.value = 1) AND NOT ${hidden})`;
-  const continues = statement === "update" ? "byob_cells.site = excluded.site" : "0";
+  const visible = `(EXISTS (SELECT 1 FROM deaddrop_cells v WHERE v.tbl = ${quoteText(table)} AND v.pk = ${pkExpr} AND v.col = '${EXISTS_COLUMN}' AND v.value = 1) AND NOT ${hidden})`;
+  const continues = statement === "update" ? "deaddrop_cells.site = excluded.site" : "0";
   // Whether the user had seen the current value, and the other live ones. A
   // custom column shows the resolver's choice only once the row stops waiting.
   const custom = policy.kind === "custom";
@@ -541,10 +541,10 @@ function captureColumn(table: string, pkExpr: string, column: string, policy: Co
     ...(statement === "insert" ? keepUnseen(table, pkExpr, column, unseen) : []),
     supersede(table, pkExpr, column, seen),
     ...settleVersions(table, pkExpr, column, seenOthers),
-    `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
-      SELECT ${quoteText(table)}, ${pkExpr}, ${run}, hlc, site_id, hlc FROM byob_site WHERE id = 1 AND ${condition}
+    `INSERT INTO deaddrop_cells (tbl, pk, col, hlc, site, value)
+      SELECT ${quoteText(table)}, ${pkExpr}, ${run}, hlc, site_id, hlc FROM deaddrop_site WHERE id = 1 AND ${condition}
       ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site,
-        value = CASE WHEN ${continues} THEN byob_cells.value ELSE excluded.value END;`,
+        value = CASE WHEN ${continues} THEN deaddrop_cells.value ELSE excluded.value END;`,
     markDirty(table, pkExpr, runColumn(column), condition),
     ...write,
   ];
@@ -558,16 +558,16 @@ function showCounts(table: string, spec: TableSpec, pkExpr: string): string[] {
     WHERE ${quoteIdentifier(spec.pk)} = ${pkExpr} AND (${counters.map(([name, sum]) => `${name} <> ${sum}`).join(" OR ")});`];
 }
 
-/** The app inserted a row of which it may not have been shown everything. See `byob_waiting`. Before the existence cell is written. */
+/** The app inserted a row of which it may not have been shown everything. See `deaddrop_waiting`. Before the existence cell is written. */
 function nowShown(table: string, spec: TableSpec, pkExpr: string): string[] {
   const row = `tbl = ${quoteText(table)} AND pk = ${pkExpr}`;
-  if (!Object.values(spec.columns).some((policy) => policy.kind === "custom")) return [`DELETE FROM byob_waiting WHERE ${row};`];
+  if (!Object.values(spec.columns).some((policy) => policy.kind === "custom")) return [`DELETE FROM deaddrop_waiting WHERE ${row};`];
   return [
-    `UPDATE byob_waiting SET parent_tbl = tbl, parent_pk = pk WHERE ${row};`,
-    `INSERT INTO byob_waiting (tbl, pk, parent_tbl, parent_pk)
+    `UPDATE deaddrop_waiting SET parent_tbl = tbl, parent_pk = pk WHERE ${row};`,
+    `INSERT INTO deaddrop_waiting (tbl, pk, parent_tbl, parent_pk)
       SELECT ${quoteText(table)}, ${pkExpr}, ${quoteText(table)}, ${pkExpr}
-      WHERE NOT EXISTS (SELECT 1 FROM byob_cells WHERE ${row} AND col = '${EXISTS_COLUMN}')
-        AND EXISTS (SELECT 1 FROM byob_cells WHERE ${row} AND site <> ${ME})
+      WHERE NOT EXISTS (SELECT 1 FROM deaddrop_cells WHERE ${row} AND col = '${EXISTS_COLUMN}')
+        AND EXISTS (SELECT 1 FROM deaddrop_cells WHERE ${row} AND site <> ${ME})
       ON CONFLICT (tbl, pk) DO NOTHING;`,
   ];
 }
@@ -578,7 +578,7 @@ function changed(column: string): string {
 }
 
 function triggerNames(table: string): readonly string[] {
-  return ["ai", "au", "ad"].map((suffix) => quoteIdentifier(`byob_${table}_${suffix}`));
+  return ["ai", "au", "ad"].map((suffix) => quoteIdentifier(`deaddrop_${table}_${suffix}`));
 }
 
 /** Drop and recreate the capture triggers so they always match the registration. */
@@ -591,7 +591,7 @@ export function triggersSql(table: string, spec: TableSpec, shapes: Readonly<Rec
   const newPk = `NEW.${pk}`;
   const insertBody = [
     // INSERT OR IGNORE would otherwise keep the row and skip its cells.
-    `SELECT RAISE(ABORT, 'byob-sync: a synced row needs a primary key') WHERE ${newPk} IS NULL;`,
+    `SELECT RAISE(ABORT, 'deaddrop: a synced row needs a primary key') WHERE ${newPk} IS NULL;`,
     STAMP_SQL,
     ...columns.flatMap(([column, policy]) => captureColumn(table, newPk, column, policy, "insert", canWait)),
     ...showCounts(table, spec, newPk),
@@ -601,7 +601,7 @@ export function triggersSql(table: string, spec: TableSpec, shapes: Readonly<Rec
     markDirty(table, newPk, EXISTS_COLUMN),
   ];
   const updateBody = [
-    `SELECT RAISE(ABORT, 'byob-sync: the primary key of a synced row cannot change') WHERE OLD.${pk} IS NOT NEW.${pk};`,
+    `SELECT RAISE(ABORT, 'deaddrop: the primary key of a synced row cannot change') WHERE OLD.${pk} IS NOT NEW.${pk};`,
     STAMP_SQL,
     ...columns.flatMap(([column, policy]) => captureColumn(table, newPk, column, policy, "update", canWait)),
   ];
@@ -629,7 +629,7 @@ export interface ColumnShape {
 
 export type TableShapes = Readonly<Record<string, Readonly<Record<string, ColumnShape>>>>;
 
-/** Whether rows of a table can be in `byob_waiting`. */
+/** Whether rows of a table can be in `deaddrop_waiting`. */
 export function mayWait(spec: TableSpec, shapes: Readonly<Record<string, ColumnShape>>): boolean {
   return spec.parent !== undefined || Object.values(shapes).some((shape) => shape.required) || Object.values(spec.columns).some((policy) => policy.kind === "custom");
 }
@@ -646,11 +646,11 @@ function stampInitial(table: string, spec: TableSpec, cells: readonly { col: str
   const t = quoteIdentifier(table);
   const pk = quoteIdentifier(spec.pk);
   return cells.flatMap(({ col, value, condition = "1" }) => [
-    `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col)
-      SELECT ${quoteText(table)}, ${t}.${pk}, ${col} FROM ${t}, byob_site s WHERE s.id = 1 AND ${missing} AND ${condition};`,
-    `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value)
+    `INSERT OR IGNORE INTO deaddrop_dirty (tbl, pk, col)
+      SELECT ${quoteText(table)}, ${t}.${pk}, ${col} FROM ${t}, deaddrop_site s WHERE s.id = 1 AND ${missing} AND ${condition};`,
+    `INSERT INTO deaddrop_cells (tbl, pk, col, hlc, site, value)
       SELECT ${quoteText(table)}, ${t}.${pk}, ${col}, s.hlc, s.site_id, ${value}
-      FROM ${t}, byob_site s WHERE s.id = 1 AND ${missing} AND ${condition}
+      FROM ${t}, deaddrop_site s WHERE s.id = 1 AND ${missing} AND ${condition}
       ON CONFLICT (tbl, pk, col) DO NOTHING;`,
   ]);
 }
@@ -658,19 +658,19 @@ function stampInitial(table: string, spec: TableSpec, cells: readonly { col: str
 // Only advance the clock when there is something to stamp, so opening an
 // empty or already-synced table never reads the wall clock.
 function stampIfAny(table: string, missing: string): string {
-  return `UPDATE byob_site SET hlc = ${hlcNextSql("hlc", NOW_MS_SQL)} WHERE id = 1 AND EXISTS (SELECT 1 FROM ${quoteIdentifier(table)} WHERE ${missing});`;
+  return `UPDATE deaddrop_site SET hlc = ${hlcNextSql("hlc", NOW_MS_SQL)} WHERE id = 1 AND EXISTS (SELECT 1 FROM ${quoteIdentifier(table)} WHERE ${missing});`;
 }
 
 function noCell(table: string, spec: TableSpec, column: string): string {
   const pk = `${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)}`;
   return [
-    ...["byob_cells", "byob_parked"].map((source) => `NOT EXISTS (SELECT 1 FROM ${source} c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${pk} AND c.col = ${quoteText(column)})`),
+    ...["deaddrop_cells", "deaddrop_parked"].map((source) => `NOT EXISTS (SELECT 1 FROM ${source} c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${pk} AND c.col = ${quoteText(column)})`),
     notStale(table, spec),
   ].join(" AND ");
 }
 
 function notStale(table: string, spec: TableSpec): string {
-  return `NOT EXISTS (SELECT 1 FROM byob_stale c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)})`;
+  return `NOT EXISTS (SELECT 1 FROM deaddrop_stale c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)})`;
 }
 
 /**
@@ -699,7 +699,7 @@ export function backfillColumnSql(table: string, spec: TableSpec, column: string
   const value = `${quoteIdentifier(table)}.${quoteIdentifier(column)}`;
   // A counter has no cell of its own name, so look for any contribution.
   const absent = policy.kind === "counter"
-    ? ["byob_cells", "byob_parked"].map((source) => `NOT EXISTS (SELECT 1 FROM ${source} c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)} AND ${isContributionTo("c.col", column)})`).concat(notStale(table, spec)).join(" AND ")
+    ? ["deaddrop_cells", "deaddrop_parked"].map((source) => `NOT EXISTS (SELECT 1 FROM ${source} c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)} AND ${isContributionTo("c.col", column)})`).concat(notStale(table, spec)).join(" AND ")
     : noCell(table, spec, column);
   const missing = `${absent}${shape.required ? "" : ` AND ${value} IS NOT (${shape.default})`}`;
   // Every device's migration fills in the same count, so all of them write one

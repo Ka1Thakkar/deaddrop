@@ -4,7 +4,7 @@ A dataset's files have the same names and bytes in every kind of storage, so
 moving one means copying its files. No device has to sync from scratch.
 
 ```sh
-node packages/cli/src/main.ts migrate ~/Dropbox/notes "byob+s3://my-bucket/notes?region=eu-west-1"
+node packages/cli/src/main.ts migrate ~/Dropbox/notes "deaddrop+s3://my-bucket/notes?region=eu-west-1"
 ```
 
 1. **Copy** with the command above.
@@ -49,8 +49,8 @@ what it wrote itself, not what it received from other devices.
 ## Credentials
 
 They are read from environment variables, never from the command line. The names
-start with `BYOB_FROM_` for the old storage and `BYOB_TO_` for the new one, such as
-`BYOB_TO_ACCESS_KEY_ID`.
+start with `DEADDROP_FROM_` for the old storage and `DEADDROP_TO_` for the new one, such as
+`DEADDROP_TO_ACCESS_KEY_ID`.
 
 | Storage | Variables |
 | --- | --- |
@@ -60,4 +60,4 @@ start with `BYOB_FROM_` for the old storage and `BYOB_TO_` for the new one, such
 | Postgres | `USERNAME`, `PASSWORD` |
 | Convex | `SYNC_KEY` |
 
-An app can do the same with `copyDataset()` from `@byob-sync/core`.
+An app can do the same with `copyDataset()` from `@deaddrop/core`.

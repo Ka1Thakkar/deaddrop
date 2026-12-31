@@ -5,7 +5,7 @@
  * explains them. In short:
  *
  * - A device that has not completed a sync for `expireAfterMs` starts again from
- *   storage. What it never sent is kept for review (`byob_unsent`), not sent.
+ *   storage. What it never sent is kept for review (`deaddrop_unsent`), not sent.
  * - So deletions older than `waitMs` are known to every device that may still
  *   write. That time is the device's floor: it forgets deleted rows on which
  *   nothing depends, and refuses cells stamped before it.
@@ -14,7 +14,7 @@
  *   that floor has been visible for `delayMs`.
  */
 
-import { ByobError } from "./errors.ts";
+import { DeaddropError } from "./errors.ts";
 import { HLC_COUNTER_BITS } from "./hlc.ts";
 import { datasetMarkerBytes, datasetMarkerKey, parseDatasetMarker, type Forgetting } from "./keys.ts";
 import type { BlobStore, Clock, SqlDriver } from "./ports.ts";
@@ -47,11 +47,11 @@ export interface EnableForgettingOptions {
 export async function enableForgetting(options: EnableForgettingOptions): Promise<Forgetting> {
   const { store, dataset, clock, expireAfterMs = DEFAULT_EXPIRE_AFTER_MS, delayMs = DEFAULT_DELAY_MS } = options;
   for (const [name, value] of Object.entries({ expireAfterMs, delayMs })) {
-    if (!Number.isSafeInteger(value) || value < 1) throw new ByobError("BYOB_SCHEMA", `${name} must be a positive whole number of milliseconds`);
+    if (!Number.isSafeInteger(value) || value < 1) throw new DeaddropError("DEADDROP_SCHEMA", `${name} must be a positive whole number of milliseconds`);
   }
   const key = datasetMarkerKey(dataset);
   const marker = await store.get(key);
-  if (!marker) throw new ByobError("BYOB_DATASET", `There is no dataset ${dataset} yet, or it is not visible here`);
+  if (!marker) throw new DeaddropError("DEADDROP_DATASET", `There is no dataset ${dataset} yet, or it is not visible here`);
   const info = parseDatasetMarker(marker, dataset);
   if (info.forgetting) return info.forgetting;
   const forgetting = { expireAfterMs, delayMs, since: Math.floor(clock.now()) };
@@ -75,8 +75,8 @@ const IS_MARK = (alias: string) => `(instr(${alias}.col, '!') > 0 AND ${alias}.v
  * time of the value they settle, however old.
  */
 export function refuseSql(floor: number): string {
-  const held = ["byob_cells", "byob_parked"].map((source) => `EXISTS (SELECT 1 FROM ${source} e WHERE e.tbl = i.tbl AND e.pk = i.pk AND e.col = '${EXISTS_COLUMN}')`).join(" OR ");
-  return `DELETE FROM temp.byob_incoming AS i WHERE i.hlc < ${stampAt(floor)} AND NOT (${IS_MARK("i")} AND (${held}));`;
+  const held = ["deaddrop_cells", "deaddrop_parked"].map((source) => `EXISTS (SELECT 1 FROM ${source} e WHERE e.tbl = i.tbl AND e.pk = i.pk AND e.col = '${EXISTS_COLUMN}')`).join(" OR ");
+  return `DELETE FROM temp.deaddrop_incoming AS i WHERE i.hlc < ${stampAt(floor)} AND NOT (${IS_MARK("i")} AND (${held}));`;
 }
 
 /**
@@ -89,32 +89,32 @@ export function refuseSql(floor: number): string {
 export async function forgetRows(db: SqlDriver, schema: Schema, floor: number): Promise<number> {
   const stamp = stampAt(floor);
   // What this app version does not know may depend on any row.
-  const [unknown] = await db.all(`SELECT EXISTS (SELECT 1 FROM byob_parked)
-    OR EXISTS (SELECT 1 FROM byob_columns WHERE active = 0 AND tbl NOT IN (${Object.keys(schema).map(quoteText).join(", ")})) AS any`);
+  const [unknown] = await db.all(`SELECT EXISTS (SELECT 1 FROM deaddrop_parked)
+    OR EXISTS (SELECT 1 FROM deaddrop_columns WHERE active = 0 AND tbl NOT IN (${Object.keys(schema).map(quoteText).join(", ")})) AS any`);
   if (unknown!["any"] !== 0n) return 0;
   await db.exec(settleCustomSql(schema, stamp));
   const row = (alias: string) => `${alias}.tbl = d.tbl AND ${alias}.pk = d.pk`;
-  await db.exec(`CREATE TEMP TABLE IF NOT EXISTS byob_forget (tbl TEXT NOT NULL, pk NOT NULL, PRIMARY KEY (tbl, pk)) WITHOUT ROWID;
-    DELETE FROM temp.byob_forget;
-    INSERT INTO temp.byob_forget (tbl, pk) SELECT d.tbl, d.pk FROM byob_cells d
+  await db.exec(`CREATE TEMP TABLE IF NOT EXISTS deaddrop_forget (tbl TEXT NOT NULL, pk NOT NULL, PRIMARY KEY (tbl, pk)) WITHOUT ROWID;
+    DELETE FROM temp.deaddrop_forget;
+    INSERT INTO temp.deaddrop_forget (tbl, pk) SELECT d.tbl, d.pk FROM deaddrop_cells d
       WHERE d.col = '${EXISTS_COLUMN}' AND d.value = 0 AND d.hlc < ${stamp}
-        AND NOT EXISTS (SELECT 1 FROM byob_cells c WHERE ${row("c")} AND (c.hlc >= ${stamp}
+        AND NOT EXISTS (SELECT 1 FROM deaddrop_cells c WHERE ${row("c")} AND (c.hlc >= ${stamp}
           OR (instr(c.col, '+') > 0 AND c.value IS NOT 0) OR (instr(c.col, '!') > 0 AND c.value IS NOT NULL)))
-        AND NOT EXISTS (SELECT 1 FROM byob_cells r JOIN byob_cells w ON ${row("w")} AND w.col = substr(r.col, 1, length(r.col) - 1)
+        AND NOT EXISTS (SELECT 1 FROM deaddrop_cells r JOIN deaddrop_cells w ON ${row("w")} AND w.col = substr(r.col, 1, length(r.col) - 1)
           WHERE ${row("r")} AND substr(r.col, -1) = '^' AND w.value IS NOT NULL
-            AND NOT EXISTS (SELECT 1 FROM byob_cells m WHERE ${row("m")} AND m.col = w.col || '!' || r.value || '.' || w.site AND m.hlc > w.hlc))
-        AND NOT EXISTS (SELECT 1 FROM byob_settled s WHERE ${row("s")} AND s.at >= ${floor})
-        AND NOT EXISTS (SELECT 1 FROM byob_dirty q WHERE ${row("q")});`);
+            AND NOT EXISTS (SELECT 1 FROM deaddrop_cells m WHERE ${row("m")} AND m.col = w.col || '!' || r.value || '.' || w.site AND m.hlc > w.hlc))
+        AND NOT EXISTS (SELECT 1 FROM deaddrop_settled s WHERE ${row("s")} AND s.at >= ${floor})
+        AND NOT EXISTS (SELECT 1 FROM deaddrop_dirty q WHERE ${row("q")});`);
   for (const [table, spec] of Object.entries(schema)) {
     if (!spec.parent) continue;
     const parent = quoteText(spec.parent.table);
-    await db.exec(`DELETE FROM temp.byob_forget WHERE tbl = ${parent} AND EXISTS (SELECT 1 FROM temp.byob_forget WHERE tbl = ${parent})
-      AND pk IN (SELECT p.value FROM byob_cells p WHERE p.tbl = ${quoteText(table)} AND p.col = ${quoteText(spec.parent.column)} AND p.value IS NOT NULL
-        AND EXISTS (SELECT 1 FROM byob_cells e WHERE e.tbl = p.tbl AND e.pk = p.pk AND (e.hlc >= ${stamp} OR (e.col = '${EXISTS_COLUMN}' AND e.value = 1))));`);
+    await db.exec(`DELETE FROM temp.deaddrop_forget WHERE tbl = ${parent} AND EXISTS (SELECT 1 FROM temp.deaddrop_forget WHERE tbl = ${parent})
+      AND pk IN (SELECT p.value FROM deaddrop_cells p WHERE p.tbl = ${quoteText(table)} AND p.col = ${quoteText(spec.parent.column)} AND p.value IS NOT NULL
+        AND EXISTS (SELECT 1 FROM deaddrop_cells e WHERE e.tbl = p.tbl AND e.pk = p.pk AND (e.hlc >= ${stamp} OR (e.col = '${EXISTS_COLUMN}' AND e.value = 1))));`);
   }
-  const [found] = await db.all("SELECT count(*) AS n FROM temp.byob_forget");
-  await db.exec(`DELETE FROM byob_cells WHERE (tbl, pk) IN (SELECT tbl, pk FROM temp.byob_forget);
-    DELETE FROM byob_settled WHERE at < ${floor};`);
+  const [found] = await db.all("SELECT count(*) AS n FROM temp.deaddrop_forget");
+  await db.exec(`DELETE FROM deaddrop_cells WHERE (tbl, pk) IN (SELECT tbl, pk FROM temp.deaddrop_forget);
+    DELETE FROM deaddrop_settled WHERE at < ${floor};`);
   return Number(found!["n"]);
 }
 
@@ -126,19 +126,19 @@ export async function forgetRows(db: SqlDriver, schema: Schema, floor: number): 
  * the row is forgotten once they are old as well. All devices write the same ones.
  */
 function settleCustomSql(schema: Schema, stamp: string): string {
-  const deleted = (alias: string) => `EXISTS (SELECT 1 FROM byob_cells d WHERE d.tbl = ${alias}.tbl AND d.pk = ${alias}.pk AND d.col = '${EXISTS_COLUMN}' AND d.value = 0 AND d.hlc < ${stamp})`;
+  const deleted = (alias: string) => `EXISTS (SELECT 1 FROM deaddrop_cells d WHERE d.tbl = ${alias}.tbl AND d.pk = ${alias}.pk AND d.col = '${EXISTS_COLUMN}' AND d.value = 0 AND d.hlc < ${stamp})`;
   return Object.entries(schema).flatMap(([table, spec]) => Object.entries(spec.columns).filter(([, policy]) => policy.kind === "custom").flatMap(([column]) => {
-    const lost = `WHERE tbl = ${quoteText(table)} AND ${isVersionOf("col", column)} AND value IS NOT NULL AND hlc < ${stamp} AND ${deleted("byob_cells")}`;
+    const lost = `WHERE tbl = ${quoteText(table)} AND ${isVersionOf("col", column)} AND value IS NOT NULL AND hlc < ${stamp} AND ${deleted("deaddrop_cells")}`;
     const name = versionColumn(column, "r.value", "w.site");
-    const current = `FROM byob_cells w JOIN byob_cells r ON ${runOf("r", "w", column)}
+    const current = `FROM deaddrop_cells w JOIN deaddrop_cells r ON ${runOf("r", "w", column)}
       WHERE w.tbl = ${quoteText(table)} AND w.col = ${quoteText(column)} AND w.value IS NOT NULL AND w.hlc < ${stamp} AND ${deleted("w")}`;
-    const unsettled = `AND NOT EXISTS (SELECT 1 FROM byob_cells m WHERE m.tbl = w.tbl AND m.pk = w.pk AND m.col = ${name} AND m.hlc > w.hlc)`;
+    const unsettled = `AND NOT EXISTS (SELECT 1 FROM deaddrop_cells m WHERE m.tbl = w.tbl AND m.pk = w.pk AND m.col = ${name} AND m.hlc > w.hlc)`;
     return [
-      `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT tbl, pk, col FROM byob_cells ${lost};`,
-      `UPDATE byob_cells SET hlc = ${tickAfter("hlc")}, value = NULL ${lost};`,
-      `INSERT OR IGNORE INTO byob_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${current} ${unsettled};`,
-      `INSERT INTO byob_cells (tbl, pk, col, hlc, site, value) SELECT w.tbl, w.pk, ${name}, ${tickAfter("w.hlc")}, w.site, NULL ${current} ${unsettled}
-        ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = NULL WHERE excluded.hlc > byob_cells.hlc;`,
+      `INSERT OR IGNORE INTO deaddrop_dirty (tbl, pk, col) SELECT tbl, pk, col FROM deaddrop_cells ${lost};`,
+      `UPDATE deaddrop_cells SET hlc = ${tickAfter("hlc")}, value = NULL ${lost};`,
+      `INSERT OR IGNORE INTO deaddrop_dirty (tbl, pk, col) SELECT w.tbl, w.pk, ${name} ${current} ${unsettled};`,
+      `INSERT INTO deaddrop_cells (tbl, pk, col, hlc, site, value) SELECT w.tbl, w.pk, ${name}, ${tickAfter("w.hlc")}, w.site, NULL ${current} ${unsettled}
+        ON CONFLICT (tbl, pk, col) DO UPDATE SET hlc = excluded.hlc, site = excluded.site, value = NULL WHERE excluded.hlc > deaddrop_cells.hlc;`,
     ];
   })).join("\n");
 }
@@ -149,38 +149,38 @@ function settleCustomSql(schema: Schema, stamp: string): string {
  * a text of this device that lost and was still to be published.
  */
 export const KEEP_UNSENT_SQL = `
-INSERT INTO byob_unsent (tbl, pk, col, kind, value, hlc)
+INSERT INTO deaddrop_unsent (tbl, pk, col, kind, value, hlc)
 SELECT c.tbl, c.pk,
   CASE WHEN instr(c.col, '!') > 0 THEN substr(c.col, 1, instr(c.col, '!') - 1) WHEN instr(c.col, '+') > 0 THEN substr(c.col, 1, instr(c.col, '+') - 1) ELSE c.col END,
   CASE WHEN c.col = '${EXISTS_COLUMN}' THEN iif(c.value = 0, 'deleted', 'inserted') WHEN instr(c.col, '+') > 0 THEN 'added' ELSE 'value' END,
   CASE WHEN c.col = '${EXISTS_COLUMN}' THEN NULL WHEN instr(c.col, '+') > 0 THEN c.value - coalesce(o.value, 0) ELSE c.value END,
   c.hlc
-FROM byob_dirty d CROSS JOIN byob_cells c ON c.tbl = d.tbl AND c.pk = d.pk AND c.col = d.col
-LEFT JOIN byob_own o ON o.tbl = c.tbl AND o.pk = c.pk AND o.col = c.col
+FROM deaddrop_dirty d CROSS JOIN deaddrop_cells c ON c.tbl = d.tbl AND c.pk = d.pk AND c.col = d.col
+LEFT JOIN deaddrop_own o ON o.tbl = c.tbl AND o.pk = c.pk AND o.col = c.col
 WHERE substr(c.col, -1) <> '^' AND NOT ${IS_MARK("c")} AND NOT (instr(c.col, '+') > 0 AND c.value = coalesce(o.value, 0))
 ORDER BY c.tbl, c.pk, c.hlc;
 `;
 
 /** After it started again: drop what came true anyway. A new row is listed by its values, leaving out empty ones, or by itself if it has none. */
 export const PRUNE_UNSENT_SQL = (() => {
-  const alive = `EXISTS (SELECT 1 FROM byob_cells e WHERE e.tbl = u.tbl AND e.pk = u.pk AND e.col = '${EXISTS_COLUMN}' AND e.value = 1)`;
-  return `DELETE FROM byob_unsent AS u WHERE u.kind = 'value' AND u.value IS NULL AND NOT ${alive}
-      AND EXISTS (SELECT 1 FROM byob_unsent v WHERE v.tbl = u.tbl AND v.pk = u.pk AND v.kind = 'inserted');
-    DELETE FROM byob_unsent AS u WHERE
+  const alive = `EXISTS (SELECT 1 FROM deaddrop_cells e WHERE e.tbl = u.tbl AND e.pk = u.pk AND e.col = '${EXISTS_COLUMN}' AND e.value = 1)`;
+  return `DELETE FROM deaddrop_unsent AS u WHERE u.kind = 'value' AND u.value IS NULL AND NOT ${alive}
+      AND EXISTS (SELECT 1 FROM deaddrop_unsent v WHERE v.tbl = u.tbl AND v.pk = u.pk AND v.kind = 'inserted');
+    DELETE FROM deaddrop_unsent AS u WHERE
     (u.kind = 'deleted' AND NOT ${alive})
-    OR (u.kind = 'inserted' AND (${alive} OR EXISTS (SELECT 1 FROM byob_unsent v WHERE v.tbl = u.tbl AND v.pk = u.pk AND v.kind IN ('value', 'added'))))
-    OR (u.kind = 'value' AND ${alive} AND EXISTS (SELECT 1 FROM byob_cells c WHERE c.tbl = u.tbl AND c.pk = u.pk AND c.col = u.col AND c.value IS u.value));`;
+    OR (u.kind = 'inserted' AND (${alive} OR EXISTS (SELECT 1 FROM deaddrop_unsent v WHERE v.tbl = u.tbl AND v.pk = u.pk AND v.kind IN ('value', 'added'))))
+    OR (u.kind = 'value' AND ${alive} AND EXISTS (SELECT 1 FROM deaddrop_cells c WHERE c.tbl = u.tbl AND c.pk = u.pk AND c.col = u.col AND c.value IS u.value));`;
 })();
 
 /** Before a device starts again: rows of tables it does not register now, which it cannot check yet. */
 export function keepStaleSql(schema: Schema): string {
-  return `INSERT OR IGNORE INTO byob_stale (tbl, pk) SELECT tbl, pk FROM byob_cells
+  return `INSERT OR IGNORE INTO deaddrop_stale (tbl, pk) SELECT tbl, pk FROM deaddrop_cells
     WHERE col = '${EXISTS_COLUMN}' AND tbl NOT IN (${Object.keys(schema).map(quoteText).join(", ")});`;
 }
 
 /** Everything a database knows of its dataset, except what the user has yet to review. */
 export const FORGET_ALL_SQL = ["cells", "dirty", "own", "applied", "ckpts", "written", "snaps", "floors", "republished", "vanished", "waiting", "parked", "settled", "unreadable"]
-  .map((table) => `DELETE FROM byob_${table};`).join("\n");
+  .map((table) => `DELETE FROM deaddrop_${table};`).join("\n");
 
 /**
  * Before a device joins: raise the stamps of what it wrote before to `ms`. It
@@ -190,9 +190,9 @@ export const FORGET_ALL_SQL = ["cells", "dirty", "own", "applied", "ckpts", "wri
  */
 export function raiseStampsSql(ms: number): string {
   const stamp = stampAt(ms);
-  return `UPDATE byob_cells SET hlc = ${stamp} + ${IS_MARK("byob_cells")}
-      WHERE hlc < ${stamp} AND (tbl, pk, col) IN (SELECT tbl, pk, col FROM byob_dirty);
-    UPDATE byob_site SET hlc = max(hlc, ${stamp} + 1) WHERE id = 1;`;
+  return `UPDATE deaddrop_cells SET hlc = ${stamp} + ${IS_MARK("deaddrop_cells")}
+      WHERE hlc < ${stamp} AND (tbl, pk, col) IN (SELECT tbl, pk, col FROM deaddrop_dirty);
+    UPDATE deaddrop_site SET hlc = max(hlc, ${stamp} + 1) WHERE id = 1;`;
 }
 
 /**
@@ -201,33 +201,33 @@ export function raiseStampsSql(ms: number): string {
  * deleted, unless the deletion is one of them. A pending cell may also hold what
  * another site wrote since: that keeps its time, or it would win from what replaced
  * it. So does a value that lost after this site published it, and its mark: raised,
- * it would outrank the marks others made for it. `temp.byob_held` has what was raised.
+ * it would outrank the marks others made for it. `temp.deaddrop_held` has what was raised.
  */
 export function raiseHeldBackSql(ms: number): { readonly any: string; readonly raise: string } {
   const stamp = stampAt(ms);
-  const pending = (alias: string) => `EXISTS (SELECT 1 FROM byob_dirty d WHERE d.tbl = ${alias}.tbl AND d.pk = ${alias}.pk AND d.col = ${alias}.col)
-    AND NOT EXISTS (SELECT 1 FROM byob_own o WHERE o.tbl = ${alias}.tbl AND o.pk = ${alias}.pk AND o.col = ${alias}.col AND o.hlc = ${alias}.hlc)`;
+  const pending = (alias: string) => `EXISTS (SELECT 1 FROM deaddrop_dirty d WHERE d.tbl = ${alias}.tbl AND d.pk = ${alias}.pk AND d.col = ${alias}.col)
+    AND NOT EXISTS (SELECT 1 FROM deaddrop_own o WHERE o.tbl = ${alias}.tbl AND o.pk = ${alias}.pk AND o.col = ${alias}.col AND o.hlc = ${alias}.hlc)`;
   const old = (alias: string) => `${alias}.hlc < ${stamp} AND ${pending(alias)}
-    AND ${alias}.site = (SELECT site_id FROM byob_site WHERE id = 1)
-    AND NOT (instr(${alias}.col, '!') > 0 AND EXISTS (SELECT 1 FROM byob_own o WHERE o.tbl = ${alias}.tbl AND o.pk = ${alias}.pk
+    AND ${alias}.site = (SELECT site_id FROM deaddrop_site WHERE id = 1)
+    AND NOT (instr(${alias}.col, '!') > 0 AND EXISTS (SELECT 1 FROM deaddrop_own o WHERE o.tbl = ${alias}.tbl AND o.pk = ${alias}.pk
       AND o.col = substr(${alias}.col, 1, instr(${alias}.col, '!') - 1) AND o.hlc + ${IS_MARK(alias)} >= ${alias}.hlc))
-    AND NOT EXISTS (SELECT 1 FROM byob_cells e WHERE e.tbl = ${alias}.tbl AND e.pk = ${alias}.pk AND e.col = '${EXISTS_COLUMN}' AND e.value = 0 AND NOT (${pending("e")}))`;
+    AND NOT EXISTS (SELECT 1 FROM deaddrop_cells e WHERE e.tbl = ${alias}.tbl AND e.pk = ${alias}.pk AND e.col = '${EXISTS_COLUMN}' AND e.value = 0 AND NOT (${pending("e")}))`;
   return {
-    any: `SELECT 1 FROM byob_dirty q CROSS JOIN byob_cells c ON c.tbl = q.tbl AND c.pk = q.pk AND c.col = q.col WHERE ${old("c")} LIMIT 1`,
-    raise: `CREATE TEMP TABLE IF NOT EXISTS byob_held (tbl TEXT NOT NULL, pk NOT NULL, col TEXT NOT NULL, PRIMARY KEY (tbl, pk, col)) WITHOUT ROWID;
-      DELETE FROM temp.byob_held;
-      INSERT INTO temp.byob_held SELECT c.tbl, c.pk, c.col FROM byob_dirty q CROSS JOIN byob_cells c ON c.tbl = q.tbl AND c.pk = q.pk AND c.col = q.col WHERE ${old("c")};
-      UPDATE byob_cells SET hlc = ${stamp} + ${IS_MARK("byob_cells")} WHERE (tbl, pk, col) IN (SELECT tbl, pk, col FROM temp.byob_held);
-      UPDATE byob_site SET hlc = max(hlc, ${stamp} + 1) WHERE id = 1;`,
+    any: `SELECT 1 FROM deaddrop_dirty q CROSS JOIN deaddrop_cells c ON c.tbl = q.tbl AND c.pk = q.pk AND c.col = q.col WHERE ${old("c")} LIMIT 1`,
+    raise: `CREATE TEMP TABLE IF NOT EXISTS deaddrop_held (tbl TEXT NOT NULL, pk NOT NULL, col TEXT NOT NULL, PRIMARY KEY (tbl, pk, col)) WITHOUT ROWID;
+      DELETE FROM temp.deaddrop_held;
+      INSERT INTO temp.deaddrop_held SELECT c.tbl, c.pk, c.col FROM deaddrop_dirty q CROSS JOIN deaddrop_cells c ON c.tbl = q.tbl AND c.pk = q.pk AND c.col = q.col WHERE ${old("c")};
+      UPDATE deaddrop_cells SET hlc = ${stamp} + ${IS_MARK("deaddrop_cells")} WHERE (tbl, pk, col) IN (SELECT tbl, pk, col FROM temp.deaddrop_held);
+      UPDATE deaddrop_site SET hlc = max(hlc, ${stamp} + 1) WHERE id = 1;`,
   };
 }
 
 /** Leave forgotten cells out of this site's next checkpoint, up to a floor every device can see. */
 export function dropOwnSql(floor: number): string {
-  return `DELETE FROM byob_own AS o WHERE ${forgottenOwn(floor)};`;
+  return `DELETE FROM deaddrop_own AS o WHERE ${forgottenOwn(floor)};`;
 }
 
 /** SQL condition: `o`, a cell this site published, was forgotten. */
 export function forgottenOwn(floor: number): string {
-  return `o.hlc < ${stampAt(floor)} AND NOT EXISTS (SELECT 1 FROM byob_cells c WHERE c.tbl = o.tbl AND c.pk = o.pk AND c.col = o.col)`;
+  return `o.hlc < ${stampAt(floor)} AND NOT EXISTS (SELECT 1 FROM deaddrop_cells c WHERE c.tbl = o.tbl AND c.pk = o.pk AND c.col = o.col)`;
 }

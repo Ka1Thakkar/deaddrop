@@ -1,4 +1,4 @@
-# byob-sync storage format, versions 1 and 2
+# deaddrop storage format, versions 1 and 2
 
 Status of version 1: **frozen** (14 December 2026). Covers plaintext and end-to-end
 encrypted segments, key files, checkpoints, compaction, bootstrap snapshots
@@ -13,6 +13,10 @@ noticed) may still improve without a version change. Not covered yet, and to
 come in a later version: splitting checkpoints and snapshots that outgrow one
 file.
 
+Before the first release the project was renamed, and with it the magic, the
+root folder and the names mixed into encryption keys. Files from before that are
+not readable, and the version number stayed the same.
+
 Version 2 is only written to datasets that
 [forget old deletions](#forgetting-deletions), and is not frozen yet. It
 changes two files: `dataset.cbor`, and snapshots with a floor. Everything else
@@ -20,7 +24,7 @@ is version 1 there too.
 
 ## Assumptions about storage
 
-The store is "dumb". byob-sync assumes no compare-and-swap, no atomic rename,
+The store is "dumb". deaddrop assumes no compare-and-swap, no atomic rename,
 no read-after-write or list-after-write consistency, and that a reader may see
 a partly written, late, duplicated or missing object. Correctness never
 depends on any of these. Each device only ever **creates** files in its own
@@ -31,12 +35,12 @@ may still lose files; see "Lost files" for how devices notice and repair.
 ## Layout
 
 ```text
-byob/v1/<dataset>/dataset.cbor
-byob/v1/<dataset>/keys/<keyId>.cbor
-byob/v1/<dataset>/sites/<siteId>/seg/<seq:012>-<hash16>.seg
-byob/v1/<dataset>/sites/<siteId>/ckpt/<seq:012>-<hash16>.ckpt
-byob/v1/<dataset>/sites/<siteId>/snap/<seq:012>-<hash16>.snap
-byob/v1/<dataset>/sites/<siteId>/snap/<seq:012>-<hash16>-<floor:015>.snap   (version 2)
+deaddrop/v1/<dataset>/dataset.cbor
+deaddrop/v1/<dataset>/keys/<keyId>.cbor
+deaddrop/v1/<dataset>/sites/<siteId>/seg/<seq:012>-<hash16>.seg
+deaddrop/v1/<dataset>/sites/<siteId>/ckpt/<seq:012>-<hash16>.ckpt
+deaddrop/v1/<dataset>/sites/<siteId>/snap/<seq:012>-<hash16>.snap
+deaddrop/v1/<dataset>/sites/<siteId>/snap/<seq:012>-<hash16>-<floor:015>.snap   (version 2)
 ```
 
 - `dataset` matches `[A-Za-z0-9_-]{1,64}`. Every device that shares data uses
@@ -52,7 +56,7 @@ byob/v1/<dataset>/sites/<siteId>/snap/<seq:012>-<hash16>-<floor:015>.snap   (ver
   means plaintext. `createDataset` writes it, or the first device to flush
   does. Concurrent first writers with the same setting write identical bytes.
   Before its first write, a device checks that its own setting matches
-  (`BYOB_ENCRYPTION_MISMATCH` otherwise). A partial or corrupt `dataset.cbor`
+  (`DEADDROP_ENCRYPTION_MISMATCH` otherwise). A partial or corrupt `dataset.cbor`
   makes the device refuse to write until it reads cleanly.
 - `keys/<keyId>.cbor` exists only for keys created with a passphrase (see
   [Key files](#key-files)).
@@ -60,12 +64,12 @@ byob/v1/<dataset>/sites/<siteId>/snap/<seq:012>-<hash16>-<floor:015>.snap   (ver
 ## Segment file
 
 ```text
-"BYOB" | formatVersion u16 BE | kind u8 | bodyLength u32 BE | body | sha256
+"DDRP" | formatVersion u16 BE | kind u8 | bodyLength u32 BE | body | sha256
 ```
 
 | Field | Value |
 |---|---|
-| magic | `42 59 4f 42` |
+| magic | `44 44 52 50` |
 | formatVersion | `1`, or `2` for a snapshot with a floor |
 | kind | `1`/`2` segment, `3`/`4` checkpoint, `5`/`6` snapshot (plaintext/sealed) |
 | bodyLength | length of `body` in bytes |
@@ -112,7 +116,7 @@ it as not yet readable and retries on a later pull:
    `11 + bodyLength + 32`.
 2. The magic and version are as above, and the kind matches the file name:
    1 or 2 for `.seg`, 3 or 4 for `.ckpt`, 5 or 6 for `.snap`. A file with a higher version
-   that passes checks 1 and 3 is reported as `BYOB_FORMAT_TOO_NEW` and left untouched until
+   that passes checks 1 and 3 is reported as `DEADDROP_FORMAT_TOO_NEW` and left untouched until
    the app upgrades. So later versions keep this frame and the hash in the name.
 3. The trailing SHA-256 matches, and its first 8 bytes match the file name.
 4. Encryption matches the reader's setting (see [Encryption](#encryption)),
@@ -142,7 +146,7 @@ keys, each with an id matching `[A-Za-z0-9_-]{1,32}`, one of them current.
 
 Sealing a body `B` for the segment at `(dataset, site, seq)`:
 
-1. `subkey = HKDF-SHA256(ikm = key, salt = empty, info = "byob/seg/v1", L = 32)`.
+1. `subkey = HKDF-SHA256(ikm = key, salt = empty, info = "deaddrop/seg/v1", L = 32)`.
 2. `P = u32BE(len(B)) | B | zero bytes`, padded to `padme(4 + len(B))` bytes.
    PADMÉ rounds a length `L ≥ 2` up so that its lowest `E − S` bits are zero,
    where `E = floor(log2 L)` and `S = floor(log2 E) + 1`.
@@ -153,10 +157,10 @@ Sealing a body `B` for the segment at `(dataset, site, seq)`:
 4. `ct = XChaCha20-Poly1305(subkey, nonce, AAD).encrypt(P)` with a fresh
    random 24-byte nonce.
 
-Readers with a keyring refuse plaintext segments (`BYOB_PLAINTEXT`), so
+Readers with a keyring refuse plaintext segments (`DEADDROP_PLAINTEXT`), so
 storage cannot inject unauthenticated data. Readers without one refuse sealed
-segments (`BYOB_KEY_REQUIRED`). A key id the reader does not hold is
-`BYOB_KEY_UNKNOWN`; a failed tag or bad padding is `BYOB_DECRYPT`. Refused
+segments (`DEADDROP_KEY_REQUIRED`). A key id the reader does not hold is
+`DEADDROP_KEY_UNKNOWN`; a failed tag or bad padding is `DEADDROP_DECRYPT`. Refused
 segments are counted, not applied, and retried on the next pull in case a key
 arrives. Because the AAD names the location, a sealed segment moved to
 another seq, site or dataset, or relabelled to another key id, fails to open.
@@ -172,18 +176,18 @@ recovery wrap   = { "ct", "kind": "recovery", "nonce", "salt" }
 ```
 
 - `check` is the first 16 bytes of
-  `HMAC-SHA256(HKDF-SHA256(key, info "byob/key-check/v1"), CBOR {"dataset", "keyId"})`.
+  `HMAC-SHA256(HKDF-SHA256(key, info "deaddrop/key-check/v1"), CBOR {"dataset", "keyId"})`.
   A device verifies its current key against it before its first write
-  (`BYOB_KEY_MISMATCH` otherwise), so a wrong raw key cannot write segments
+  (`DEADDROP_KEY_MISMATCH` otherwise), so a wrong raw key cannot write segments
   no one else can read.
 - `created` orders keys. Unlocking makes the newest key it opens current.
 - Each wrap seals the 32-byte key with XChaCha20-Poly1305 under a key
   encryption key (KEK) with AAD = CBOR
-  `{"dataset", "keyId", "kind", "purpose": "byob/key-wrap/v1"}`:
+  `{"dataset", "keyId", "kind", "purpose": "deaddrop/key-wrap/v1"}`:
   - passphrase: `KEK = Argon2id(NFKC(passphrase), salt(16), m KiB, t, p)`.
     The default cost is m = 19456, t = 2, p = 1. Readers skip wraps above
     m = 1 GiB, t = 16 or p = 16, because storage chooses these numbers.
-  - recovery: `KEK = HKDF-SHA256(code, salt, info "byob/recovery/v1")`, where
+  - recovery: `KEK = HKDF-SHA256(code, salt, info "deaddrop/recovery/v1")`, where
     `code` is 20 random bytes shown to the user once as 32 Crockford base32
     characters in groups of four.
 
@@ -341,7 +345,7 @@ the one it keeps, and it writes it back if `dataset.cbor` lost it or is gone.
   changes, drops everything it knew, takes a new site id and merges what it
   read. Rows of tables it does not register stay, and are checked against storage
   once it registers them again. If storage holds no such file, or one that may still become readable, it
-  changes nothing and fails with `BYOB_NOT_READY`.
+  changes nothing and fails with `DEADDROP_NOT_READY`.
 - **Floor.** From `since + delay` on, after a completed sync that began at `t`,
   a device's floor is `t − (2 × (expire + delay) + delay)`. It never goes down.
   Every deletion from before it is known to every device that may write.
@@ -373,15 +377,15 @@ the one it keeps, and it writes it back if `dataset.cbor` lost it or is gone.
   readable snapshot with the highest floor, then the highest seq, and takes over
   its floor, even if it does not see `dataset.cbor` yet. It passes over one with a floor for
   one with a lower floor only after it was unreadable for `2 × delay`, and waits
-  until then (`BYOB_NOT_READY`). It first raises the stamps of what it wrote before to at
+  until then (`DEADDROP_NOT_READY`). It first raises the stamps of what it wrote before to at
   least `now − expire`, as others would refuse older ones. A device that is up to
   date does the same, with `synced − expire − delay`, for changes of its own that it
   could not publish for that long, because their row was too large. `synced` is when
-  it last started a pull that merged every file.
+  it last started a pull that merged every file, or a little earlier.
 - **Unknown settings.** If storage has files of the dataset but `dataset.cbor` is
   missing or malformed, a device that never saw the setting, holds cells, and
   completed no sync in the last 7 days neither merges nor writes
-  (`BYOB_NOT_READY`). If it finds the file missing, and again 7 to 21
+  (`DEADDROP_NOT_READY`). If it finds the file missing, and again 7 to 21
   days later without having seen it in between, it goes on. If it looks again only
   later than that, it waits for another 7 days, once.
 

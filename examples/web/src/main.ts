@@ -1,5 +1,5 @@
-import type { Conflict } from "@byob-sync/core";
-import type { Note, NoteField } from "@byob-sync/example-notes";
+import type { Conflict } from "@deaddrop/core";
+import type { Note, NoteField } from "@deaddrop/example-notes";
 import { askPermission, canPickFolder, pickFolder, savedFolder } from "./folder.ts";
 import type { Calls, Message, Status, View } from "./protocol.ts";
 
@@ -41,7 +41,7 @@ function say(text: string, error = false): void {
 }
 
 function showStatus(next: Status): void {
-  reconnect.hidden = !(next.kind === "failed" && next.code === "BYOB_AUTH");
+  reconnect.hidden = !(next.kind === "failed" && next.code === "DEADDROP_AUTH");
   if (next.kind === "syncing") say("Syncing…");
   else if (next.kind === "synced") say(`Synced at ${new Date(next.at).toLocaleTimeString()}`);
   else say(`Not synced: ${next.message} Trying again in ${Math.ceil(next.retryInMs / 1000)} s.`, true);

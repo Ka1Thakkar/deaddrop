@@ -52,7 +52,7 @@ export const append = mutation({
   returns: v.null(),
   handler: async (ctx, { object, index, bytes }) => {
     const upload = await openUpload(ctx, object);
-    if (upload.chunks !== index) throw new ConvexError({ code: "BYOB_STORAGE", message: `Expected chunk ${upload.chunks}, got ${index}` });
+    if (upload.chunks !== index) throw new ConvexError({ code: "DEADDROP_STORAGE", message: `Expected chunk ${upload.chunks}, got ${index}` });
     await ctx.db.insert("chunks", { object, index, bytes });
     await ctx.db.patch(object, { chunks: index + 1, size: upload.size + bytes.byteLength });
     return null;
@@ -65,7 +65,7 @@ export const commit = mutation({
   returns: v.null(),
   handler: async (ctx, { object, key, size }) => {
     const upload = await openUpload(ctx, object);
-    if (upload.size !== size) throw new ConvexError({ code: "BYOB_STORAGE", message: `Expected ${size} bytes, received ${upload.size}` });
+    if (upload.size !== size) throw new ConvexError({ code: "DEADDROP_STORAGE", message: `Expected ${size} bytes, received ${upload.size}` });
     await removeKey(ctx, key);
     await ctx.db.patch(object, { key, committed: Date.now() });
     return null;
@@ -80,7 +80,7 @@ export const get = query({
     const found = await ctx.db.query("objects").withIndex("by_key", (q) => q.eq("key", key)).unique();
     if (!found) return null;
     const first = await ctx.db.query("chunks").withIndex("by_object", (q) => q.eq("object", found._id).eq("index", 0)).unique();
-    if (!first) throw new ConvexError({ code: "BYOB_STORAGE", message: "A stored file has lost its first chunk" });
+    if (!first) throw new ConvexError({ code: "DEADDROP_STORAGE", message: "A stored file has lost its first chunk" });
     return { object: found._id, size: found.size, chunks: found.chunks, first: first.bytes };
   },
 });
@@ -149,7 +149,7 @@ export const purge = internalMutation({
 
 async function openUpload(ctx: MutationCtx, object: ObjectId) {
   const upload = await ctx.db.get(object);
-  if (!upload || upload.key !== undefined) throw new ConvexError({ code: "BYOB_STORAGE", message: "The upload expired or was already committed" });
+  if (!upload || upload.key !== undefined) throw new ConvexError({ code: "DEADDROP_STORAGE", message: "The upload expired or was already committed" });
   return upload;
 }
 

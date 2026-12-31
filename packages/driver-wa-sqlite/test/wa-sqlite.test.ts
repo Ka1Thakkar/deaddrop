@@ -3,9 +3,9 @@ import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import * as SQLite from "wa-sqlite";
 import SQLiteModule from "wa-sqlite/dist/wa-sqlite.mjs";
-import { describeSqlDriver, memoryStore } from "@byob-sync/conformance";
-import { lww, openSync } from "@byob-sync/core";
-import { shareConnection } from "@byob-sync/driver-wa-sqlite";
+import { describeSqlDriver, memoryStore } from "@deaddrop/conformance";
+import { lww, openSync } from "@deaddrop/core";
+import { shareConnection } from "@deaddrop/driver-wa-sqlite";
 
 const wasmBinary = readFileSync(createRequire(import.meta.url).resolve("wa-sqlite/dist/wa-sqlite.wasm"));
 

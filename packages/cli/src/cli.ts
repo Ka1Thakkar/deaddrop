@@ -1,25 +1,25 @@
 import { parseArgs } from "node:util";
-import { ByobError, copyDataset, listDatasets, type BlobStore } from "@byob-sync/core";
+import { DeaddropError, copyDataset, listDatasets, type BlobStore } from "@deaddrop/core";
 import { openStore, type Environment, type OpenStore } from "./open.ts";
 
-const HELP = `Usage: byob migrate <from> <to> [--dataset <id>]
+const HELP = `Usage: deaddrop migrate <from> <to> [--dataset <id>]
 
 Copies a dataset to other storage. The old storage is not changed.
 
 <from> and <to> are folders, or connection URIs such as
-  byob+s3://bucket/prefix?endpoint=https%3A%2F%2Fs3.example.com&region=auto
-  byob+webdav+https://cloud.example.com/remote.php/dav/files/me/byob/
-  byob+postgres://db.example.com/database
-  byob+convex://happy-otter-123
+  deaddrop+s3://bucket/prefix?endpoint=https%3A%2F%2Fs3.example.com&region=auto
+  deaddrop+webdav+https://cloud.example.com/remote.php/dav/files/me/deaddrop/
+  deaddrop+postgres://db.example.com/database
+  deaddrop+convex://happy-otter-123
 
 --dataset is needed only when <from> holds more than one.
 
-Credentials come from the environment, starting with BYOB_FROM_ or BYOB_TO_:
+Credentials come from the environment, starting with DEADDROP_FROM_ or DEADDROP_TO_:
   S3        ACCESS_KEY_ID, SECRET_ACCESS_KEY, and SESSION_TOKEN if you have one
   WebDAV    USERNAME and PASSWORD, or TOKEN
   Postgres  USERNAME, PASSWORD
   Convex    SYNC_KEY
-For example BYOB_TO_ACCESS_KEY_ID.`;
+For example DEADDROP_TO_ACCESS_KEY_ID.`;
 
 const NEXT = `Now switch every device to the new storage. When the last one has switched, run
 this again: it brings over what devices wrote to the old storage meanwhile.
@@ -57,11 +57,11 @@ export async function run(args: readonly string[], env: Environment, output: Out
     return next;
   };
   try {
-    const [source, target] = [open(from, "BYOB_FROM_"), open(to, "BYOB_TO_")];
-    if (source.place === target.place) throw new ByobError("BYOB_TARGET", "<from> and <to> are the same place");
+    const [source, target] = [open(from, "DEADDROP_FROM_"), open(to, "DEADDROP_TO_")];
+    if (source.place === target.place) throw new DeaddropError("DEADDROP_TARGET", "<from> and <to> are the same place");
     return await migrate(source.store, target.store, values.dataset, output);
   } catch (error) {
-    output.err(error instanceof ByobError ? `${error.message} (${error.code})` : String(error));
+    output.err(error instanceof DeaddropError ? `${error.message} (${error.code})` : String(error));
     return 1;
   } finally {
     for (const { close } of opened) await close();
@@ -97,7 +97,7 @@ async function migrate(from: BlobStore, to: BlobStore, wanted: string | undefine
 async function onlyDataset(store: BlobStore): Promise<string> {
   const datasets = await listDatasets(store);
   if (datasets.length === 1) return datasets[0]!;
-  throw new ByobError("BYOB_DATASET", datasets.length === 0 ? "The old storage holds no dataset" : `The old storage holds several datasets. Choose one with --dataset: ${datasets.join(", ")}`);
+  throw new DeaddropError("DEADDROP_DATASET", datasets.length === 0 ? "The old storage holds no dataset" : `The old storage holds several datasets. Choose one with --dataset: ${datasets.join(", ")}`);
 }
 
 const files = (count: number) => `${count} ${count === 1 ? "file" : "files"}`;

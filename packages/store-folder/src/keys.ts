@@ -1,10 +1,10 @@
-export const TEMP_PREFIX = ".byob-tmp-";
+export const TEMP_PREFIX = ".deaddrop-tmp-";
 
 /** The path of `key` below the root, refusing any that could leave it. */
 export function pathParts(key: string): string[] {
   const parts = key.split("/");
   if (parts.some((part) => part === "" || part === "." || part === "..")) {
-    throw new Error(`byob-sync: invalid storage key ${JSON.stringify(key)}`);
+    throw new Error(`deaddrop: invalid storage key ${JSON.stringify(key)}`);
   }
   return parts;
 }

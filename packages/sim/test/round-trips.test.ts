@@ -1,8 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { ByobError, lww, openSync, type BlobStore, type SyncOptions } from "@byob-sync/core";
-import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
-import { Prng } from "@byob-sync/sim";
+import { DeaddropError, lww, openSync, type BlobStore, type SyncOptions } from "@deaddrop/core";
+import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
+import { Prng } from "@deaddrop/sim";
 
 const schema = { notes: { pk: "id", columns: { body: lww() } } };
 
@@ -87,13 +87,13 @@ describe("storage round trips", () => {
   });
 
   it("fails the pull when a file cannot be fetched, instead of counting it as unreadable", async () => {
-    for (const code of ["BYOB_AUTH", "BYOB_UNREACHABLE", "BYOB_STORAGE"] as const) {
+    for (const code of ["DEADDROP_AUTH", "DEADDROP_UNREACHABLE", "DEADDROP_STORAGE"] as const) {
       const slow = slowStore();
       const [a, b] = [await device(slow.store), await device(slow.store)];
       a.database.exec("INSERT INTO notes VALUES ('x', '1')");
       await a.engine.flush();
       const get = slow.store.get;
-      slow.store.get = async () => { throw new ByobError(code, "refused"); };
+      slow.store.get = async () => { throw new DeaddropError(code, "refused"); };
       await expect(b.engine.sync()).rejects.toMatchObject({ code });
       slow.store.get = get;
       expect((await b.engine.sync()).pull).toMatchObject({ applied: 1, unreadable: 0 });

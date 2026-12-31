@@ -1,11 +1,11 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { ByobError, parseTarget, type BlobStore } from "@byob-sync/core";
-import { convexStore } from "@byob-sync/store-convex";
-import { folderStore } from "@byob-sync/store-folder";
-import { postgresStore } from "@byob-sync/store-postgres";
-import { s3Store } from "@byob-sync/store-s3";
-import { webdavStore } from "@byob-sync/store-webdav";
+import { DeaddropError, parseTarget, type BlobStore } from "@deaddrop/core";
+import { convexStore } from "@deaddrop/store-convex";
+import { folderStore } from "@deaddrop/store-folder";
+import { postgresStore } from "@deaddrop/store-postgres";
+import { s3Store } from "@deaddrop/store-s3";
+import { webdavStore } from "@deaddrop/store-webdav";
 
 export interface OpenStore {
   readonly store: BlobStore;
@@ -25,12 +25,12 @@ export function openStore(where: string, prefix: string, env: Environment): Open
   const optional = (name: string) => {
     const value = env[prefix + name] || undefined;
     // Such as a pasted line break. An HTTP client would refuse it, and print it.
-    if (value !== undefined && /\p{Cc}/u.test(value)) throw new ByobError("BYOB_AUTH", `${prefix}${name} contains a line break or another control character`);
+    if (value !== undefined && /\p{Cc}/u.test(value)) throw new DeaddropError("DEADDROP_AUTH", `${prefix}${name} contains a line break or another control character`);
     return value;
   };
   const required = (name: string) => {
     const value = optional(name);
-    if (value === undefined) throw new ByobError("BYOB_AUTH", `Set ${prefix}${name} in the environment`);
+    if (value === undefined) throw new DeaddropError("DEADDROP_AUTH", `Set ${prefix}${name} in the environment`);
     return value;
   };
   const plain = (store: BlobStore, ...place: string[]): OpenStore => ({ store, place: JSON.stringify(place), async close() {} });

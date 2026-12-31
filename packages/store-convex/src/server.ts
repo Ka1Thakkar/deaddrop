@@ -2,8 +2,8 @@ import { mutationGeneric, queryGeneric } from "convex/server";
 import { ConvexError, v } from "convex/values";
 import type { StoreFunctions } from "./api.ts";
 
-/** The installed component, `components.byob`. */
-export type ByobComponent = { objects: StoreFunctions<"internal", Record<never, never>> };
+/** The installed component, `components.deaddrop`. */
+export type DeaddropComponent = { objects: StoreFunctions<"internal", Record<never, never>> };
 
 /** 32 characters is the floor; `openssl rand -base64 32` gives 44. */
 const MIN_KEY_LENGTH = 32;
@@ -11,12 +11,12 @@ const MAX_KEY_LENGTH = 512;
 
 /**
  * The public functions a device calls, each of which checks the sync key
- * first. Export them all from `convex/byob.ts`:
+ * first. Export them all from `convex/deaddrop.ts`:
  *
  *     export const { put, begin, append, commit, remove, get, chunk, list, latest } =
- *       byobFunctions(components.byob);
+ *       deaddropFunctions(components.deaddrop);
  */
-export function byobFunctions(component: ByobComponent) {
+export function deaddropFunctions(component: DeaddropComponent) {
   const { objects } = component;
   const syncKey = v.string();
   return {
@@ -92,9 +92,9 @@ export function byobFunctions(component: ByobComponent) {
  * constant time, so timing reveals nothing about the key.
  */
 async function requireSyncKey(presented: string): Promise<void> {
-  const configured = process.env["BYOB_SYNC_KEY"]?.trim() ?? "";
+  const configured = process.env["DEADDROP_SYNC_KEY"]?.trim() ?? "";
   if (configured.length < MIN_KEY_LENGTH || configured.length > MAX_KEY_LENGTH) {
-    throw refused(`Set BYOB_SYNC_KEY on this deployment to ${MIN_KEY_LENGTH} to ${MAX_KEY_LENGTH} characters before syncing`);
+    throw refused(`Set DEADDROP_SYNC_KEY on this deployment to ${MIN_KEY_LENGTH} to ${MAX_KEY_LENGTH} characters before syncing`);
   }
   if (presented.length > MAX_KEY_LENGTH) throw refused("The sync key is not valid for this deployment");
   const [expected, actual] = await Promise.all([digest(configured), digest(presented.trim())]);
@@ -105,7 +105,7 @@ async function requireSyncKey(presented: string): Promise<void> {
 
 /** Convex hides the message of any other error from clients in production. */
 function refused(message: string): ConvexError<{ code: string; message: string }> {
-  return new ConvexError({ code: "BYOB_AUTH", message });
+  return new ConvexError({ code: "DEADDROP_AUTH", message });
 }
 
 async function digest(text: string): Promise<Uint8Array> {

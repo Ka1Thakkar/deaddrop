@@ -1,5 +1,5 @@
 {
-  "name": "@byob-sync/driver-wa-sqlite",
+  "name": "@deaddrop/driver-wa-sqlite",
   "version": "0.0.0",
   "private": true,
   "type": "module",

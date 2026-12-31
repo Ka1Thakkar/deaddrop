@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { runTwoDbs } from "./main.ts";
 
-const fresh = () => mkdtempSync(join(tmpdir(), "byob-two-dbs-test-"));
+const fresh = () => mkdtempSync(join(tmpdir(), "deaddrop-two-dbs-test-"));
 
 describe("two SQLite databases through a folder", () => {
   it("converges, merging columns, LWW on the same column, delete beats edit", async () => {
@@ -19,7 +19,7 @@ describe("two SQLite databases through a folder", () => {
 
   it("two processes editing and syncing one folder concurrently converge", async () => {
     const folder = fresh();
-    const seconds = Number(process.env["BYOB_TWO_PROCESS_SECONDS"] ?? 30);
+    const seconds = Number(process.env["DEADDROP_TWO_PROCESS_SECONDS"] ?? 30);
     const worker = new URL("./worker.ts", import.meta.url).pathname;
     const run = (name: string) => new Promise<string>((resolve, reject) => {
       const child = spawn(process.execPath, [worker, folder, join(folder, `${name}.db`), name, String(seconds)], { stdio: ["ignore", "pipe", "inherit"] });
