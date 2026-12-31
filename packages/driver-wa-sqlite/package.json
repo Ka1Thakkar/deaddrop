@@ -1,8 +1,14 @@
 {
   "name": "@deaddrop-sync/driver-wa-sqlite",
-  "version": "0.0.0",
+  "version": "0.1.0",
+  "description": "Runs deaddrop on wa-sqlite, SQLite in the browser.",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "exports": { ".": "./src/index.ts" }
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "peerDependencies": {
+    "@deaddrop-sync/core": "0.1.0"
+  }
 }

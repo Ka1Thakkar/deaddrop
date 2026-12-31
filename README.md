@@ -6,6 +6,8 @@ their own database, also offline, and leave their changes as files in that stora
 for the others to pick up. There is no sync server to run, and the files can be
 encrypted end to end.
 
+**[Getting started](docs/getting-started.md)** shows how to use it in an app.
+
 It is not on npm yet, and most storage adapters have only been tested against
 stand-ins for the real service: see below.
 

@@ -18,3 +18,5 @@ jobs:
       - run: npm test
       # In the Chrome that the runner image comes with.
       - run: npm run test:web
+      # Install the packages as npm would publish them, and follow the guide.
+      - run: npm run test:packed
