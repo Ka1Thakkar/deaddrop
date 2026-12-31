@@ -40,7 +40,10 @@ const mapValues = <T>(record: Record<string, string>, change: (value: string) =>
 /** Every module that a built file imports or refers to, in any form. */
 export function importsOf(path: string, text: string): string[] {
   const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest);
-  const found = source.typeReferenceDirectives.map(({ fileName }) => fileName);
+  // The compiler's own list also has `declare module` and `import x = require()`, but not `export * as`.
+  const found = ts.preProcessFile(text).importedFiles.map(({ fileName }) => fileName);
+  // Node's types come with the app, as its modules do.
+  found.push(...source.typeReferenceDirectives.map(({ fileName }) => fileName).filter((name) => name !== "node"));
   const visit = (node: ts.Node): void => {
     const wanted = ts.isImportDeclaration(node) || ts.isExportDeclaration(node) ? node.moduleSpecifier
       : ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) ? node.argument.literal
@@ -49,7 +52,7 @@ export function importsOf(path: string, text: string): string[] {
     ts.forEachChild(node, visit);
   };
   visit(source);
-  return found;
+  return [...new Set(found)];
 }
 
 /** In the repo every package finds every other, so one that is not declared shows only after an install. */

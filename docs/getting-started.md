@@ -147,12 +147,25 @@ Pass the result to `openSync` as `keyring`.
 - Keep the keyring in the device's own secure storage, so that the user does not
   type the passphrase every time. Its keys are bytes, which `JSON.stringify` does
   not keep: encode them, for example as base64.
-- `rotateKey` adds a key for everything written from then on, and returns a new
-  recovery code. Show the user that one too, and tell them to keep both: each code
-  opens only its own key. Give `rotateKey` the passphrase in use, then unlock again
-  on the other devices. For a new passphrase, call `changePassphrase` with the full
-  keyring, which makes it open every key.
 - Decide this before the first sync: a dataset cannot be encrypted afterwards.
+
+To stop a lost or sold device from reading new data, change the credentials of the
+storage and call `rotateKey` with the passphrase in use. It adds a key for what is
+written from then on:
+
+1. It returns the new `keyring`. Save it, stop the loop, and open the database
+   again with it. Until then this device goes on writing with the old key.
+2. It also returns a new `recoveryCode`. Show it to the user, who must keep every
+   code: each one opens only its own key.
+3. Unlock again on every other device, and open the database again there too.
+
+To change the passphrase, call `changePassphrase` with a keyring that holds every
+key. Any key that is missing from it keeps the old passphrase.
+
+If the passphrase is forgotten and a device still has the full keyring, use that
+one. Otherwise unlock with each recovery code, and put the `keys` of all the results
+into one keyring, with `current` from the newest code. Then call `changePassphrase`
+with it.
 
 ## In the browser
 
