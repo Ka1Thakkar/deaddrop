@@ -88,8 +88,9 @@ register forgets nothing until it is updated.
 - While `dataset.cbor` is missing or incomplete, a device that has data of its own
   and is new, or was away for a week, does not sync: it fails with
   `BYOB_NOT_READY`. If a device finds the file missing, and again one to three
-  weeks later, it goes on without it. This goes for every dataset, as the file is what says whether the dataset
-  forgets deletions. With an `expireAfterMs` under a week, a device that was away
+  weeks later, it goes on without it. If it does not look for longer than that, it
+  waits for one more week. This goes for every dataset, as the file is what says
+  whether the dataset forgets deletions. With an `expireAfterMs` under a week, a device that was away
   for longer than that can keep rows that others forgot, if it syncs just then.
 - If storage takes longer than `delayMs` to show a file to a device, or a clock is
   further off than that, a deleted row can come back, or a change can be ignored

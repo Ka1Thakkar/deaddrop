@@ -436,6 +436,20 @@ describe("forgetting deletions", () => {
     await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
   });
 
+  it("does not wait forever for it either if it syncs only once a month", async () => {
+    const { store } = await pair();
+    store.files.delete(MARKER);
+    const c = await open(store);
+    c.at(1, "INSERT INTO notes (id, title) VALUES ('diary', 'old')");
+    for (const day of [1, 31]) {
+      c.at(day * 86_400);
+      await expect(c.engine.sync()).rejects.toMatchObject({ code: "BYOB_NOT_READY" });
+    }
+    c.at(61 * 86_400);
+    await settle(c);
+    expect(c.rows("SELECT id FROM notes UNION SELECT id FROM folders ORDER BY 1")).toEqual([["diary"], ["f"]]);
+  });
+
   it("does not wait forever for a dataset.cbor that nobody puts back", async () => {
     const { store } = await pair();
     store.files.delete(MARKER);
@@ -546,6 +560,30 @@ describe("forgetting deletions", () => {
     const fresh = await open(store, 205);
     await settle(fresh);
     for (const device of [a, b, c, fresh]) expect(device.rows("SELECT title, body FROM notes")).toEqual([["newest", "short"]]);
+  });
+
+  it("nor one that it cannot read yet", async () => {
+    const store = memoryStore();
+    const [a, b] = [await open(store, 0, {}, { maxSegmentBytes: 2_048 }), await open(store)];
+    a.at(0, "INSERT INTO notes (id, title, body) VALUES ('n', 'first', 'short')");
+    await settle(a, b);
+    await enable(store);
+    await live(1, 40, a, b);
+    a.at(41, `UPDATE notes SET title = 'from a', body = '${"x".repeat(3_000)}'`);
+    b.at(42, "UPDATE notes SET title = 'from b'");
+    await live(52, 112, a);
+    const before = new Set(store.files.keys());
+    b.at(115);
+    await b.engine.sync();
+    const unread = [...store.files].filter(([key]) => !before.has(key));
+    expect(unread.length).toBeGreaterThan(0);
+    for (const [key, bytes] of unread) store.files.set(key, bytes.slice(0, 10));
+    a.at(175, "UPDATE notes SET body = 'short'");
+    await a.engine.sync();
+    for (const [key, bytes] of unread) store.files.set(key, bytes);
+    b.at(176);
+    await settle(a, b);
+    for (const device of [a, b]) expect(device.rows("SELECT title, body FROM notes")).toEqual([["from b", "short"]]);
   });
 
   it("replaces a snapshot that is damaged later, and a new device waits for that", async () => {
