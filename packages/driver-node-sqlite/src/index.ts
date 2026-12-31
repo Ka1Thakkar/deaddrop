@@ -1,5 +1,5 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import type { SqlDriver, SqlRow, SqlValue } from "@byob-sync/core";
+import type { SqlDriver, SqlRow, SqlValue } from "@deaddrop-sync/core";
 
 /**
  * `SqlDriver` over the app's own `node:sqlite` connection. Integers are read as
@@ -24,7 +24,7 @@ export function nodeSqliteDriver(database: DatabaseSync): SqlDriver {
       return { changes: Number(result.changes) };
     },
     async transaction<T>(fn: () => Promise<T>): Promise<T> {
-      if (inTransaction) throw new Error("byob-sync: nested transactions are not supported");
+      if (inTransaction) throw new Error("deaddrop: nested transactions are not supported");
       inTransaction = true;
       database.exec("BEGIN IMMEDIATE");
       try {

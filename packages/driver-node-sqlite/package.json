@@ -1,8 +1,17 @@
 {
-  "name": "@byob-sync/driver-node-sqlite",
-  "version": "0.0.0",
+  "name": "@deaddrop-sync/driver-node-sqlite",
+  "version": "0.1.0",
+  "description": "Runs deaddrop on Node's built-in node:sqlite.",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "exports": { ".": "./src/index.ts" }
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "peerDependencies": {
+    "@deaddrop-sync/core": "0.1.0"
+  }
 }

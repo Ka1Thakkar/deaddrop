@@ -4,7 +4,7 @@
  */
 
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { quoteIdentifier } from "@byob-sync/core";
+import { quoteIdentifier } from "@deaddrop-sync/core";
 
 export interface DatabaseSnapshot {
   readonly tables: readonly { readonly name: string; readonly sql: string; readonly rows: readonly Record<string, SQLInputValue>[] }[];

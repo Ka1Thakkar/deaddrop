@@ -20,9 +20,9 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { utf8ToBytes } from "@noble/hashes/utils.js";
 import { compareBytes, decodeCbor, encodeCbor, type CborValue } from "./cbor.ts";
 import { KEY_LENGTH, NONCE_LENGTH, validateKeyring, type Keyring } from "./crypto.ts";
-import { ByobError } from "./errors.ts";
+import { DeaddropError } from "./errors.ts";
 import type { BlobStore, Random } from "./ports.ts";
-import { FORMAT_VERSION } from "./segment.ts";
+import { BASE_FORMAT_VERSION, FORMAT_VERSION } from "./segment.ts";
 
 /** Argon2id cost: memory in KiB, iterations, parallelism. */
 export interface KdfParams {
@@ -43,10 +43,22 @@ const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 export interface DatasetInfo {
   readonly encrypted: boolean;
+  /** Set once the dataset forgets deletions: see `enableForgetting`. */
+  readonly forgetting?: Forgetting;
+}
+
+/** How a dataset forgets deletions, the same for every device. Times in ms. */
+export interface Forgetting {
+  /** A device that has not completed a sync for this long starts again from storage. */
+  readonly expireAfterMs: number;
+  /** The longest that storage takes to show a file to every device, plus how far apart their clocks may be. */
+  readonly delayMs: number;
+  /** When it was turned on. */
+  readonly since: number;
 }
 
 export function datasetRoot(dataset: string): string {
-  return `byob/v1/${dataset}`;
+  return `deaddrop/v1/${dataset}`;
 }
 
 export function datasetMarkerKey(dataset: string): string {
@@ -54,7 +66,11 @@ export function datasetMarkerKey(dataset: string): string {
 }
 
 export function datasetMarkerBytes(dataset: string, info: DatasetInfo): Uint8Array {
-  return encodeCbor({ dataset, encrypted: info.encrypted, format: BigInt(FORMAT_VERSION) });
+  const { encrypted, forgetting } = info;
+  // Apps that only know format 1 refuse to write to a dataset that forgets.
+  if (!forgetting) return encodeCbor({ dataset, encrypted, format: BigInt(BASE_FORMAT_VERSION) });
+  const times = { delay: BigInt(forgetting.delayMs), expire: BigInt(forgetting.expireAfterMs), since: BigInt(forgetting.since) };
+  return encodeCbor({ dataset, encrypted, forget: times, format: BigInt(FORMAT_VERSION) });
 }
 
 /**
@@ -64,12 +80,19 @@ export function datasetMarkerBytes(dataset: string, info: DatasetInfo): Uint8Arr
 export function parseDatasetMarker(bytes: Uint8Array, dataset: string): DatasetInfo {
   const value = decodeLimited(bytes, "dataset.cbor");
   if (!isRecord(value) || value["dataset"] !== dataset || typeof value["format"] !== "bigint") {
-    throw new ByobError("BYOB_FORMAT", "dataset.cbor is malformed");
+    throw new DeaddropError("DEADDROP_FORMAT", "dataset.cbor is malformed");
   }
-  if (value["format"] > BigInt(FORMAT_VERSION)) throw new ByobError("BYOB_FORMAT_TOO_NEW", "Dataset format is newer than this build");
+  if (value["format"] > BigInt(FORMAT_VERSION)) throw new DeaddropError("DEADDROP_FORMAT_TOO_NEW", "Dataset format is newer than this build");
   const encrypted = value["encrypted"] ?? false;
-  if (typeof encrypted !== "boolean") throw new ByobError("BYOB_FORMAT", "dataset.cbor is malformed");
-  return { encrypted };
+  if (typeof encrypted !== "boolean") throw new DeaddropError("DEADDROP_FORMAT", "dataset.cbor is malformed");
+  const forgetting = value["forget"];
+  if (forgetting === undefined) return { encrypted };
+  const time = (name: string) => {
+    const field = isRecord(forgetting) ? forgetting[name] : undefined;
+    if (typeof field !== "bigint" || field < 1n || field > BigInt(Number.MAX_SAFE_INTEGER)) throw new DeaddropError("DEADDROP_FORMAT", "dataset.cbor is malformed");
+    return Number(field);
+  };
+  return { encrypted, forgetting: { expireAfterMs: time("expire"), delayMs: time("delay"), since: time("since") } };
 }
 
 /** What storage says about a dataset, or `undefined` if it does not exist (or is not visible yet). */
@@ -102,7 +125,11 @@ export interface CreatedDataset {
  */
 export async function createDataset(options: CreateDatasetOptions): Promise<CreatedDataset> {
   const { store, dataset, random } = options;
-  if (await store.get(datasetMarkerKey(dataset))) throw new ByobError("BYOB_DATASET_EXISTS", `Dataset ${dataset} already exists`);
+  if (await store.get(datasetMarkerKey(dataset))) throw new DeaddropError("DEADDROP_DATASET_EXISTS", `Dataset ${dataset} already exists`);
+  // Not for key files alone: creating a dataset may have stopped after writing one.
+  if ((await store.list(`${datasetRoot(dataset)}/sites/`)).length > 0) {
+    throw new DeaddropError("DEADDROP_DATASET_EXISTS", `Dataset ${dataset} has files but no dataset.cbor yet: a copy or a sync has not finished`);
+  }
   if (options.passphrase === undefined) {
     await store.put(datasetMarkerKey(dataset), datasetMarkerBytes(dataset, { encrypted: false }));
     return {};
@@ -155,7 +182,7 @@ export async function changePassphrase(options: Omit<RotateKeyOptions, "passphra
     const key = Object.hasOwn(options.keyring.keys, file.keyId) ? options.keyring.keys[file.keyId] : undefined;
     if (!key) continue;
     if (!equal(file.check, keyCheck(key, options.dataset, file.keyId))) {
-      throw new ByobError("BYOB_KEY_MISMATCH", `Key ${file.keyId} in the keyring does not match storage`);
+      throw new DeaddropError("DEADDROP_KEY_MISMATCH", `Key ${file.keyId} in the keyring does not match storage`);
     }
     const passphraseWrap = await wrapWithPassphrase(options, file.keyId, key, options.newPassphrase);
     const recoveryWraps = file.wraps.filter((wrap) => wrap["kind"] === "recovery");
@@ -199,14 +226,14 @@ export function formatRecoveryCode(bytes: Uint8Array): string {
 /** Parse a recovery code typed by a person: case, dashes and spaces do not matter, and I/L read as 1, O as 0. */
 export function parseRecoveryCode(code: string): Uint8Array {
   const clean = code.toUpperCase().replace(/[\s-]/g, "").replace(/[IL]/g, "1").replace(/O/g, "0");
-  if (clean.length !== 32) throw new ByobError("BYOB_UNLOCK", "A recovery code has 32 characters");
+  if (clean.length !== 32) throw new DeaddropError("DEADDROP_UNLOCK", "A recovery code has 32 characters");
   const out = new Uint8Array(RECOVERY_BYTES);
   let bits = 0;
   let buffer = 0;
   let index = 0;
   for (const char of clean) {
     const value = CROCKFORD.indexOf(char);
-    if (value < 0) throw new ByobError("BYOB_UNLOCK", "The recovery code has an invalid character");
+    if (value < 0) throw new DeaddropError("DEADDROP_UNLOCK", "The recovery code has an invalid character");
     buffer = (buffer << 5) | value;
     bits += 5;
     if (bits >= 8) {
@@ -220,7 +247,7 @@ export function parseRecoveryCode(code: string): Uint8Array {
 
 // ---------------------------------------------------------------------------
 
-interface KeyFile {
+export interface KeyFile {
   readonly keyId: string;
   readonly created: number;
   readonly check: Uint8Array;
@@ -247,7 +274,7 @@ async function readKeyFiles(store: BlobStore, dataset: string): Promise<KeyFile[
     try {
       files.push(parseKeyFile(bytes, keyId));
     } catch (error) {
-      if (!(error instanceof ByobError)) throw error;
+      if (!(error instanceof DeaddropError)) throw error;
     }
   }
   return files;
@@ -267,14 +294,14 @@ function encodeKeyFile(keyId: string, created: number, check: Uint8Array, wraps:
   return encodeCbor({ check, created: BigInt(created), keyId, wraps });
 }
 
-function parseKeyFile(bytes: Uint8Array, keyId: string): KeyFile {
+export function parseKeyFile(bytes: Uint8Array, keyId: string): KeyFile {
   const value = decodeLimited(bytes, "key file");
-  if (!isRecord(value)) throw new ByobError("BYOB_FORMAT", "Key file is malformed");
+  if (!isRecord(value)) throw new DeaddropError("DEADDROP_FORMAT", "Key file is malformed");
   const { check, created, wraps } = value;
   if (value["keyId"] !== keyId || !(check instanceof Uint8Array) || check.length !== CHECK_LENGTH ||
       typeof created !== "bigint" || created < 1n || created > 1_000_000n || !Array.isArray(wraps) ||
       !(wraps as readonly CborValue[]).every(isRecord)) {
-    throw new ByobError("BYOB_FORMAT", "Key file is malformed");
+    throw new DeaddropError("DEADDROP_FORMAT", "Key file is malformed");
   }
   return { keyId, created: Number(created), check, wraps: wraps as KeyFile["wraps"] };
 }
@@ -325,7 +352,7 @@ async function unlock(store: BlobStore, dataset: string, secret: { readonly kind
     }
   }
   if (!newest) {
-    throw new ByobError("BYOB_UNLOCK", secret.kind === "passphrase" ? "The passphrase does not unlock any key" : "The recovery code does not unlock any key");
+    throw new DeaddropError("DEADDROP_UNLOCK", secret.kind === "passphrase" ? "The passphrase does not unlock any key" : "The recovery code does not unlock any key");
   }
   return { current: newest.keyId, keys };
 }
@@ -343,20 +370,20 @@ function passphraseKek(passphrase: string, salt: Uint8Array, kdf: KdfParams): Pr
 }
 
 function recoveryKek(codeBytes: Uint8Array, salt: Uint8Array): Uint8Array {
-  return hkdf(sha256, codeBytes, salt, utf8ToBytes("byob/recovery/v1"), KEY_LENGTH);
+  return hkdf(sha256, codeBytes, salt, utf8ToBytes("deaddrop/recovery/v1"), KEY_LENGTH);
 }
 
 function wrapAad(dataset: string, keyId: string, kind: string): Uint8Array {
-  return encodeCbor({ dataset, keyId, kind, purpose: "byob/key-wrap/v1" });
+  return encodeCbor({ dataset, keyId, kind, purpose: "deaddrop/key-wrap/v1" });
 }
 
 export function keyCheck(key: Uint8Array, dataset: string, keyId: string): Uint8Array {
-  const checkKey = hkdf(sha256, key, undefined, utf8ToBytes("byob/key-check/v1"), KEY_LENGTH);
+  const checkKey = hkdf(sha256, key, undefined, utf8ToBytes("deaddrop/key-check/v1"), KEY_LENGTH);
   return hmac(sha256, checkKey, encodeCbor({ dataset, keyId })).subarray(0, CHECK_LENGTH);
 }
 
 function decodeLimited(bytes: Uint8Array, what: string): CborValue {
-  if (bytes.length > MAX_FILE_BYTES) throw new ByobError("BYOB_FORMAT", `${what} is too large`);
+  if (bytes.length > MAX_FILE_BYTES) throw new DeaddropError("DEADDROP_FORMAT", `${what} is too large`);
   return decodeCbor(bytes);
 }
 

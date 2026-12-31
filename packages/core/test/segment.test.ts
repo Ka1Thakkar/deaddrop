@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import vector from "../../../testdata/segment-v1-basic.json" with { type: "json" };
-import { ByobError, decodeSegment, encodeSegment, parseSegmentName, toHex, type Cell } from "@byob-sync/core";
+import { DeaddropError, decodeSegment, encodeCbor, encodeSegment, parseSegmentName, toHex, type Cell, type CborValue } from "@deaddrop-sync/core";
 
 const site = "0123456789abcdef0123456789abcdef";
 const sqlValue = fc.oneof(
@@ -48,10 +48,36 @@ describe("segment format", () => {
     expect(vector.name).toBe(`000000000001-${toHex(digest.subarray(0, 8))}.seg`);
   });
 
+  it("rejects a body with a key format v1 does not define", async () => {
+    const body: Record<string, CborValue> = { cells: [], dataset: "ds", hint: "x", seq: 1n, site };
+    const encoded = encodeCbor(body);
+    const head = new Uint8Array(11);
+    head.set([0x44, 0x44, 0x52, 0x50, 0, 1, 1]);
+    new DataView(head.buffer).setUint32(7, encoded.length);
+    const framed = new Uint8Array([...head, ...encoded]);
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", framed));
+    const bytes = new Uint8Array([...framed, ...digest]);
+    const name = `000000000001-${toHex(digest.subarray(0, 8))}.seg`;
+    expect(() => decodeSegment(bytes, { dataset: "ds", site, name })).toThrow(DeaddropError);
+  });
+
+  it("rejects integers SQLite cannot hold, wherever a cell has one", () => {
+    const good: Cell = { table: "t", pk: "p", column: "a", hlc: 5n, site, value: 1n };
+    const decode = (change: Partial<Cell>) => {
+      const encoded = encodeSegment({ dataset: "ds", site, seq: 1, cells: [{ ...good, ...change }] });
+      return decodeSegment(encoded.bytes, { dataset: "ds", site, name: encoded.name });
+    };
+    const [min, max] = [-(2n ** 63n), 2n ** 63n - 1n];
+    for (const edge of [{ hlc: max }, { pk: min }, { pk: max }, { value: min }, { value: max }]) expect(() => decode(edge)).not.toThrow();
+    for (const beyond of [{ hlc: max + 1n }, { pk: min - 1n }, { pk: max + 1n }, { value: min - 1n }, { value: max + 1n }]) {
+      expect(() => decode(beyond)).toThrow(expect.objectContaining({ code: "DEADDROP_FORMAT" }) as Error);
+    }
+  });
+
   it("rejects every truncation, as a partially synced file would be", () => {
     const encoded = encodeSegment({ dataset: "ds", site, seq: 3, cells: [{ table: "t", pk: "p", column: "a", hlc: 5n, site, value: "v" }] });
     for (let length = 0; length < encoded.bytes.length; length += 1) {
-      expect(() => decodeSegment(encoded.bytes.slice(0, length), { dataset: "ds", site, name: encoded.name })).toThrow(ByobError);
+      expect(() => decodeSegment(encoded.bytes.slice(0, length), { dataset: "ds", site, name: encoded.name })).toThrow(DeaddropError);
     }
   });
 
@@ -60,7 +86,7 @@ describe("segment format", () => {
     fc.assert(fc.property(fc.nat({ max: encoded.bytes.length - 1 }), fc.integer({ min: 1, max: 255 }), (index, flip) => {
       const bytes = encoded.bytes.slice();
       bytes[index]! ^= flip;
-      expect(() => decodeSegment(bytes, { dataset: "ds", site, name: encoded.name })).toThrow(ByobError);
+      expect(() => decodeSegment(bytes, { dataset: "ds", site, name: encoded.name })).toThrow(DeaddropError);
     }));
   });
 
@@ -73,17 +99,20 @@ describe("segment format", () => {
     expect(() => decodeSegment(encoded.bytes, { dataset: "ds", site, name: renamed })).toThrow(/location/);
   });
 
-  it("refuses a newer format with its own code", () => {
+  it("refuses a newer format with its own code, unless the file is damaged", async () => {
     const encoded = encodeSegment({ dataset: "ds", site, seq: 1, cells: [] });
     const bytes = encoded.bytes.slice();
-    bytes[5] = 2;
-    expect(() => decodeSegment(bytes, { dataset: "ds", site, name: encoded.name })).toThrow(
-      expect.objectContaining({ code: "BYOB_FORMAT_TOO_NEW" }),
+    bytes[5] = 3;
+    expect(() => decodeSegment(bytes, { dataset: "ds", site, name: encoded.name })).toThrow(expect.objectContaining({ code: "DEADDROP_FORMAT" }));
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.subarray(0, -32)));
+    bytes.set(hash, bytes.length - 32);
+    expect(() => decodeSegment(bytes, { dataset: "ds", site, name: `000000000001-${toHex(hash.subarray(0, 8))}.seg` })).toThrow(
+      expect.objectContaining({ code: "DEADDROP_FORMAT_TOO_NEW" }),
     );
   });
 
   it("ignores names that are not segments", () => {
-    for (const name of ["000000000001-2ed1ae3b8d35a07f (conflicted copy).seg", ".DS_Store", "1-ab.seg", ".byob-tmp-1"]) {
+    for (const name of ["000000000001-2ed1ae3b8d35a07f (conflicted copy).seg", ".DS_Store", "1-ab.seg", ".deaddrop-tmp-1"]) {
       expect(parseSegmentName(name)).toBeUndefined();
     }
   });
@@ -93,7 +122,7 @@ describe("segment format", () => {
       try {
         decodeSegment(bytes, { dataset: "ds", site, name: "000000000001-0000000000000000.seg" });
       } catch (error) {
-        expect(error).toBeInstanceOf(ByobError);
+        expect(error).toBeInstanceOf(DeaddropError);
       }
     }), { numRuns: 5_000 });
   });
@@ -103,12 +132,31 @@ describe("checkpoint files", () => {
   it("round-trip, and are not accepted under a segment name or the reverse", () => {
     const cells: Cell[] = [{ table: "t", pk: "p", column: "a", hlc: 5n, site, value: "v" }];
     const covers = ["000000000003-0123456789abcdef.seg"];
-    const checkpoint = encodeSegment({ dataset: "ds", site, seq: 9, cells, covers }, undefined, true);
+    const checkpoint = encodeSegment({ dataset: "ds", site, seq: 9, cells, covers }, undefined, "ckpt");
     expect(checkpoint.name).toMatch(/^000000000009-[0-9a-f]{16}\.ckpt$/);
-    expect(parseSegmentName(checkpoint.name)).toMatchObject({ seq: 9, checkpoint: true });
+    expect(parseSegmentName(checkpoint.name)).toMatchObject({ seq: 9, kind: "ckpt" });
     expect(decodeSegment(checkpoint.bytes, { dataset: "ds", site, name: checkpoint.name })).toMatchObject({ cells, covers });
     expect(() => decodeSegment(checkpoint.bytes, { dataset: "ds", site, name: checkpoint.name.replace(".ckpt", ".seg") })).toThrow(/kind/);
     const segment = encodeSegment({ dataset: "ds", site, seq: 9, cells });
     expect(() => decodeSegment(segment.bytes, { dataset: "ds", site, name: segment.name.replace(".seg", ".ckpt") })).toThrow(/kind/);
+  });
+});
+
+describe("snapshot files", () => {
+  const cells: Cell[] = [{ table: "t", pk: "p", column: "a", hlc: 5n, site, value: "v" }];
+  const frontier = [`${site}/seg/000000000003-0123456789abcdef.seg`, `${"f".repeat(32)}/ckpt/000000000007-0123456789abcdef.ckpt`];
+
+  it("round-trip with their frontier, and only under a .snap name", () => {
+    const snapshot = encodeSegment({ dataset: "ds", site, seq: 4, cells, frontier }, undefined, "snap");
+    expect(snapshot.name).toMatch(/^000000000004-[0-9a-f]{16}\.snap$/);
+    expect(parseSegmentName(snapshot.name)).toMatchObject({ seq: 4, kind: "snap" });
+    expect(decodeSegment(snapshot.bytes, { dataset: "ds", site, name: snapshot.name })).toMatchObject({ cells, frontier });
+    expect(() => decodeSegment(snapshot.bytes, { dataset: "ds", site, name: snapshot.name.replace(".snap", ".ckpt") })).toThrow(/kind/);
+  });
+
+  it("refuse a frontier entry that is not a site's segment or checkpoint", () => {
+    for (const bad of ["../x", `${site}/snap/000000000001-0123456789abcdef.snap`, `${site}/seg/1-ab.seg`, "nothex/seg/000000000001-0123456789abcdef.seg"]) {
+      expect(() => encodeSegment({ dataset: "ds", site, seq: 1, cells, frontier: [bad] }, undefined, "snap")).toThrow(/frontier is malformed/);
+    }
   });
 });

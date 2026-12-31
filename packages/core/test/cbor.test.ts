@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { ByobError, decodeCbor, encodeCbor, toHex, type CborValue } from "@byob-sync/core";
+import { DeaddropError, decodeCbor, encodeCbor, toHex, type CborValue } from "@deaddrop-sync/core";
 
 const hex = (value: string) => Uint8Array.from(value.match(/../g)!.map((byte) => parseInt(byte, 16)));
 
@@ -69,7 +69,7 @@ describe("deterministic CBOR", () => {
     ["truncated input", "1a0000"],
     ["tag", "c000"],
   ])("rejects %s", (_, bytes) => {
-    expect(() => decodeCbor(hex(bytes))).toThrow(ByobError);
+    expect(() => decodeCbor(hex(bytes))).toThrow(DeaddropError);
   });
 
   it("rejects arbitrary bytes only with a coded error", () => {
@@ -77,7 +77,7 @@ describe("deterministic CBOR", () => {
       try {
         decodeCbor(bytes);
       } catch (error) {
-        expect(error).toBeInstanceOf(ByobError);
+        expect(error).toBeInstanceOf(DeaddropError);
       }
     }), { numRuns: 5_000 });
   });

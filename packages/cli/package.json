@@ -1,0 +1,26 @@
+{
+  "name": "@deaddrop-sync/cli",
+  "version": "0.1.0",
+  "description": "Command line tool that moves a deaddrop dataset to other storage.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "deaddrop": "./src/main.ts"
+  },
+  "exports": {
+    ".": "./src/cli.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@deaddrop-sync/core": "0.1.0",
+    "@deaddrop-sync/store-convex": "0.1.0",
+    "@deaddrop-sync/store-folder": "0.1.0",
+    "@deaddrop-sync/store-postgres": "0.1.0",
+    "@deaddrop-sync/store-s3": "0.1.0",
+    "@deaddrop-sync/store-webdav": "0.1.0",
+    "convex": "^1.51.2"
+  }
+}

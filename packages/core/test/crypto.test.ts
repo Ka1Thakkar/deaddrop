@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import { sha256 } from "@noble/hashes/sha2.js";
 import {
-  ByobError, decodeCbor, decodeSegment, encodeCbor, encodeSegment, padmeLength, segmentName, toHex, validateKeyring,
+  DeaddropError, decodeCbor, decodeSegment, encodeCbor, encodeSegment, padmeLength, segmentName, toHex, validateKeyring,
   type Cell, type Keyring, type Random, type Segment,
-} from "@byob-sync/core";
+} from "@deaddrop-sync/core";
 import vector from "../../../testdata/segment-v1-sealed.json" with { type: "json" };
 
 const site = "0123456789abcdef0123456789abcdef";
@@ -18,7 +18,7 @@ const segment = (seq = 3, cells: Cell[] = [{ table: "t", pk: "p", column: "a", h
   ({ dataset: "ds", site, seq, cells });
 const at = (name: string, where: Partial<{ dataset: string; site: string }> = {}) => ({ dataset: "ds", site, name, ...where });
 const code = (fn: () => unknown) => {
-  try { fn(); } catch (error) { return error instanceof ByobError ? error.code : `not coded: ${String(error)}`; }
+  try { fn(); } catch (error) { return error instanceof DeaddropError ? error.code : `not coded: ${String(error)}`; }
   return "no error";
 };
 
@@ -64,15 +64,15 @@ describe("sealed segments", () => {
 
   it("refuses plaintext when a key is set, and sealed data without one", () => {
     const plain = encodeSegment(segment());
-    expect(code(() => decodeSegment(plain.bytes, at(plain.name), keyring))).toBe("BYOB_PLAINTEXT");
+    expect(code(() => decodeSegment(plain.bytes, at(plain.name), keyring))).toBe("DEADDROP_PLAINTEXT");
     const sealed = encodeSegment(segment(), { keyring, random: counter() });
-    expect(code(() => decodeSegment(sealed.bytes, at(sealed.name)))).toBe("BYOB_KEY_REQUIRED");
+    expect(code(() => decodeSegment(sealed.bytes, at(sealed.name)))).toBe("DEADDROP_KEY_REQUIRED");
   });
 
   it("reports an unknown key id and a wrong key distinctly", () => {
     const sealed = encodeSegment(segment(), { keyring, random: counter() });
-    expect(code(() => decodeSegment(sealed.bytes, at(sealed.name), { current: "k1", keys: { k1: key(1) } }))).toBe("BYOB_KEY_UNKNOWN");
-    expect(code(() => decodeSegment(sealed.bytes, at(sealed.name), { current: "k2", keys: { k2: key(9) } }))).toBe("BYOB_DECRYPT");
+    expect(code(() => decodeSegment(sealed.bytes, at(sealed.name), { current: "k1", keys: { k1: key(1) } }))).toBe("DEADDROP_KEY_UNKNOWN");
+    expect(code(() => decodeSegment(sealed.bytes, at(sealed.name), { current: "k2", keys: { k2: key(9) } }))).toBe("DEADDROP_DECRYPT");
   });
 
   it("refuses ciphertext that storage modified and re-framed", () => {
@@ -82,25 +82,25 @@ describe("sealed segments", () => {
       const ct = envelope.ct.slice();
       ct[index]! ^= flip;
       const forged = reframe(sealed.bytes, encodeCbor({ ...envelope, ct }), 3);
-      expect(code(() => decodeSegment(forged.bytes, at(forged.name), keyring))).toBe("BYOB_DECRYPT");
+      expect(code(() => decodeSegment(forged.bytes, at(forged.name), keyring))).toBe("DEADDROP_DECRYPT");
     }));
   });
 
   it("refuses a sealed segment moved to another seq, site or dataset, or relabelled to another key", () => {
     const sealed = encodeSegment(segment(), { keyring, random: counter() });
     const moved = sealed.name.replace(/^\d{12}/, "000000000004");
-    expect(code(() => decodeSegment(sealed.bytes, at(moved), keyring))).toBe("BYOB_DECRYPT");
-    expect(code(() => decodeSegment(sealed.bytes, at(sealed.name, { site: "f".repeat(32) }), keyring))).toBe("BYOB_DECRYPT");
-    expect(code(() => decodeSegment(sealed.bytes, at(sealed.name, { dataset: "other" }), keyring))).toBe("BYOB_DECRYPT");
+    expect(code(() => decodeSegment(sealed.bytes, at(moved), keyring))).toBe("DEADDROP_DECRYPT");
+    expect(code(() => decodeSegment(sealed.bytes, at(sealed.name, { site: "f".repeat(32) }), keyring))).toBe("DEADDROP_DECRYPT");
+    expect(code(() => decodeSegment(sealed.bytes, at(sealed.name, { dataset: "other" }), keyring))).toBe("DEADDROP_DECRYPT");
     const envelope = decodeCbor(bodyOf(sealed.bytes)) as { ct: Uint8Array; keyId: string; nonce: Uint8Array };
     const relabelled = reframe(sealed.bytes, encodeCbor({ ...envelope, keyId: "k1" }), 3);
-    expect(code(() => decodeSegment(relabelled.bytes, at(relabelled.name), keyring))).toBe("BYOB_DECRYPT");
+    expect(code(() => decodeSegment(relabelled.bytes, at(relabelled.name), keyring))).toBe("DEADDROP_DECRYPT");
   });
 
   it("still reads a truncated sealed file as not yet arrived", () => {
     const sealed = encodeSegment(segment(), { keyring, random: counter() });
     for (let length = 0; length < sealed.bytes.length; length += 1) {
-      expect(code(() => decodeSegment(sealed.bytes.slice(0, length), at(sealed.name), keyring))).toBe("BYOB_FORMAT");
+      expect(code(() => decodeSegment(sealed.bytes.slice(0, length), at(sealed.name), keyring))).toBe("DEADDROP_FORMAT");
     }
   });
 
@@ -108,7 +108,7 @@ describe("sealed segments", () => {
     const sealed = encodeSegment(segment(), { keyring, random: counter() });
     fc.assert(fc.property(fc.dictionary(fc.constantFrom("ct", "keyId", "nonce", "x"), fc.oneof(fc.string(), fc.uint8Array({ maxLength: 40 }), fc.constantFrom("k1", "k2"))), (envelope) => {
       const forged = reframe(sealed.bytes, encodeCbor(envelope), 3);
-      expect(code(() => decodeSegment(forged.bytes, at(forged.name), keyring))).toMatch(/^BYOB_(FORMAT|KEY_UNKNOWN|DECRYPT)$/);
+      expect(code(() => decodeSegment(forged.bytes, at(forged.name), keyring))).toMatch(/^DEADDROP_(FORMAT|KEY_UNKNOWN|DECRYPT)$/);
     }), { numRuns: 2_000 });
   });
 });
@@ -126,9 +126,9 @@ describe("PADMÉ padding", () => {
 
 describe("keyring validation", () => {
   it("rejects short keys, bad ids and a missing current key", () => {
-    expect(code(() => validateKeyring({ current: "k1", keys: { k1: new Uint8Array(16) } }))).toBe("BYOB_KEY");
-    expect(code(() => validateKeyring({ current: "bad id", keys: { "bad id": key(1) } }))).toBe("BYOB_KEY");
-    expect(code(() => validateKeyring({ current: "k3", keys: { k1: key(1) } }))).toBe("BYOB_KEY");
+    expect(code(() => validateKeyring({ current: "k1", keys: { k1: new Uint8Array(16) } }))).toBe("DEADDROP_KEY");
+    expect(code(() => validateKeyring({ current: "bad id", keys: { "bad id": key(1) } }))).toBe("DEADDROP_KEY");
+    expect(code(() => validateKeyring({ current: "k3", keys: { k1: key(1) } }))).toBe("DEADDROP_KEY");
     expect(code(() => validateKeyring(keyring))).toBe("no error");
   });
 });

@@ -1,9 +1,9 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { lww, openSync, type BlobStore, type SyncOptions } from "@byob-sync/core";
-import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
-import { Prng } from "@byob-sync/sim";
-import { restoreDatabase, snapshotDatabase } from "@byob-sync/sim";
+import { lww, openSync, type BlobStore, type SyncOptions } from "@deaddrop-sync/core";
+import { nodeSqliteDriver } from "@deaddrop-sync/driver-node-sqlite";
+import { Prng } from "@deaddrop-sync/sim";
+import { restoreDatabase, snapshotDatabase } from "@deaddrop-sync/sim";
 
 const schema = { notes: { pk: "id", columns: { body: lww() } } };
 
@@ -71,6 +71,33 @@ describe("checkpoints and compaction", () => {
     expect(kinds(store)).toEqual({ seg: 0, ckpt: 1 });
   });
 
+  it("keeps a segment whose put failed after landing until all its cells were written again", async () => {
+    const store = memoryStore();
+    let fail = false;
+    const flaky: BlobStore = {
+      ...store,
+      async put(key, bytes) {
+        await store.put(key, bytes);
+        if (fail && key.endsWith(".seg")) throw new Error("connection reset");
+      },
+    };
+    const a = await device(flaky, { maxCellsPerSegment: 4, checkpointEvery: 1, compactAfterMs: 0, clock: { now: () => 5 } });
+    a.database.exec("INSERT INTO notes VALUES ('x', '1'), ('y', '2')");
+    fail = true;
+    await expect(a.engine.flush()).rejects.toThrow("connection reset");
+    fail = false;
+    // This row sorts first, so the next segment has no room for 'y'.
+    a.database.exec("INSERT INTO notes VALUES ('a', '3')");
+    await a.engine.flush();
+    const reader = await device(store);
+    await reader.engine.pull();
+    expect(reader.bodies()).toEqual(["a=3", "x=1", "y=2"]);
+    await a.engine.flush();
+    a.database.exec("UPDATE notes SET body = '4' WHERE id = 'a'");
+    await a.engine.flush();
+    expect(kinds(store).seg).toBe(0);
+  });
+
   it("never deletes without a clock", async () => {
     const store = memoryStore();
     const a = await device(store, { checkpointEvery: 2, compactAfterMs: 0 });
@@ -131,5 +158,40 @@ describe("checkpoints and compaction", () => {
     const fresh = await device(store);
     await fresh.engine.pull();
     expect(fresh.bodies()).toEqual(expect.arrayContaining(["n1=v1", "twin=edit"]));
+  });
+
+  it("compaction also deletes segments whose put landed but reported failure, and repairs nothing for ones that never landed", async () => {
+    const store = memoryStore();
+    let now = 1_000;
+    let failure: "after" | "before" | undefined;
+    const failing: BlobStore = {
+      ...store,
+      put: async (key, bytes) => {
+        if (failure === "before") { failure = undefined; throw new Error("connection refused"); }
+        await store.put(key, bytes);
+        if (failure === "after") { failure = undefined; throw new Error("connection reset"); }
+      },
+    };
+    const a = await device(failing, { checkpointEvery: 3, compactAfterMs: 0, clock: { now: () => now } });
+    a.database.exec("INSERT INTO notes VALUES ('n0', 'v0')");
+    await a.engine.flush();
+    a.database.exec("INSERT INTO notes VALUES ('n1', 'v1')");
+    failure = "after";
+    await expect(a.engine.flush()).rejects.toThrow("connection reset");
+    const orphan = [...store.files.keys()].find((key) => key.includes("/seg/000000000002-"));
+    expect(orphan).toBeDefined();
+    a.database.exec("INSERT INTO notes VALUES ('n2', 'v2')");
+    failure = "before";
+    await expect(a.engine.flush()).rejects.toThrow("connection refused");
+    // Not due yet: two segments recorded since the start, and nothing was lost.
+    expect((await a.engine.flush()).checkpoint).toBeUndefined();
+    now += 1;
+    a.database.exec("INSERT INTO notes VALUES ('n3', 'v3')");
+    const due = await a.engine.flush();
+    expect(due.checkpoint).toBeDefined();
+    expect(store.files.has(orphan!)).toBe(false);
+    const fresh = await device(store);
+    await fresh.engine.pull();
+    expect(fresh.bodies()).toEqual(["n0=v0", "n1=v1", "n2=v2", "n3=v3"]);
   });
 });

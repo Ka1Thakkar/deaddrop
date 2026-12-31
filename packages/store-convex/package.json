@@ -1,0 +1,21 @@
+{
+  "name": "@deaddrop-sync/store-convex",
+  "version": "0.1.0",
+  "description": "Syncs deaddrop through a Convex deployment.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./server": "./src/server.ts",
+    "./convex.config": "./src/component/convex.config.ts"
+  },
+  "devDependencies": {
+    "convex": "^1.51.2",
+    "convex-test": "^0.0.76"
+  },
+  "peerDependencies": {
+    "@deaddrop-sync/core": "0.1.0",
+    "convex": "^1.51.2"
+  }
+}

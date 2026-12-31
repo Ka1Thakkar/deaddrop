@@ -11,9 +11,9 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { lww, openSync } from "@byob-sync/core";
-import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
-import { folderStore } from "@byob-sync/store-folder";
+import { lww, openSync } from "@deaddrop-sync/core";
+import { nodeSqliteDriver } from "@deaddrop-sync/driver-node-sqlite";
+import { folderStore } from "@deaddrop-sync/store-folder";
 
 export async function runTwoDbs(folder: string, log: (line: string) => void = console.log): Promise<boolean> {
   const schema = { notes: { pk: "id", columns: { title: lww(), body: lww(), pinned: lww() } } };
@@ -56,7 +56,7 @@ export async function runTwoDbs(folder: string, log: (line: string) => void = co
 }
 
 if (import.meta.main) {
-  const folder = process.argv[2] ?? mkdtempSync(join(tmpdir(), "byob-two-dbs-"));
+  const folder = process.argv[2] ?? mkdtempSync(join(tmpdir(), "deaddrop-two-dbs-"));
   console.log(`Syncing through ${folder}`);
   const equal = await runTwoDbs(folder);
   process.exitCode = equal ? 0 : 1;

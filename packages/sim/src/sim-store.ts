@@ -1,5 +1,5 @@
 /**
- * Simulated dumb storage with the faults byob-sync must survive:
+ * Simulated dumb storage with the faults deaddrop must survive:
  *
  * - each observer sees a new object only after its own random delay, in
  *   `list` and `get` alike (eventual consistency, slow folder sync);
@@ -8,13 +8,15 @@
  *   file would show it;
  * - stray files appear beside real ones ("conflicted copy", OS junk);
  * - any operation may fail transiently, and a `put` may land and then fail,
- *   which looks to the writer like a crash right after the write.
+ *   which looks to the writer like a crash right after the write;
+ * - storage may roll back, losing every object written after some moment,
+ *   as a provider restoring a backup would.
  *
  * Faults are only ever injected as `SimFault`, so any other error a test sees
  * is a real bug.
  */
 
-import type { BlobStore } from "@byob-sync/core";
+import type { BlobStore } from "@deaddrop-sync/core";
 import type { Prng } from "./prng.ts";
 
 export class SimFault extends Error {
@@ -64,6 +66,12 @@ interface StoredObject {
 
 export class SimStore {
   readonly #objects = new Map<string, StoredObject>();
+  /** Every file devices ever wrote, also those deleted since. */
+  readonly history = new Map<string, Uint8Array>();
+  /** Keys whose put landed but reported failure to the writer. */
+  readonly landedButFailed = new Set<string>();
+  /** The names of every segment that ever landed, by site and seq. A site that writes alone never uses a seq twice. */
+  readonly segmentNames = new Map<string, Set<string>>();
   readonly #rng: Prng;
   readonly #now: () => number;
   faults: FaultRates = DEFAULT_FAULTS;
@@ -92,7 +100,10 @@ export class SimStore {
     return {
       put: async (key, bytes) => {
         guard("put");
+        const [, slot] = /^(.*\/seg\/\d+)-[^/]*\.seg$/.exec(key) ?? [];
+        if (slot) this.segmentNames.set(slot, (this.segmentNames.get(slot) ?? new Set()).add(key));
         this.#write(key, bytes.slice(), observer);
+        this.history.set(key, bytes.slice());
         if (this.#rng.chance(this.faults.strayFileChance)) {
           // A stray file sits beside the real one and never replaces it.
           const stray = this.#rng.chance(0.5) && key.endsWith(".seg")
@@ -100,7 +111,10 @@ export class SimStore {
             : key.replace(/[^/]+$/, ".DS_Store");
           this.#write(stray, this.#rng.bytes(this.#rng.int(0, 64)), observer);
         }
-        if (this.#rng.chance(this.faults.crashAfterPutChance)) throw new SimFault("crashed after put");
+        if (this.#rng.chance(this.faults.crashAfterPutChance)) {
+          this.landedButFailed.add(key);
+          throw new SimFault("crashed after put");
+        }
       },
       get: async (key) => {
         guard("get");
@@ -130,6 +144,19 @@ export class SimStore {
         this.#objects.delete(key);
       },
     };
+  }
+
+  /** Whether the object at `key` was written at or after `since`. */
+  writtenSince(key: string, since: number): boolean {
+    const object = this.#objects.get(key);
+    return object !== undefined && object.writtenAt >= since;
+  }
+
+  /** Lose every object under `prefix` written at or after `since`; returns their keys. */
+  rollBack(prefix: string, since: number): string[] {
+    const lost = [...this.#objects].filter(([key, object]) => key.startsWith(prefix) && object.writtenAt >= since).map(([key]) => key);
+    for (const key of lost) this.#objects.delete(key);
+    return lost;
   }
 
   /** Storage itself writes an object (a hostile or buggy provider), subject to the usual visibility faults. */

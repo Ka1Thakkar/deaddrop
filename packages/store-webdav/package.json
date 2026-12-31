@@ -1,0 +1,14 @@
+{
+  "name": "@deaddrop-sync/store-webdav",
+  "version": "0.1.0",
+  "description": "Syncs deaddrop through a WebDAV server, such as Nextcloud.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "peerDependencies": {
+    "@deaddrop-sync/core": "0.1.0"
+  }
+}

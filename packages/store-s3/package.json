@@ -1,0 +1,14 @@
+{
+  "name": "@deaddrop-sync/store-s3",
+  "version": "0.1.0",
+  "description": "Syncs deaddrop through S3-compatible object storage.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "peerDependencies": {
+    "@deaddrop-sync/core": "0.1.0"
+  }
+}

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { hlcFromParts, hlcNext, hlcObserve, hlcPhysical } from "@byob-sync/core";
+import { hlcFromParts, hlcNext, hlcObserve, hlcPhysical } from "@deaddrop-sync/core";
 
 const physical = fc.integer({ min: 0, max: 2 ** 47 - 1 });
 const stamp = fc.tuple(physical, fc.integer({ min: 0, max: 0xffff })).map(([ms, counter]) => hlcFromParts(ms, counter));

@@ -1,5 +1,5 @@
 {
-  "name": "byob-sync-workspace",
+  "name": "deaddrop-workspace",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -12,17 +12,22 @@
   },
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc -p packages/core --noEmit && tsc -p . --noEmit",
+    "test:web": "vitest run --config examples/web/vitest.config.ts",
+    "typecheck": "tsc -p packages/core --noEmit && tsc -p . --noEmit && tsc -p examples/web --noEmit",
     "lint": "eslint .",
-    "check": "npm run typecheck && npm run lint && npm test"
+    "check": "npm run typecheck && npm run lint && npm test",
+    "build": "node scripts/pack.ts",
+    "test:packed": "node scripts/pack.ts && node scripts/try-packed.ts"
   },
   "devDependencies": {
     "@types/node": "^24.19.4",
     "eslint": "^9.39.5",
     "fast-check": "^4.11.0",
     "happy-dom": "^21.0.4",
+    "playwright-core": "^1.66.1",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.74.0",
-    "vitest": "^3.2.7"
+    "vitest": "^3.2.7",
+    "wa-sqlite": "github:rhashimoto/wa-sqlite#4631745762f5e24d226254158e5ceada2d5fbe1e"
   }
 }

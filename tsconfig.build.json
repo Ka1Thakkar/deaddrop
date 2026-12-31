@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "lib": ["ES2023"],
+    "noEmit": false,
+    "allowImportingTsExtensions": false,
+    "rewriteRelativeImportExtensions": true,
+    "declaration": true,
+    "rootDir": "packages",
+    "outDir": "dist/build"
+  },
+  "include": ["packages/*/src"],
+  "exclude": ["packages/sim", "packages/conformance"]
+}

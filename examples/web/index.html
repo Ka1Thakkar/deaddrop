@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Notes</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/src/style.css" />
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body>
+    <header>
+      <h1>Notes</h1>
+      <button id="add" disabled>New note</button>
+    </header>
+    <section id="sync" aria-label="Sync">
+      <p id="status" role="status">Opening…</p>
+      <div id="actions">
+        <button id="folder" hidden>Choose a folder</button>
+        <button id="reconnect" hidden>Reconnect</button>
+        <button id="sync-now" hidden>Sync now</button>
+      </div>
+    </section>
+    <section id="conflicts" aria-label="Kept versions" hidden></section>
+    <main id="notes"></main>
+  </body>
+</html>

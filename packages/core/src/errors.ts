@@ -1,35 +1,51 @@
-export type ByobErrorCode =
-  | "BYOB_SCHEMA"
-  | "BYOB_FORMAT"
-  | "BYOB_FORMAT_TOO_NEW"
-  | "BYOB_INVARIANT"
-  | "BYOB_DATASET"
+export type DeaddropErrorCode =
+  | "DEADDROP_SCHEMA"
+  | "DEADDROP_FORMAT"
+  | "DEADDROP_FORMAT_TOO_NEW"
+  | "DEADDROP_INVARIANT"
+  /** A custom column's resolver threw, or returned something other than one of its arguments. */
+  | "DEADDROP_RESOLVER"
+  | "DEADDROP_DATASET"
   /** A keyring is malformed. */
-  | "BYOB_KEY"
+  | "DEADDROP_KEY"
   /** A segment is encrypted and this device has no keyring. */
-  | "BYOB_KEY_REQUIRED"
+  | "DEADDROP_KEY_REQUIRED"
   /** A segment is sealed with a key id this device does not hold. */
-  | "BYOB_KEY_UNKNOWN"
+  | "DEADDROP_KEY_UNKNOWN"
   /** A segment fails authentication: wrong key, or tampered with. */
-  | "BYOB_DECRYPT"
+  | "DEADDROP_DECRYPT"
   /** A plaintext segment appeared in a dataset this device reads encrypted. */
-  | "BYOB_PLAINTEXT"
+  | "DEADDROP_PLAINTEXT"
   /** `createDataset` found the dataset already exists. */
-  | "BYOB_DATASET_EXISTS"
+  | "DEADDROP_DATASET_EXISTS"
   /** A passphrase or recovery code unlocks no key. */
-  | "BYOB_UNLOCK"
+  | "DEADDROP_UNLOCK"
   /** A keyring's key differs from the key storage knows under that id. */
-  | "BYOB_KEY_MISMATCH"
+  | "DEADDROP_KEY_MISMATCH"
+  /**
+   * This device must start from storage, as a new one or because it was away too
+   * long, but storage does not hold everything readable yet. Nothing was
+   * changed: sync again later.
+   */
+  | "DEADDROP_NOT_READY"
   /** The dataset is encrypted and this device has no keyring, or the reverse. */
-  | "BYOB_ENCRYPTION_MISMATCH";
+  | "DEADDROP_ENCRYPTION_MISMATCH"
+  /** Storage refused the credentials, or they lack permission. */
+  | "DEADDROP_AUTH"
+  /** Storage could not be reached, or failed in a way worth retrying (network, 5xx, throttling). */
+  | "DEADDROP_UNREACHABLE"
+  /** Storage answered with an error that retrying will not fix, such as a missing bucket. */
+  | "DEADDROP_STORAGE"
+  /** A connection URI is malformed, unsupported, or carries credentials. */
+  | "DEADDROP_TARGET";
 
 /** Failures carry a stable code; callers classify by code, never by message. */
-export class ByobError extends Error {
-  readonly code: ByobErrorCode;
+export class DeaddropError extends Error {
+  readonly code: DeaddropErrorCode;
 
-  constructor(code: ByobErrorCode, message: string) {
+  constructor(code: DeaddropErrorCode, message: string) {
     super(message);
-    this.name = "ByobError";
+    this.name = "DeaddropError";
     this.code = code;
   }
 }

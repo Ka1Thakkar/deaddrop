@@ -13,7 +13,7 @@
  * byte comes from untrusted storage.
  */
 
-import { ByobError } from "./errors.ts";
+import { DeaddropError } from "./errors.ts";
 
 export type CborValue =
   | null
@@ -31,10 +31,11 @@ const MAX_U64 = (1n << 64n) - 1n;
 // construction. These two pure encoding APIs exist on every target runtime.
 const encoding = globalThis as unknown as {
   TextEncoder: new () => { encode(input: string): Uint8Array };
-  TextDecoder: new (label: string, options: { fatal: boolean }) => { decode(input: Uint8Array): string };
+  TextDecoder: new (label: string, options: { fatal: boolean; ignoreBOM: boolean }) => { decode(input: Uint8Array): string };
 };
 const textEncoder = new encoding.TextEncoder();
-const textDecoder = new encoding.TextDecoder("utf-8", { fatal: true });
+// "Ignore" means keep: by default a leading U+FEFF is dropped, which would change the text.
+const textDecoder = new encoding.TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 class Writer {
   #buffer = new Uint8Array(256);
@@ -97,17 +98,17 @@ export function encodeCbor(value: CborValue): Uint8Array {
 }
 
 function write(writer: Writer, value: CborValue, depth: number): void {
-  if (depth > MAX_DEPTH) throw new ByobError("BYOB_FORMAT", "CBOR value is nested too deeply");
+  if (depth > MAX_DEPTH) throw new DeaddropError("DEADDROP_FORMAT", "CBOR value is nested too deeply");
   if (value === null) return writer.byte(0xf6);
   if (value === false) return writer.byte(0xf4);
   if (value === true) return writer.byte(0xf5);
   if (typeof value === "bigint") {
     if (value >= 0n) {
-      if (value > MAX_U64) throw new ByobError("BYOB_FORMAT", "Integer exceeds 64 bits");
+      if (value > MAX_U64) throw new DeaddropError("DEADDROP_FORMAT", "Integer exceeds 64 bits");
       return writer.head(0, value);
     }
     const argument = -1n - value;
-    if (argument > MAX_U64) throw new ByobError("BYOB_FORMAT", "Integer exceeds 64 bits");
+    if (argument > MAX_U64) throw new DeaddropError("DEADDROP_FORMAT", "Integer exceeds 64 bits");
     return writer.head(1, argument);
   }
   if (typeof value === "number") {
@@ -156,8 +157,8 @@ export function decodeCbor(bytes: Uint8Array): CborValue {
   return value;
 }
 
-function malformed(reason: string): ByobError {
-  return new ByobError("BYOB_FORMAT", `Malformed CBOR: ${reason}`);
+function malformed(reason: string): DeaddropError {
+  return new DeaddropError("DEADDROP_FORMAT", `Malformed CBOR: ${reason}`);
 }
 
 class Reader {
