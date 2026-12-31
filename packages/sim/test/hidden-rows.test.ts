@@ -1,7 +1,7 @@
 /** Rows a device holds but does not show yet, and rows whose new parent has not arrived. */
 
 import { describe, expect, it } from "vitest";
-import { counter, custom, lww, type Schema } from "@byob-sync/core";
+import { counter, custom, lww, type Schema } from "@deaddrop/core";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const conflicts = async (device: Awaited<ReturnType<typeof openDevice>>) => (await device.engine.conflicts()).map((conflict) => conflict.value);

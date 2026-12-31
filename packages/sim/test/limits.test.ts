@@ -1,8 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { lww, openSync, type BlobStore, type SyncOptions } from "@byob-sync/core";
-import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
-import { Prng } from "@byob-sync/sim";
+import { lww, openSync, type BlobStore, type SyncOptions } from "@deaddrop/core";
+import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
+import { Prng } from "@deaddrop/sim";
 
 const schema = { notes: { pk: "id", columns: { body: lww() } } };
 const LIMIT = 4_096;
@@ -24,7 +24,7 @@ async function device(store: BlobStore, options: Partial<SyncOptions> = {}) {
   database.exec("CREATE TABLE notes (id TEXT PRIMARY KEY, body)");
   const engine = await openSync({ db: nodeSqliteDriver(database), store, schema, dataset: "lim", random: new Prng(seed++), maxSegmentBytes: LIMIT, ...options });
   const ids = () => database.prepare("SELECT id FROM notes ORDER BY id").all().map((row) => row["id"]);
-  const dirty = () => Number(database.prepare("SELECT count(*) AS n FROM byob_dirty").get()!["n"]);
+  const dirty = () => Number(database.prepare("SELECT count(*) AS n FROM deaddrop_dirty").get()!["n"]);
   return { database, engine, ids, dirty };
 }
 

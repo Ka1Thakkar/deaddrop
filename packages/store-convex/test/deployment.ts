@@ -2,7 +2,7 @@ import { convexTest } from "convex-test";
 import { componentsGeneric, defineSchema, makeFunctionReference, queryGeneric, type FunctionReference } from "convex/server";
 import { ConvexError, convexToJson, jsonToConvex, type JSONValue } from "convex/values";
 import type { ConvexClient } from "convex/browser";
-import { byobFunctions, type ByobComponent } from "@byob-sync/store-convex/server";
+import { deaddropFunctions, type DeaddropComponent } from "@deaddrop/store-convex/server";
 import schema from "../src/component/schema.ts";
 
 const inspect = {
@@ -25,15 +25,15 @@ type Subscription = { last: string | undefined; run: () => Promise<unknown>; cal
  * every mutation.
  */
 export function startDeployment() {
-  const components = componentsGeneric() as unknown as { byob: ByobComponent };
+  const components = componentsGeneric() as unknown as { deaddrop: DeaddropComponent };
   // convex-test finds the root of the functions folder by its _generated directory.
   const generated = async () => ({});
   const backend = convexTest({
     schema: defineSchema({}),
-    modules: { "./_generated/api.ts": generated, "./byob.ts": async () => byobFunctions(components.byob) },
+    modules: { "./_generated/api.ts": generated, "./deaddrop.ts": async () => deaddropFunctions(components.deaddrop) },
     transactionLimits: true,
   });
-  backend.registerComponent("byob", schema, { "./_generated/api.ts": generated, "./objects.ts": () => import("../src/component/objects.ts"), "./inspect.ts": async () => inspect });
+  backend.registerComponent("deaddrop", schema, { "./_generated/api.ts": generated, "./objects.ts": () => import("../src/component/objects.ts"), "./inspect.ts": async () => inspect });
 
   const subscriptions = new Set<Subscription>();
   const refresh = async (subscription: Subscription) => {
@@ -90,6 +90,6 @@ export function startDeployment() {
     failNext: (failure: Response | Error) => { failures.push(failure); },
     /** How many files and chunks the component's tables hold. */
     count: (): Promise<{ objects: number; chunks: number }> =>
-      backend.query((components.byob as unknown as { inspect: { count: FunctionReference<"query", "internal"> } }).inspect.count, {}),
+      backend.query((components.deaddrop as unknown as { inspect: { count: FunctionReference<"query", "internal"> } }).inspect.count, {}),
   };
 }

@@ -1,8 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { decodeSegment, lww, openSync, type BlobStore, type SyncOptions } from "@byob-sync/core";
-import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
-import { Prng } from "@byob-sync/sim";
+import { decodeSegment, lww, openSync, type BlobStore, type SyncOptions } from "@deaddrop/core";
+import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
+import { Prng } from "@deaddrop/sim";
 
 const schema = { notes: { pk: "id", columns: { body: lww() } } };
 
@@ -108,7 +108,7 @@ describe("bootstrap snapshots", () => {
     expect(written).toBeDefined();
     const site = written!.split("/").at(-3)!;
     const snapshot = decodeSegment(files.get(written!)!, { dataset: "snap", site, name: written!.split("/").at(-1)! });
-    const prefix = "byob/v1/snap/sites/";
+    const prefix = "deaddrop/v1/snap/sites/";
     expect(snapshot.frontier!.filter((entry) => !files.has(prefix + entry))).toEqual([]);
     const c = await device(store);
     expect((await c.engine.pull()).snapshot).toBe(written);

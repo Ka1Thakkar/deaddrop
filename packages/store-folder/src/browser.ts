@@ -1,4 +1,4 @@
-import { ByobError, type BlobStore } from "@byob-sync/core";
+import { DeaddropError, type BlobStore } from "@deaddrop/core";
 import { isTemporary, pathParts } from "./keys.ts";
 
 /** The parts of the browser's `FileSystemDirectoryHandle` the store uses. */
@@ -21,7 +21,7 @@ export interface FileHandle {
  *
  * The app picks the folder, keeps its handle, and asks for "readwrite"
  * permission from a click. Without that permission every call fails with
- * `BYOB_AUTH`.
+ * `DEADDROP_AUTH`.
  */
 export function browserFolderStore(root: DirectoryHandle): BlobStore {
   /**
@@ -129,7 +129,7 @@ async function coded<T>(action: () => Promise<T>): Promise<T> {
     return await action();
   } catch (error) {
     const name = nameOf(error);
-    const code = name === "NotAllowedError" || name === "SecurityError" ? "BYOB_AUTH" : PASSING.includes(name) ? "BYOB_UNREACHABLE" : "BYOB_STORAGE";
-    throw new ByobError(code, `The folder could not be used: ${error instanceof Error ? error.message : String(error)}`);
+    const code = name === "NotAllowedError" || name === "SecurityError" ? "DEADDROP_AUTH" : PASSING.includes(name) ? "DEADDROP_UNREACHABLE" : "DEADDROP_STORAGE";
+    throw new DeaddropError(code, `The folder could not be used: ${error instanceof Error ? error.message : String(error)}`);
   }
 }

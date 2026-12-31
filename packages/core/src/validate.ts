@@ -1,4 +1,4 @@
-import { ByobError } from "./errors.ts";
+import { DeaddropError } from "./errors.ts";
 import { inspectDataset } from "./keys.ts";
 import type { BlobStore, Random } from "./ports.ts";
 
@@ -10,9 +10,9 @@ export interface ValidateTargetOptions {
 }
 
 export interface TargetReport {
-  /** A read straight after a write returned it. byob-sync copes when this is false. */
+  /** A read straight after a write returned it. deaddrop copes when this is false. */
   readonly readAfterWrite: boolean;
-  /** A listing straight after a write included it. byob-sync copes when this is false. */
+  /** A listing straight after a write included it. deaddrop copes when this is false. */
   readonly listAfterWrite: boolean;
   /** A read straight after a delete found nothing. */
   readonly deleteVisible: boolean;
@@ -22,15 +22,15 @@ export interface TargetReport {
 /**
  * Check a storage target before using it, for a setup screen: write a probe
  * file, read it, list it and delete it. Fails with a coded error when
- * storage cannot work at all (`BYOB_AUTH`, `BYOB_UNREACHABLE`,
- * `BYOB_STORAGE`, or for an existing dataset `BYOB_FORMAT_TOO_NEW` and
- * `BYOB_FORMAT`). Reports, rather than fails on, storage that only shows
- * changes late. The probe lives at `byob/probe/`, which readers ignore.
+ * storage cannot work at all (`DEADDROP_AUTH`, `DEADDROP_UNREACHABLE`,
+ * `DEADDROP_STORAGE`, or for an existing dataset `DEADDROP_FORMAT_TOO_NEW` and
+ * `DEADDROP_FORMAT`). Reports, rather than fails on, storage that only shows
+ * changes late. The probe lives at `deaddrop/probe/`, which readers ignore.
  */
 export async function validateTarget(options: ValidateTargetOptions): Promise<TargetReport> {
   const { store, random } = options;
   const id = Array.from(random.bytes(16), (byte) => byte.toString(16).padStart(2, "0")).join("");
-  const key = `byob/probe/${id}.probe`;
+  const key = `deaddrop/probe/${id}.probe`;
   const bytes = random.bytes(64);
   return coded(async () => {
     await store.put(key, bytes);
@@ -38,9 +38,9 @@ export async function validateTarget(options: ValidateTargetOptions): Promise<Ta
     try {
       const read = await store.get(key);
       if (read !== undefined && !sameBytes(read, bytes)) {
-        throw new ByobError("BYOB_STORAGE", "Storage returned different bytes than were written");
+        throw new DeaddropError("DEADDROP_STORAGE", "Storage returned different bytes than were written");
       }
-      const listed = (await store.list("byob/probe/")).includes(key);
+      const listed = (await store.list("deaddrop/probe/")).includes(key);
       report = { readAfterWrite: read !== undefined, listAfterWrite: listed, deleteVisible: false };
     } finally {
       await store.delete(key);
@@ -52,13 +52,13 @@ export async function validateTarget(options: ValidateTargetOptions): Promise<Ta
   });
 }
 
-/** Keep coded errors; code anything else a store throws as BYOB_STORAGE. */
+/** Keep coded errors; code anything else a store throws as DEADDROP_STORAGE. */
 async function coded<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (error) {
-    if (error instanceof ByobError) throw error;
-    throw new ByobError("BYOB_STORAGE", `Storage failed: ${error instanceof Error ? error.message : String(error)}`);
+    if (error instanceof DeaddropError) throw error;
+    throw new DeaddropError("DEADDROP_STORAGE", `Storage failed: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 

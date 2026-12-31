@@ -7,10 +7,10 @@ import * as SQLite from "wa-sqlite";
 import SQLiteModule from "wa-sqlite/dist/wa-sqlite.mjs";
 import wasmUrl from "wa-sqlite/dist/wa-sqlite.wasm?url";
 import { OPFSCoopSyncVFS } from "wa-sqlite/src/examples/OPFSCoopSyncVFS.js";
-import { ByobError, openSync, startSyncLoop, type SqlDriver, type SyncEngine, type SyncLoop } from "@byob-sync/core";
-import { shareConnection } from "@byob-sync/driver-wa-sqlite";
-import { DATASET, SCHEMA, TABLES_SQL, addNote, deleteNote, listNotes, saveField, setPinned } from "@byob-sync/example-notes";
-import { browserFolderStore } from "@byob-sync/store-folder/browser";
+import { DeaddropError, openSync, startSyncLoop, type SqlDriver, type SyncEngine, type SyncLoop } from "@deaddrop/core";
+import { shareConnection } from "@deaddrop/driver-wa-sqlite";
+import { DATASET, SCHEMA, TABLES_SQL, addNote, deleteNote, listNotes, saveField, setPinned } from "@deaddrop/example-notes";
+import { browserFolderStore } from "@deaddrop/store-folder/browser";
 import type { Call, Calls, Message } from "./protocol.ts";
 
 const post = (message: Message) => self.postMessage(message);
@@ -81,7 +81,7 @@ const calls: { [K in keyof Calls]: (...args: Parameters<Calls[K]>) => Promise<Re
       },
       onError: (error, retryInMs) => post({
         type: "status",
-        status: { kind: "failed", code: error instanceof ByobError ? error.code : "", message: error instanceof Error ? error.message : String(error), retryInMs },
+        status: { kind: "failed", code: error instanceof DeaddropError ? error.code : "", message: error instanceof Error ? error.message : String(error), retryInMs },
       }),
     });
   },

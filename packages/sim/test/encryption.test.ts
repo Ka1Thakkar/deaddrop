@@ -1,8 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { createDataset, lww, openSync, toHex, type BlobStore, type Keyring } from "@byob-sync/core";
-import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
-import { Prng } from "@byob-sync/sim";
+import { createDataset, lww, openSync, toHex, type BlobStore, type Keyring } from "@deaddrop/core";
+import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
+import { Prng } from "@deaddrop/sim";
 
 const schema = { notes: { pk: "id", columns: { body: lww() } } };
 
@@ -82,7 +82,7 @@ describe("checks before writing", () => {
     await a.engine.flush();
     const keyless = await device(encryptedStore);
     keyless.database.exec("INSERT INTO notes VALUES ('n2', 'leak')");
-    await expect(keyless.engine.flush()).rejects.toMatchObject({ code: "BYOB_ENCRYPTION_MISMATCH" });
+    await expect(keyless.engine.flush()).rejects.toMatchObject({ code: "DEADDROP_ENCRYPTION_MISMATCH" });
 
     const plainStore = memoryStore();
     const plain = await device(plainStore);
@@ -90,7 +90,7 @@ describe("checks before writing", () => {
     await plain.engine.flush();
     const keyed = await device(plainStore, { current: "k1", keys: { k1 } });
     keyed.database.exec("INSERT INTO notes VALUES ('n2', 'y')");
-    await expect(keyed.engine.flush()).rejects.toMatchObject({ code: "BYOB_ENCRYPTION_MISMATCH" });
+    await expect(keyed.engine.flush()).rejects.toMatchObject({ code: "DEADDROP_ENCRYPTION_MISMATCH" });
   });
 
   it("a device holding the wrong key for an id refuses to write anything", async () => {
@@ -102,7 +102,7 @@ describe("checks before writing", () => {
     const before = store.files.size;
     const wrong = await device(store, { current: "k1", keys: { k1: k2 } });
     wrong.database.exec("INSERT INTO notes VALUES ('n2', 'y')");
-    await expect(wrong.engine.flush()).rejects.toMatchObject({ code: "BYOB_KEY_MISMATCH" });
+    await expect(wrong.engine.flush()).rejects.toMatchObject({ code: "DEADDROP_KEY_MISMATCH" });
     expect(store.files.size).toBe(before);
   });
 });

@@ -1,4 +1,4 @@
-import type { SqlDriver, SqlRow, SqlValue } from "@byob-sync/core";
+import type { SqlDriver, SqlRow, SqlValue } from "@deaddrop/core";
 
 /** The parts of wa-sqlite's API the driver uses: what `SQLite.Factory(module)` returns. */
 export interface WaSqliteApi {
@@ -33,7 +33,7 @@ const TEXT = 3;
 const BLOB = 4;
 
 /**
- * Share one open wa-sqlite connection between byob-sync and the app. Each call
+ * Share one open wa-sqlite connection between deaddrop and the app. Each call
  * of the returned function gives a separate `SqlDriver`:
  *
  *     const connect = shareConnection(sqlite3, module, db);
@@ -76,10 +76,10 @@ export function shareConnection(sqlite3: WaSqliteApi, module: WaSqliteModule, db
   async function execute(sql: string, params: readonly SqlValue[], rows?: SqlRow[]): Promise<void> {
     for await (const statement of sqlite3.statements(db, sql)) {
       const count = sqlite3.bind_parameter_count(statement);
-      if (count !== params.length) throw new Error(`byob-sync: the statement takes ${count} parameters, not ${params.length}`);
+      if (count !== params.length) throw new Error(`deaddrop: the statement takes ${count} parameters, not ${params.length}`);
       for (const [index, value] of params.entries()) {
         const code = bind(statement, index + 1, value);
-        if (code !== 0) throw new Error(`byob-sync: SQLite refused parameter ${index + 1} (code ${code})`);
+        if (code !== 0) throw new Error(`deaddrop: SQLite refused parameter ${index + 1} (code ${code})`);
       }
       let names: string[] | undefined;
       while ((await sqlite3.step(statement)) === ROW) {
@@ -106,9 +106,9 @@ export function shareConnection(sqlite3: WaSqliteApi, module: WaSqliteModule, db
         return { changes: sqlite3.changes(db) };
       }),
       async transaction<T>(fn: () => Promise<T>): Promise<T> {
-        if (transaction) throw new Error("byob-sync: nested transactions are not supported");
+        if (transaction) throw new Error("deaddrop: nested transactions are not supported");
         return connection(async () => {
-          if (transaction) throw new Error("byob-sync: nested transactions are not supported");
+          if (transaction) throw new Error("deaddrop: nested transactions are not supported");
           await execute("BEGIN IMMEDIATE", []);
           const statements = queue();
           transaction = statements;

@@ -1,5 +1,5 @@
 import pg from "pg";
-import { ByobError, type BlobStore, type Watch } from "@byob-sync/core";
+import { DeaddropError, type BlobStore, type Watch } from "@deaddrop/core";
 
 export interface PostgresStoreOptions {
   readonly host: string;
@@ -28,7 +28,7 @@ export interface PostgresStore extends BlobStore {
   close(): Promise<void>;
 }
 
-const CHANNEL = "byob_objects";
+const CHANNEL = "deaddrop_objects";
 const MAX_RECONNECT_MS = 60_000;
 /**
  * A schema of its own keeps the table away from the app's, and from tools
@@ -36,11 +36,11 @@ const MAX_RECONNECT_MS = 60_000;
  * collation lets the primary key serve prefix listings.
  */
 const CREATE = `
-  create schema if not exists byob;
-  create table if not exists byob.objects (key text collate "C" primary key, bytes bytea not null)`;
+  create schema if not exists deaddrop;
+  create table if not exists deaddrop.objects (key text collate "C" primary key, bytes bytea not null)`;
 const PUT = `
   with stored as (
-    insert into byob.objects (key, bytes) values ($1, $2)
+    insert into deaddrop.objects (key, bytes) values ($1, $2)
     on conflict (key) do update set bytes = excluded.bytes
   ) select pg_notify('${CHANNEL}', $3)`;
 
@@ -106,17 +106,17 @@ export function postgresStore(options: PostgresStoreOptions): PostgresStore {
       }
     },
     async get(key) {
-      const [row] = await find<{ bytes: Uint8Array }>("select bytes from byob.objects where key = $1", [key]);
+      const [row] = await find<{ bytes: Uint8Array }>("select bytes from deaddrop.objects where key = $1", [key]);
       return row && new Uint8Array(row.bytes);
     },
     async list(prefix) {
-      return (await find<{ key: string }>("select key from byob.objects where key ^@ $1", [prefix])).map((row) => row.key);
+      return (await find<{ key: string }>("select key from deaddrop.objects where key ^@ $1", [prefix])).map((row) => row.key);
     },
     async delete(key) {
-      await find("delete from byob.objects where key = $1", [key]);
+      await find("delete from deaddrop.objects where key = $1", [key]);
     },
     watch(onChange) {
-      if (closed) throw new ByobError("BYOB_STORAGE", "This Postgres store is closed");
+      if (closed) throw new DeaddropError("DEADDROP_STORAGE", "This Postgres store is closed");
       const stop = listen(config, origin, options.minReconnectMs ?? 1_000, onChange);
       watchers.add(stop);
       return () => {
@@ -192,19 +192,19 @@ function isLostCreateRace(error: unknown): boolean {
   return ["23505", "42P06", "42P07"].includes(sqlState(error) ?? "");
 }
 
-function coded(error: unknown): ByobError {
+function coded(error: unknown): DeaddropError {
   const message = `Postgres failed: ${error instanceof Error ? error.message : String(error)}`;
   const state = sqlState(error);
   if (state !== undefined) {
     // 28: login refused. 42501: the role lacks a privilege.
-    if (state.startsWith("28") || state === "42501") return new ByobError("BYOB_AUTH", message);
+    if (state.startsWith("28") || state === "42501") return new DeaddropError("DEADDROP_AUTH", message);
     // 08 connection, 40 rolled back, 53 out of resources, 55P03 lock wait, 57 shutting down or cancelled.
-    if (/^(08|40|53|57)/.test(state) || state === "55P03") return new ByobError("BYOB_UNREACHABLE", message);
-    return new ByobError("BYOB_STORAGE", message);
+    if (/^(08|40|53|57)/.test(state) || state === "55P03") return new DeaddropError("DEADDROP_UNREACHABLE", message);
+    return new DeaddropError("DEADDROP_STORAGE", message);
   }
   // Not from the server: the connection failed. Retrying helps, unless TLS could not be agreed.
   // A connection reset during the handshake mentions TLS too, but is a network failure.
   const code = String((error as NodeJS.ErrnoException | undefined)?.code ?? "");
   const network = /^E[A-Z]+$/.test(code) && code !== "EPROTO";
-  return new ByobError(!network && /SSL|TLS|CERT/i.test(`${code} ${message}`) ? "BYOB_STORAGE" : "BYOB_UNREACHABLE", message);
+  return new DeaddropError(!network && /SSL|TLS|CERT/i.test(`${code} ${message}`) ? "DEADDROP_STORAGE" : "DEADDROP_UNREACHABLE", message);
 }

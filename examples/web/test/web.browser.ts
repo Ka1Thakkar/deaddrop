@@ -12,10 +12,10 @@ import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import { createServer, type ViteDevServer } from "vite";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { openSync } from "@byob-sync/core";
-import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
-import { DATASET, SCHEMA, TABLES_SQL } from "@byob-sync/example-notes";
-import { folderStore } from "@byob-sync/store-folder";
+import { openSync } from "@deaddrop/core";
+import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
+import { DATASET, SCHEMA, TABLES_SQL } from "@deaddrop/example-notes";
+import { folderStore } from "@deaddrop/store-folder";
 
 let server: ViteDevServer;
 let browser: Browser;
@@ -190,7 +190,7 @@ describe("the web example", () => {
   });
 
   it("shares its files with a Node app, both ways", async () => {
-    const folder = await mkdtemp(join(tmpdir(), "byob-web-"));
+    const folder = await mkdtemp(join(tmpdir(), "deaddrop-web-"));
     try {
       const page = await openApp("a");
       await synced(page);
@@ -216,7 +216,7 @@ describe("the web example", () => {
       database.exec("INSERT INTO notes (id, title, body) VALUES ('node', 'Node', 'from Node')");
       await engine.sync();
 
-      const files = await Promise.all((await store.list("byob/")).map(async (key) => [key, [...await readFile(join(folder, key))]] as const));
+      const files = await Promise.all((await store.list("deaddrop/")).map(async (key) => [key, [...await readFile(join(folder, key))]] as const));
       await page.evaluate(writeFiles, files);
       await sync(page);
       await expect.poll(() => texts(page), { timeout: 20_000 }).toEqual(["from Node", "from the browser"]);
@@ -234,7 +234,7 @@ describe("the browser folder store on Chrome's own handles", () => {
     await page.addScriptTag({ type: "module", content: `import { browserFolderStore } from ${JSON.stringify(module)}; window.browserFolderStore = browserFolderStore;` });
     await page.waitForFunction(() => "browserFolderStore" in window);
     const seen = await page.evaluate(async () => {
-      const { browserFolderStore } = window as unknown as typeof import("@byob-sync/store-folder/browser");
+      const { browserFolderStore } = window as unknown as typeof import("@deaddrop/store-folder/browser");
       const root = await (await navigator.storage.getDirectory()).getDirectoryHandle("rules", { create: true });
       const store = browserFolderStore(root);
       const names = ["0-0 (conflicted copy).seg", "café.seg", "a+b=c&d.seg", "100%25.seg", "~tilde.seg"];
@@ -262,7 +262,7 @@ describe("the browser folder store on Chrome's own handles", () => {
     expect(seen.replaced).toEqual([9, 9]);
     expect(seen.cut).toEqual([0, undefined]);
     expect(seen.absent).toEqual([undefined, undefined, 0]);
-    expect(seen.codes).toEqual(Array(4).fill("BYOB_UNREACHABLE"));
+    expect(seen.codes).toEqual(Array(4).fill("DEADDROP_UNREACHABLE"));
   });
 });
 

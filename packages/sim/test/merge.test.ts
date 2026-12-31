@@ -1,9 +1,9 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
-import { datasetRoot, encodeSegment, lww, openSync, type BlobStore, type Cell, type Schema, type SqlValue } from "@byob-sync/core";
-import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
-import { canonicalRow, foldCells, projectRows, Prng } from "@byob-sync/sim";
+import { datasetRoot, encodeSegment, lww, openSync, type BlobStore, type Cell, type Schema, type SqlValue } from "@deaddrop/core";
+import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
+import { canonicalRow, foldCells, projectRows, Prng } from "@deaddrop/sim";
 
 const DATASET = "merge";
 const SCHEMA: Schema = {
@@ -143,7 +143,7 @@ describe("app writes during an apply", () => {
       ...driver,
       async run(sql: string, params?: readonly SqlValue[]) {
         const result = await driver.run(sql, params);
-        if (!interleaved && sql.includes("byob_incoming")) {
+        if (!interleaved && sql.includes("deaddrop_incoming")) {
           interleaved = true;
           database.exec("INSERT INTO tags (id, name) VALUES ('during', 'apply')");
         }
@@ -169,9 +169,9 @@ describe("no echo", () => {
     await writer.engine.flush();
     const reader = await replica(store, 7);
     // Sabotage: re-enable capture whenever the engine turns it off.
-    reader.database.exec(`CREATE TRIGGER sabotage AFTER UPDATE OF capture ON byob_site WHEN NEW.capture = 0
-      BEGIN UPDATE byob_site SET capture = 1 WHERE id = 1; END;`);
-    await expect(reader.engine.pull()).rejects.toMatchObject({ code: "BYOB_INVARIANT" });
+    reader.database.exec(`CREATE TRIGGER sabotage AFTER UPDATE OF capture ON deaddrop_site WHEN NEW.capture = 0
+      BEGIN UPDATE deaddrop_site SET capture = 1 WHERE id = 1; END;`);
+    await expect(reader.engine.pull()).rejects.toMatchObject({ code: "DEADDROP_INVARIANT" });
     expect(dump(reader.database).items).toEqual([]);
   });
 });
@@ -180,8 +180,8 @@ describe("capture", () => {
   async function local() {
     const store = memoryStore();
     const { database, engine } = await replica(store, 7);
-    database.exec("UPDATE byob_site SET clock_ms = 1000");
-    const dirty = () => database.prepare("SELECT tbl, pk, col FROM byob_dirty ORDER BY tbl, pk, col").all().map((r) => `${r["pk"]}.${r["col"]}`);
+    database.exec("UPDATE deaddrop_site SET clock_ms = 1000");
+    const dirty = () => database.prepare("SELECT tbl, pk, col FROM deaddrop_dirty ORDER BY tbl, pk, col").all().map((r) => `${r["pk"]}.${r["col"]}`);
     return { store, database, engine, dirty };
   }
 
@@ -213,7 +213,7 @@ describe("capture", () => {
     const { database } = await local();
     database.exec("INSERT INTO items (id, a, b, c) VALUES ('k', 1, 2, 3)");
     for (let n = 0; n < 5; n += 1) database.exec(`UPDATE items SET a = ${n + 10} WHERE id = 'k'`);
-    const statement = database.prepare("SELECT hlc FROM byob_site");
+    const statement = database.prepare("SELECT hlc FROM deaddrop_site");
     statement.setReadBigInts(true);
     const { hlc } = statement.get() as { hlc: bigint };
     expect(hlc).toBe((1000n << 16n) | 5n);

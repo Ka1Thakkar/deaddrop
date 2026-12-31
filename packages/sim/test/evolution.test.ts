@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { counter, custom, lww, type Schema } from "@byob-sync/core";
+import { counter, custom, lww, type Schema } from "@deaddrop/core";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const V1: Schema = { notes: { pk: "id", columns: { title: lww() } } };
@@ -101,7 +101,7 @@ describe("schema evolution", () => {
     const b = await openDevice(store, two, "CREATE TABLE notes (id TEXT PRIMARY KEY, title, body)");
     a.at(1, "INSERT INTO notes VALUES ('n', 't', 'x')");
     await settle(a, b);
-    await b.upgrade(V1, "DROP TRIGGER byob_notes_ai; DROP TRIGGER byob_notes_au; DROP TRIGGER byob_notes_ad; ALTER TABLE notes DROP COLUMN body");
+    await b.upgrade(V1, "DROP TRIGGER deaddrop_notes_ai; DROP TRIGGER deaddrop_notes_au; DROP TRIGGER deaddrop_notes_ad; ALTER TABLE notes DROP COLUMN body");
     a.at(2, "UPDATE notes SET title = 'u', body = 'y'");
     await settle(a, b);
     expect(b.rows("SELECT * FROM notes")).toEqual([["n", "u"]]);
@@ -125,7 +125,7 @@ describe("schema evolution", () => {
   it("refuses to change a column's policy in place", async () => {
     const store = memoryStore();
     const a = await openDevice(store, V1, V1_DDL);
-    await expect(a.upgrade({ notes: { pk: "id", columns: { title: lww({ preserve: true }) } } })).rejects.toMatchObject({ code: "BYOB_SCHEMA" });
+    await expect(a.upgrade({ notes: { pk: "id", columns: { title: lww({ preserve: true }) } } })).rejects.toMatchObject({ code: "DEADDROP_SCHEMA" });
   });
 });
 
@@ -172,6 +172,6 @@ describe("rows whose parent is missing", () => {
 
   it("need a registered parent table and column", async () => {
     await expect(openDevice(memoryStore(), { notes: { pk: "id", columns: { book: lww() }, parent: { table: "books", column: "book" } } }, "CREATE TABLE notes (id TEXT PRIMARY KEY, book)"))
-      .rejects.toMatchObject({ code: "BYOB_SCHEMA" });
+      .rejects.toMatchObject({ code: "DEADDROP_SCHEMA" });
   });
 });

@@ -1,14 +1,14 @@
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ByobError, lww, openSync, startSyncLoop, validateTarget, type Timer } from "@byob-sync/core";
-import { describeBlobStore } from "@byob-sync/conformance";
-import { nodeSqliteDriver } from "@byob-sync/driver-node-sqlite";
-import { convexStore } from "@byob-sync/store-convex";
+import { DeaddropError, lww, openSync, startSyncLoop, validateTarget, type Timer } from "@deaddrop/core";
+import { describeBlobStore } from "@deaddrop/conformance";
+import { nodeSqliteDriver } from "@deaddrop/driver-node-sqlite";
+import { convexStore } from "@deaddrop/store-convex";
 import { startDeployment } from "./deployment.ts";
 
 const syncKey = "correct horse battery staple, at length";
 const url = "https://happy-otter-123.convex.cloud";
-beforeEach(() => { vi.stubEnv("BYOB_SYNC_KEY", syncKey); });
+beforeEach(() => { vi.stubEnv("DEADDROP_SYNC_KEY", syncKey); });
 afterEach(() => { vi.unstubAllEnvs(); vi.useRealTimers(); });
 
 describeBlobStore("convex (convex-test)", () => {
@@ -22,7 +22,7 @@ describe("convexStore", () => {
     return { deployment, store: convexStore({ url, syncKey, fetch: deployment.fetch, connect: deployment.connect }) };
   };
   const code = async (promise: Promise<unknown>) => {
-    try { await promise; } catch (error) { return error instanceof ByobError ? error.code : `not coded: ${String(error)}`; }
+    try { await promise; } catch (error) { return error instanceof DeaddropError ? error.code : `not coded: ${String(error)}`; }
     return "no error";
   };
   const message = (promise: Promise<unknown>) => promise.then(() => "", (error: Error) => error.message);
@@ -35,7 +35,7 @@ describe("convexStore", () => {
     const store = convexStore({ url, syncKey: "wrong", fetch: deployment.fetch });
     const large = filled(1_000_001, 1);
     for (const attempt of [store.put("a", filled(1, 1)), store.put("a", large), store.get("a"), store.list(""), store.delete("a")]) {
-      expect(await code(attempt)).toBe("BYOB_AUTH");
+      expect(await code(attempt)).toBe("DEADDROP_AUTH");
     }
     // The later steps of an upload and the live query, which the store never reached.
     const bytes = { $bytes: "" };
@@ -44,9 +44,9 @@ describe("convexStore", () => {
       ["query", "chunk", { object: "x", index: 0 }], ["query", "latest", {}],
     ] as const) {
       const response = await deployment.fetch(`${url}/api/${kind}`, {
-        method: "POST", body: JSON.stringify({ path: `byob:${name}`, args: [{ ...args, syncKey: "wrong" }] }),
+        method: "POST", body: JSON.stringify({ path: `deaddrop:${name}`, args: [{ ...args, syncKey: "wrong" }] }),
       });
-      expect(await response.json(), name).toMatchObject({ status: "error", errorData: { code: "BYOB_AUTH" } });
+      expect(await response.json(), name).toMatchObject({ status: "error", errorData: { code: "DEADDROP_AUTH" } });
     }
     expect(await deployment.count()).toEqual({ objects: 0, chunks: 0 });
   });
@@ -54,12 +54,12 @@ describe("convexStore", () => {
   it("refuses everyone while the deployment has no key, or one too short to be safe", async () => {
     const { store } = open();
     for (const configured of [undefined, "", "short"]) {
-      vi.stubEnv("BYOB_SYNC_KEY", configured);
-      expect(await code(store.list(""))).toBe("BYOB_AUTH");
-      expect(await message(store.list(""))).toContain("BYOB_SYNC_KEY");
+      vi.stubEnv("DEADDROP_SYNC_KEY", configured);
+      expect(await code(store.list(""))).toBe("DEADDROP_AUTH");
+      expect(await message(store.list(""))).toContain("DEADDROP_SYNC_KEY");
     }
-    vi.stubEnv("BYOB_SYNC_KEY", "short");
-    expect(await code(convexStore({ url, syncKey: "short", fetch: startDeployment().fetch }).list(""))).toBe("BYOB_AUTH");
+    vi.stubEnv("DEADDROP_SYNC_KEY", "short");
+    expect(await code(convexStore({ url, syncKey: "short", fetch: startDeployment().fetch }).list(""))).toBe("DEADDROP_AUTH");
   });
 
   it("keeps a large file invisible until all of it has arrived", async () => {
@@ -69,7 +69,7 @@ describe("convexStore", () => {
     const reader = convexStore({ url, syncKey, fetch: deployment.fetch });
     let watching = false;
     deployment.hooks.before = async (path) => {
-      if (watching || !["byob:append", "byob:commit"].includes(path)) return;
+      if (watching || !["deaddrop:append", "deaddrop:commit"].includes(path)) return;
       watching = true;
       seen.push((await reader.get("big"))?.length, await reader.list(""));
       watching = false;
@@ -93,7 +93,7 @@ describe("convexStore", () => {
     const writer = convexStore({ url, syncKey, fetch: deployment.fetch });
     let replaced = false;
     deployment.hooks.before = async (path) => {
-      if (path !== "byob:chunk" || replaced) return;
+      if (path !== "deaddrop:chunk" || replaced) return;
       replaced = true;
       await writer.put("big", filled(1_500_000, 2));
     };
@@ -116,8 +116,8 @@ describe("convexStore", () => {
     vi.useFakeTimers();
     const { deployment, store } = open();
     await store.put("done", filled(1_500_000, 1));
-    deployment.hooks.before = async (path) => { if (path === "byob:commit") throw new TypeError("connection lost"); };
-    expect(await code(store.put("abandoned", filled(1_500_000, 1)))).toBe("BYOB_UNREACHABLE");
+    deployment.hooks.before = async (path) => { if (path === "deaddrop:commit") throw new TypeError("connection lost"); };
+    expect(await code(store.put("abandoned", filled(1_500_000, 1)))).toBe("DEADDROP_UNREACHABLE");
     expect(await deployment.count()).toEqual({ objects: 2, chunks: 4 });
     await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1_000 + 1);
     await deployment.backend.finishInProgressScheduledFunctions();
@@ -151,15 +151,15 @@ describe("convexStore", () => {
     expect(deployment.subscriptions.size).toBe(0);
   });
 
-  it("codes network failures, throttling and server errors as BYOB_UNREACHABLE, and missing functions as BYOB_STORAGE", async () => {
+  it("codes network failures, throttling and server errors as DEADDROP_UNREACHABLE, and missing functions as DEADDROP_STORAGE", async () => {
     const { deployment, store } = open();
     deployment.failNext(new TypeError("fetch failed"));
-    expect(await code(store.get("a"))).toBe("BYOB_UNREACHABLE");
+    expect(await code(store.get("a"))).toBe("DEADDROP_UNREACHABLE");
     for (const status of [429, 500, 503]) {
       deployment.failNext(new Response("busy", { status }));
-      expect(await code(store.put("a", filled(1, 1)))).toBe("BYOB_UNREACHABLE");
+      expect(await code(store.put("a", filled(1, 1)))).toBe("DEADDROP_UNREACHABLE");
     }
-    expect(await code(convexStore({ url, syncKey, module: "elsewhere", fetch: deployment.fetch }).get("a"))).toBe("BYOB_STORAGE");
+    expect(await code(convexStore({ url, syncKey, module: "elsewhere", fetch: deployment.fetch }).get("a"))).toBe("DEADDROP_STORAGE");
   });
 
   it("passes the setup screen's probe", async () => {
@@ -198,9 +198,9 @@ describe("convexStore", () => {
     await Promise.all([a.loop.stop(), b.loop.stop()]);
   });
 
-  it("reports an answer cut off halfway as BYOB_UNREACHABLE", async () => {
+  it("reports an answer cut off halfway as DEADDROP_UNREACHABLE", async () => {
     const { deployment, store } = open();
     deployment.failNext(new Response(new ReadableStream({ start(controller) { controller.error(new TypeError("terminated")); } })));
-    expect(await code(store.get("a"))).toBe("BYOB_UNREACHABLE");
+    expect(await code(store.get("a"))).toBe("DEADDROP_UNREACHABLE");
   });
 });

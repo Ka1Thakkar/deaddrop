@@ -3,9 +3,9 @@ import { PGlite } from "@electric-sql/pglite";
 import { createPgConfig } from "@electric-sql/pglite/node-postgres";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import type { ClientConfig } from "pg";
-import { ByobError, validateTarget } from "@byob-sync/core";
-import { describeBlobStore } from "@byob-sync/conformance";
-import { postgresStore, type PostgresStoreOptions } from "@byob-sync/store-postgres";
+import { DeaddropError, validateTarget } from "@deaddrop/core";
+import { describeBlobStore } from "@deaddrop/conformance";
+import { postgresStore, type PostgresStoreOptions } from "@deaddrop/store-postgres";
 
 /**
  * The real `pg` client on PGlite, which is Postgres compiled to WebAssembly.
@@ -35,7 +35,7 @@ function sharedSession(db: PGlite): ClientConfig {
 }
 
 const code = async (promise: Promise<unknown>) => {
-  try { await promise; } catch (error) { return error instanceof ByobError ? error.code : `not coded: ${String(error)}`; }
+  try { await promise; } catch (error) { return error instanceof DeaddropError ? error.code : `not coded: ${String(error)}`; }
   return "no error";
 };
 /** Long enough for a client that is hanging up to finish with the shared session. */
@@ -66,7 +66,7 @@ describe("postgresStore", () => {
     return store;
   };
   const tables = async (db: PGlite) =>
-    (await db.query("select 1 from information_schema.tables where table_schema = 'byob'")).rows.length;
+    (await db.query("select 1 from information_schema.tables where table_schema = 'deaddrop'")).rows.length;
 
   it("creates its table on the first write, never on a read", async () => {
     const db = database();
@@ -82,7 +82,7 @@ describe("postgresStore", () => {
   it("works for a role that may use the table but not create anything", async () => {
     const db = database();
     await open(db).put("a", new Uint8Array([1]));
-    await db.exec("create role limited; grant usage on schema byob to limited; grant select, insert, update, delete on byob.objects to limited; set role limited;");
+    await db.exec("create role limited; grant usage on schema deaddrop to limited; grant select, insert, update, delete on deaddrop.objects to limited; set role limited;");
     const store = open(db);
     await store.put("a", new Uint8Array([2]));
     expect(await store.get("a")).toEqual(new Uint8Array([2]));
@@ -138,21 +138,21 @@ describe("postgresStore", () => {
     const store = open(db);
     await store.put("a", new Uint8Array([1]));
     await db.exec("create role nobody; set role nobody;");
-    expect(await code(store.get("a"))).toBe("BYOB_AUTH");
+    expect(await code(store.get("a"))).toBe("DEADDROP_AUTH");
     await settle();
-    await db.exec("reset role; drop table byob.objects; create table byob.objects (wrong int);");
-    expect(await code(store.get("a"))).toBe("BYOB_STORAGE");
+    await db.exec("reset role; drop table deaddrop.objects; create table deaddrop.objects (wrong int);");
+    expect(await code(store.get("a"))).toBe("DEADDROP_STORAGE");
   });
 
-  it("reports a server that cannot be reached, or that hangs up, as BYOB_UNREACHABLE", async () => {
+  it("reports a server that cannot be reached, or that hangs up, as DEADDROP_UNREACHABLE", async () => {
     const server = createServer((socket) => { socket.on("error", () => {}); socket.destroy(); });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const { port } = server.address() as AddressInfo;
     const store = postgresStore({ ...target, host: "127.0.0.1", port, tls: false });
     cleanups.push(() => store.close());
-    expect(await code(store.get("a"))).toBe("BYOB_UNREACHABLE");
+    expect(await code(store.get("a"))).toBe("DEADDROP_UNREACHABLE");
     await new Promise((resolve) => server.close(resolve));
-    expect(await code(store.list(""))).toBe("BYOB_UNREACHABLE");
+    expect(await code(store.list(""))).toBe("DEADDROP_UNREACHABLE");
   });
 
   it("refuses to continue in plaintext when the server offers no TLS", async () => {
@@ -162,7 +162,7 @@ describe("postgresStore", () => {
     cleanups.push(() => new Promise((resolve) => server.close(resolve)));
     const store = postgresStore({ ...target, host: "127.0.0.1", port: (server.address() as AddressInfo).port });
     cleanups.push(() => store.close());
-    expect(await code(store.get("a"))).toBe("BYOB_STORAGE");
+    expect(await code(store.get("a"))).toBe("DEADDROP_STORAGE");
   });
 
   it("passes the setup screen's probe", async () => {
@@ -179,11 +179,11 @@ describe("postgresStore", () => {
     return (server.address() as AddressInfo).port;
   };
 
-  it("reports a connection dropped during the TLS handshake as BYOB_UNREACHABLE", async () => {
+  it("reports a connection dropped during the TLS handshake as DEADDROP_UNREACHABLE", async () => {
     const port = await listening((socket) => { socket.once("data", () => { socket.write("S"); socket.once("data", () => socket.destroy()); }); });
     const store = postgresStore({ ...target, host: "127.0.0.1", port });
     cleanups.push(() => store.close());
-    expect(await code(store.get("a"))).toBe("BYOB_UNREACHABLE");
+    expect(await code(store.get("a"))).toBe("DEADDROP_UNREACHABLE");
   });
 
   it("gives up on a query the server never answers", async () => {
@@ -191,13 +191,13 @@ describe("postgresStore", () => {
     const port = await listening((socket) => { socket.once("data", () => socket.write(Buffer.from([0x52, 0, 0, 0, 8, 0, 0, 0, 0, 0x5a, 0, 0, 0, 5, 0x49]))); });
     const store = postgresStore({ ...target, host: "127.0.0.1", port, tls: false, queryTimeoutMs: 50 });
     cleanups.push(() => store.close());
-    expect(await code(store.get("a"))).toBe("BYOB_UNREACHABLE");
+    expect(await code(store.get("a"))).toBe("DEADDROP_UNREACHABLE");
   });
 
   it("can be closed twice, and does not start watching afterwards", async () => {
     const store = open(database());
     await store.close();
     await store.close();
-    expect(() => store.watch(() => {})).toThrow(ByobError);
+    expect(() => store.watch(() => {})).toThrow(DeaddropError);
   });
 });

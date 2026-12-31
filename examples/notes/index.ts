@@ -1,6 +1,6 @@
 /** The notes app's data, shared by every example app so that they sync one dataset. */
 
-import { lww, type Schema, type SqlDriver, type SqlRow } from "@byob-sync/core";
+import { lww, type Schema, type SqlDriver, type SqlRow } from "@deaddrop/core";
 
 export const DATASET = "notes-example";
 
@@ -38,7 +38,7 @@ export async function addNote(db: SqlDriver, id: string, title = "", body = ""):
 /**
  * Save a field the user edited, but only over the text they were shown. If a
  * sync changed it in the meantime, returns false and leaves it alone: a write
- * tells byob-sync that its author had seen the value it replaces.
+ * tells deaddrop that its author had seen the value it replaces.
  */
 export async function saveField(db: SqlDriver, id: string, field: NoteField, shown: string, text: string): Promise<boolean> {
   const { changes } = await db.run(`UPDATE notes SET ${field === "title" ? "title" : "body"} = ? WHERE id = ? AND ${field === "title" ? "title" : "body"} = ?`, [text, id, shown]);

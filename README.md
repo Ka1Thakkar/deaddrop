@@ -1,9 +1,13 @@
-# byob-sync
+# deaddrop
 
-Working name. A local-first sync engine for SQLite where the end user brings the
-backend: Postgres, Convex, S3, WebDAV, or a plain shared folder.
+A local-first sync engine for SQLite in TypeScript, where each user brings the
+backend: a plain shared folder, S3, WebDAV, Postgres or Convex. Devices write to
+their own database, also offline, and leave their changes as files in that storage
+for the others to pick up. There is no sync server to run, and the files can be
+encrypted end to end.
 
-Status: early exploration.
+It is not on npm yet, and most storage adapters have only been tested against
+stand-ins for the real service: see below.
 
 ## Merging
 
@@ -18,12 +22,12 @@ Deletions are remembered forever, unless you let the dataset
 
 | Package | Target | Tested against |
 | --- | --- | --- |
-| `@byob-sync/store-folder` | a local or synced folder | the real file system |
-| `@byob-sync/store-folder/browser` | a folder picked in the browser (Chromium), or its private file system | fake browser handles on the real file system, and Chrome's private file system |
-| `@byob-sync/store-s3` | S3-compatible object storage | an in-process fake S3 that checks SigV4 signatures |
-| `@byob-sync/store-webdav` | WebDAV servers | an in-process fake mimicking Nextcloud and Apache quirks |
-| `@byob-sync/store-postgres` | a Postgres database (Node, Electron) | the real `pg` client on PGlite, Postgres compiled to WebAssembly |
-| `@byob-sync/store-convex` | a Convex deployment ([setup](docs/convex.md)) | Convex's mock backend, `convex-test` |
+| `@deaddrop/store-folder` | a local or synced folder | the real file system |
+| `@deaddrop/store-folder/browser` | a folder picked in the browser (Chromium), or its private file system | fake browser handles on the real file system, and Chrome's private file system |
+| `@deaddrop/store-s3` | S3-compatible object storage | an in-process fake S3 that checks SigV4 signatures |
+| `@deaddrop/store-webdav` | WebDAV servers | an in-process fake mimicking Nextcloud and Apache quirks |
+| `@deaddrop/store-postgres` | a Postgres database (Node, Electron) | the real `pg` client on PGlite, Postgres compiled to WebAssembly |
+| `@deaddrop/store-convex` | a Convex deployment ([setup](docs/convex.md)) | Convex's mock backend, `convex-test` |
 
 Every adapter must pass the shared [conformance suite](packages/conformance/src/index.ts).
 The browser folder adapter has not been tried on a folder a user picked, only on
@@ -35,7 +39,7 @@ deployment.
 The Postgres and Convex adapters also have a `watch`. Passed to `startSyncLoop`,
 it starts a sync as soon as another device writes. The other adapters poll.
 
-`byob migrate` copies a dataset from any of these to any other, except storage
+`deaddrop migrate` copies a dataset from any of these to any other, except storage
 inside a browser, where the app has to call `copyDataset()`: see
 [Moving to other storage](docs/moving-storage.md).
 
@@ -43,8 +47,8 @@ inside a browser, where the app has to call `copyDataset()`: see
 
 | Package | SQLite library |
 | --- | --- |
-| `@byob-sync/driver-node-sqlite` | `node:sqlite` |
-| `@byob-sync/driver-wa-sqlite` | [wa-sqlite](https://github.com/rhashimoto/wa-sqlite), in the browser |
+| `@deaddrop/driver-node-sqlite` | `node:sqlite` |
+| `@deaddrop/driver-wa-sqlite` | [wa-sqlite](https://github.com/rhashimoto/wa-sqlite), in the browser |
 
 Every driver must pass the shared [driver suite](packages/conformance/src/driver.ts).
 Install wa-sqlite from GitHub: the npm package of that name is an old copy that

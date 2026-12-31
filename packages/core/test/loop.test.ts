@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ByobError, startSyncLoop, type Random, type Timer } from "@byob-sync/core";
+import { DeaddropError, startSyncLoop, type Random, type Timer } from "@deaddrop/core";
 
 /** A timer the test advances by hand. */
 function manualTimer() {
@@ -62,13 +62,13 @@ describe("startSyncLoop", () => {
 
   it("backs off exponentially with jitter after failures, up to a cap, and resets after a success", async () => {
     const clock = manualTimer();
-    const down = new ByobError("BYOB_UNREACHABLE", "offline");
+    const down = new DeaddropError("DEADDROP_UNREACHABLE", "offline");
     const scripted = scriptedEngine([down, down, down, down, down, "ok"]);
     const errors: [string, number][] = [];
     const loop = startSyncLoop({
       engine: scripted.engine, timer: clock.timer, random: fixed(255), intervalMs: 30_000,
       minBackoffMs: 1_000, maxBackoffMs: 10_000,
-      onError: (error, retryInMs) => errors.push([(error as ByobError).code, retryInMs]),
+      onError: (error, retryInMs) => errors.push([(error as DeaddropError).code, retryInMs]),
     });
     await settle();
     // With the jitter at its top, each wait is the whole cap: 1 s, 2 s, 4 s, 8 s, then 10 s.
@@ -78,7 +78,7 @@ describe("startSyncLoop", () => {
       await clock.fire();
     }
     expect(waits).toEqual([1_000, 2_000, 4_000, 8_000, 10_000]);
-    expect(errors.map(([code]) => code)).toEqual(Array(5).fill("BYOB_UNREACHABLE"));
+    expect(errors.map(([code]) => code)).toEqual(Array(5).fill("DEADDROP_UNREACHABLE"));
     expect(clock.next()).toBe(30_000);
     await loop.stop();
   });
@@ -96,7 +96,7 @@ describe("startSyncLoop", () => {
 
   it("syncNow runs at once, even while backing off, and runs again after a sync in flight", async () => {
     const clock = manualTimer();
-    const scripted = scriptedEngine([new ByobError("BYOB_UNREACHABLE", "x")]);
+    const scripted = scriptedEngine([new DeaddropError("DEADDROP_UNREACHABLE", "x")]);
     const loop = startSyncLoop({ engine: scripted.engine, timer: clock.timer, random: fixed(0), intervalMs: 30_000 });
     await settle();
     expect(scripted.calls).toBe(1);
@@ -186,7 +186,7 @@ describe("startSyncLoop", () => {
     const clock = manualTimer();
     const storage = manualWatch();
     let calls = 0;
-    const engine = { async sync() { calls += 1; storage.change(); throw new ByobError("BYOB_STORAGE", "wrote, then failed"); } };
+    const engine = { async sync() { calls += 1; storage.change(); throw new DeaddropError("DEADDROP_STORAGE", "wrote, then failed"); } };
     const loop = startSyncLoop({ engine, timer: clock.timer, random: fixed(255), minBackoffMs: 1_000, watch: storage.watch });
     await settle();
     storage.change();

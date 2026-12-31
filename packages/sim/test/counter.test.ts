@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { counter, lww, type Schema } from "@byob-sync/core";
-import { restoreDatabase, snapshotDatabase } from "@byob-sync/sim";
+import { counter, lww, type Schema } from "@deaddrop/core";
+import { restoreDatabase, snapshotDatabase } from "@deaddrop/sim";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const SCHEMA: Schema = { posts: { pk: "id", columns: { title: lww(), likes: counter() } } };
@@ -87,7 +87,7 @@ describe("counter()", () => {
     const a = await openDevice(store, SCHEMA, DDL);
     expect(() => a.at(1, "INSERT INTO posts VALUES ('p', 't', 1.5)")).toThrow(/integer/);
     for (const likes of ["likes INTEGER", "likes INTEGER NOT NULL DEFAULT 1", "likes INTEGER DEFAULT 0"]) {
-      await expect(openDevice(store, SCHEMA, `CREATE TABLE posts (id TEXT PRIMARY KEY, title, ${likes})`)).rejects.toMatchObject({ code: "BYOB_SCHEMA" });
+      await expect(openDevice(store, SCHEMA, `CREATE TABLE posts (id TEXT PRIMARY KEY, title, ${likes})`)).rejects.toMatchObject({ code: "DEADDROP_SCHEMA" });
     }
   });
 

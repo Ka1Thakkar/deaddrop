@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   createDataset, datasetRoot, enableForgetting, decodeCbor, decodeSegment, encodeSegment, toHex, unlockWithPassphrase, unlockWithRecoveryCode,
   type BlobStore, type Cell, type Random,
-} from "@byob-sync/core";
+} from "@deaddrop/core";
 
 /**
  * Format v1 test vectors for checkpoints, snapshots, dataset.cbor and key
@@ -66,7 +66,7 @@ describe("format v1 test vectors", () => {
   it("frames each one as the spec says, checked with an independent SHA-256", async () => {
     for (const [label, file] of Object.entries(files) as [keyof typeof files, (typeof files)[keyof typeof files]][]) {
       const { bytes, name } = file;
-      expect(toHex(bytes.subarray(0, 6))).toBe("42594f420001");
+      expect(toHex(bytes.subarray(0, 6))).toBe("444452500001");
       expect(bytes[6]).toBe(kinds[label]);
       expect(new DataView(bytes.buffer, bytes.byteOffset).getUint32(7)).toBe(bytes.length - 11 - 32);
       const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.subarray(0, bytes.length - 32)));
@@ -127,7 +127,7 @@ describe("format v2 test vectors", () => {
 
   it("says version 2 in the header, names the floor, and decodes back", () => {
     for (const [file, kind, keys] of [[plain, 5, undefined], [sealed, 6, keyring]] as const) {
-      expect(toHex(file.bytes.subarray(0, 7))).toBe(`42594f4200020${kind}`);
+      expect(toHex(file.bytes.subarray(0, 7))).toBe(`4444525000020${kind}`);
       expect(file.name).toMatch(/^000000000001-[0-9a-f]{16}-001700000000000\.snap$/);
       expect(decodeSegment(file.bytes, { dataset: "ds", site, name: file.name }, keys)).toEqual(snapshot);
     }

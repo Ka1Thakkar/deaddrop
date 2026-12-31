@@ -10,7 +10,7 @@ export type SqlValue = null | bigint | number | string | Uint8Array;
 export type SqlRow = Record<string, SqlValue>;
 
 /**
- * The app's own SQLite connection. byob-sync never opens a second SQLite
+ * The app's own SQLite connection. deaddrop never opens a second SQLite
  * library in the process: two copies of SQLite break its POSIX advisory locks.
  *
  * Drivers must return INTEGER values as `bigint` and REAL values as `number`
@@ -32,7 +32,7 @@ export interface SqlDriver {
 }
 
 /**
- * Dumb storage. byob-sync assumes no atomic rename, no compare-and-swap, no
+ * Dumb storage. deaddrop assumes no atomic rename, no compare-and-swap, no
  * read-after-write or list-after-write consistency, and that a reader may see
  * a partially written object.
  */

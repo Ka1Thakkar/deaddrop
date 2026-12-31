@@ -1,15 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { runSeeds, simulate } from "@byob-sync/sim";
+import { runSeeds, simulate } from "@deaddrop/sim";
 
 /**
- * `BYOB_SEED=<n>` replays one seed with its trace; `BYOB_SEEDS=<n>` changes the
- * budget (default 10,000). `BYOB_FORGET_SEED` and `BYOB_FORGET_SEEDS` (default
+ * `DEADDROP_SEED=<n>` replays one seed with its trace; `DEADDROP_SEEDS=<n>` changes the
+ * budget (default 10,000). `DEADDROP_FORGET_SEED` and `DEADDROP_FORGET_SEEDS` (default
  * 300) do the same for datasets that forget deletions, whose runs are longer.
  */
-const replay = process.env["BYOB_SEED"];
-const budget = Number(process.env["BYOB_SEEDS"] ?? 10_000);
-const forgetReplay = process.env["BYOB_FORGET_SEED"];
-const forgetBudget = Number(process.env["BYOB_FORGET_SEEDS"] ?? 300);
+const replay = process.env["DEADDROP_SEED"];
+const budget = Number(process.env["DEADDROP_SEEDS"] ?? 10_000);
+const forgetReplay = process.env["DEADDROP_FORGET_SEED"];
+const forgetBudget = Number(process.env["DEADDROP_FORGET_SEEDS"] ?? 300);
 
 describe("deterministic simulation", () => {
   if (forgetReplay !== undefined && replay === undefined) return;
@@ -36,7 +36,7 @@ describe("deterministic simulation", () => {
     const run = await runSeeds(first, count);
     expect(run.ran).toBe(count);
     const report = run.failures.slice(0, 3).map((failure) =>
-      `seed ${failure.seed}: ${failure.failure}\n  replay: BYOB_SEED=${failure.seed} npx vitest run packages/sim\n  ${failure.trace.slice(-12).join("\n  ")}`);
+      `seed ${failure.seed}: ${failure.failure}\n  replay: DEADDROP_SEED=${failure.seed} npx vitest run packages/sim\n  ${failure.trace.slice(-12).join("\n  ")}`);
     expect(report).toEqual([]);
   });
 
@@ -66,7 +66,7 @@ describe("deterministic simulation of forgetting deletions", () => {
     const run = await runSeeds(first, count, { forgetting: true });
     expect(run.ran).toBe(count);
     const report = run.failures.slice(0, 3).map((failure) =>
-      `seed ${failure.seed}: ${failure.failure}\n  replay: BYOB_FORGET_SEED=${failure.seed} npx vitest run packages/sim/test/simulation.test.ts\n  ${failure.trace.slice(-12).join("\n  ")}`);
+      `seed ${failure.seed}: ${failure.failure}\n  replay: DEADDROP_FORGET_SEED=${failure.seed} npx vitest run packages/sim/test/simulation.test.ts\n  ${failure.trace.slice(-12).join("\n  ")}`);
     expect(report).toEqual([]);
   });
 

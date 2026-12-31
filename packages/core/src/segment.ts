@@ -2,7 +2,7 @@
  * Segment and checkpoint files: what a site writes to storage.
  *
  * ```text
- * "BYOB" | formatVersion u16 BE | kind u8 | bodyLength u32 BE | body (CBOR) | SHA-256 of everything before
+ * "DDRP" | formatVersion u16 BE | kind u8 | bodyLength u32 BE | body (CBOR) | SHA-256 of everything before
  * ```
  *
  * Kind 1 carries the body in the clear. Kind 2 (end-to-end encrypted)
@@ -32,7 +32,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { decodeCbor, encodeCbor, type CborValue } from "./cbor.ts";
 import { NONCE_LENGTH, open, seal, type Keyring } from "./crypto.ts";
-import { ByobError } from "./errors.ts";
+import { DeaddropError } from "./errors.ts";
 import type { Random, SqlValue } from "./ports.ts";
 
 /** The newest format this build reads. */
@@ -61,7 +61,7 @@ const KIND_BYTES: Readonly<Record<FileKind, readonly [plain: number, sealed: num
 };
 /** `<site>/seg/<name>.seg` or `<site>/ckpt/<name>.ckpt`, relative to `sites/`. */
 const FRONTIER_ENTRY = /^[0-9a-f]{32}\/(seg\/\d{12}-[0-9a-f]{16}\.seg|ckpt\/\d{12}-[0-9a-f]{16}\.ckpt)$/;
-const MAGIC = [0x42, 0x59, 0x4f, 0x42]; // "BYOB"
+const MAGIC = [0x44, 0x44, 0x52, 0x50]; // "DDRP"
 const HEADER_LENGTH = 4 + 2 + 1 + 4;
 const HASH_LENGTH = 32;
 /** A single segment may not exceed this, so a hostile file cannot exhaust memory. */
@@ -129,8 +129,8 @@ export interface SegmentEncryption {
  * `checkpoint`, encode a checkpoint covering the site's segments up to `seq`.
  */
 export function encodeSegment(segment: Segment, encryption?: SegmentEncryption, fileKind: FileKind = "seg"): EncodedSegment {
-  checkExtras(fileKind, segment.covers, segment.frontier, "BYOB_INVARIANT");
-  if (segment.floor !== undefined && fileKind !== "snap") throw new ByobError("BYOB_INVARIANT", "Only a snapshot has a floor");
+  checkExtras(fileKind, segment.covers, segment.frontier, "DEADDROP_INVARIANT");
+  if (segment.floor !== undefined && fileKind !== "snap") throw new DeaddropError("DEADDROP_INVARIANT", "Only a snapshot has a floor");
   const version = segment.floor === undefined ? BASE_FORMAT_VERSION : FORMAT_VERSION;
   let body = encodeCbor({
     dataset: segment.dataset,
@@ -164,15 +164,15 @@ export function encodeSegment(segment: Segment, encryption?: SegmentEncryption, 
 
 /**
  * Decode and verify a segment read from `sites/<expected.site>/seg/<expected.name>`.
- * Throws `BYOB_FORMAT` for anything that is not a complete, intact segment
- * (including a file still being written) and `BYOB_FORMAT_TOO_NEW` for a newer
+ * Throws `DEADDROP_FORMAT` for anything that is not a complete, intact segment
+ * (including a file still being written) and `DEADDROP_FORMAT_TOO_NEW` for a newer
  * format this build must not guess at.
  *
  * With a `keyring`, only sealed segments are accepted: a plaintext one throws
- * `BYOB_PLAINTEXT`, so storage cannot inject unauthenticated data. Without
- * one, a sealed segment throws `BYOB_KEY_REQUIRED`. A sealed segment under an
- * unknown key id throws `BYOB_KEY_UNKNOWN`; one that fails authentication
- * throws `BYOB_DECRYPT`.
+ * `DEADDROP_PLAINTEXT`, so storage cannot inject unauthenticated data. Without
+ * one, a sealed segment throws `DEADDROP_KEY_REQUIRED`. A sealed segment under an
+ * unknown key id throws `DEADDROP_KEY_UNKNOWN`; one that fails authentication
+ * throws `DEADDROP_DECRYPT`.
  */
 export function decodeSegment(
   bytes: Uint8Array,
@@ -180,12 +180,12 @@ export function decodeSegment(
   keyring?: Keyring,
 ): Segment {
   const parsedName = parseSegmentName(expected.name);
-  if (!parsedName) throw new ByobError("BYOB_FORMAT", "Not a segment file name");
+  if (!parsedName) throw new DeaddropError("DEADDROP_FORMAT", "Not a segment file name");
   if (bytes.length < HEADER_LENGTH + HASH_LENGTH || bytes.length > MAX_SEGMENT_BYTES) {
-    throw new ByobError("BYOB_FORMAT", "Segment has an impossible length");
+    throw new DeaddropError("DEADDROP_FORMAT", "Segment has an impossible length");
   }
   for (let index = 0; index < MAGIC.length; index += 1) {
-    if (bytes[index] !== MAGIC[index]) throw new ByobError("BYOB_FORMAT", "Not a byob-sync segment");
+    if (bytes[index] !== MAGIC[index]) throw new DeaddropError("DEADDROP_FORMAT", "Not a deaddrop segment");
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = view.getUint16(4);
@@ -193,42 +193,42 @@ export function decodeSegment(
   const kind = view.getUint8(6);
   const [plainKind, sealedKind] = KIND_BYTES[parsedName.kind];
   if (!tooNew && version !== (parsedName.floor === undefined ? BASE_FORMAT_VERSION : FORMAT_VERSION) || (!tooNew && kind !== plainKind && kind !== sealedKind)) {
-    throw new ByobError("BYOB_FORMAT", "Unsupported version, or a kind that does not match the file name");
+    throw new DeaddropError("DEADDROP_FORMAT", "Unsupported version, or a kind that does not match the file name");
   }
   const bodyLength = view.getUint32(7);
   if (HEADER_LENGTH + bodyLength + HASH_LENGTH !== bytes.length) {
-    throw new ByobError("BYOB_FORMAT", "Segment length does not match its header");
+    throw new DeaddropError("DEADDROP_FORMAT", "Segment length does not match its header");
   }
   const hash = sha256(bytes.subarray(0, HEADER_LENGTH + bodyLength));
   if (!equalBytes(hash, bytes.subarray(HEADER_LENGTH + bodyLength))) {
-    throw new ByobError("BYOB_FORMAT", "Segment hash does not match its contents");
+    throw new DeaddropError("DEADDROP_FORMAT", "Segment hash does not match its contents");
   }
   if (toHex(hash.subarray(0, 8)) !== parsedName.hashPrefix) {
-    throw new ByobError("BYOB_FORMAT", "Segment hash does not match its name");
+    throw new DeaddropError("DEADDROP_FORMAT", "Segment hash does not match its name");
   }
   // Only now: a damaged file must not pass for a newer one, which is waited for.
-  if (tooNew) throw new ByobError("BYOB_FORMAT_TOO_NEW", `Segment format ${version} is newer than this build`);
+  if (tooNew) throw new DeaddropError("DEADDROP_FORMAT_TOO_NEW", `Segment format ${version} is newer than this build`);
   let body = bytes.subarray(HEADER_LENGTH, HEADER_LENGTH + bodyLength);
   if (kind === plainKind && keyring) {
-    throw new ByobError("BYOB_PLAINTEXT", "Plaintext segment in a dataset read with a key");
+    throw new DeaddropError("DEADDROP_PLAINTEXT", "Plaintext segment in a dataset read with a key");
   }
   if (kind === sealedKind) {
-    if (!keyring) throw new ByobError("BYOB_KEY_REQUIRED", "Segment is encrypted and no key was given");
+    if (!keyring) throw new DeaddropError("DEADDROP_KEY_REQUIRED", "Segment is encrypted and no key was given");
     const envelope = decodeCbor(body);
-    if (!isRecord(envelope)) throw new ByobError("BYOB_FORMAT", "Sealed segment envelope is not a map");
+    if (!isRecord(envelope)) throw new DeaddropError("DEADDROP_FORMAT", "Sealed segment envelope is not a map");
     const { ct, keyId, nonce } = envelope;
     if (!(ct instanceof Uint8Array) || typeof keyId !== "string" || !(nonce instanceof Uint8Array) ||
         nonce.length !== NONCE_LENGTH || Object.keys(envelope).length !== 3) {
-      throw new ByobError("BYOB_FORMAT", "Sealed segment envelope is malformed");
+      throw new DeaddropError("DEADDROP_FORMAT", "Sealed segment envelope is malformed");
     }
     const key = Object.hasOwn(keyring.keys, keyId) ? keyring.keys[keyId] : undefined;
-    if (!key) throw new ByobError("BYOB_KEY_UNKNOWN", `Segment is sealed with key ${keyId}, which this device does not hold`);
+    if (!key) throw new DeaddropError("DEADDROP_KEY_UNKNOWN", `Segment is sealed with key ${keyId}, which this device does not hold`);
     const context = { dataset: expected.dataset, site: expected.site, seq: parsedName.seq, kind, format: version, keyId };
     body = open(key, nonce, context, ct);
   }
   const segment = readBody(decodeCbor(body), parsedName.kind);
   if (segment.dataset !== expected.dataset || segment.site !== expected.site || segment.seq !== parsedName.seq || segment.floor !== parsedName.floor) {
-    throw new ByobError("BYOB_FORMAT", "Segment header does not match its location");
+    throw new DeaddropError("DEADDROP_FORMAT", "Segment header does not match its location");
   }
   return segment;
 }
@@ -241,33 +241,33 @@ export function sealingKeyId(bytes: Uint8Array): string | undefined {
 }
 
 /** Checkpoints, and only checkpoints, carry `covers`; snapshots, and only snapshots, carry `frontier`. */
-function checkExtras(kind: FileKind, covers: unknown, frontier: unknown, code: "BYOB_FORMAT" | "BYOB_INVARIANT"): void {
+function checkExtras(kind: FileKind, covers: unknown, frontier: unknown, code: "DEADDROP_FORMAT" | "DEADDROP_INVARIANT"): void {
   if ((kind === "ckpt") !== (covers !== undefined) || (kind === "snap") !== (frontier !== undefined)) {
-    throw new ByobError(code, "Only a checkpoint lists covered segments, and only a snapshot has a frontier");
+    throw new DeaddropError(code, "Only a checkpoint lists covered segments, and only a snapshot has a frontier");
   }
   if (covers !== undefined && (!Array.isArray(covers) ||
       !covers.every((name) => typeof name === "string" && parseSegmentName(name)?.kind === "seg"))) {
-    throw new ByobError(code, "Checkpoint covers list is malformed");
+    throw new DeaddropError(code, "Checkpoint covers list is malformed");
   }
   if (frontier !== undefined && (!Array.isArray(frontier) ||
       !frontier.every((entry) => typeof entry === "string" && FRONTIER_ENTRY.test(entry)))) {
-    throw new ByobError(code, "Snapshot frontier is malformed");
+    throw new DeaddropError(code, "Snapshot frontier is malformed");
   }
 }
 
 function readBody(body: CborValue, kind: FileKind): Segment {
-  if (!isRecord(body)) throw new ByobError("BYOB_FORMAT", "Segment body is not a map");
+  if (!isRecord(body)) throw new DeaddropError("DEADDROP_FORMAT", "Segment body is not a map");
   const { dataset, site, seq, cells, covers, frontier, floor } = body;
-  checkExtras(kind, covers, frontier, "BYOB_FORMAT");
+  checkExtras(kind, covers, frontier, "DEADDROP_FORMAT");
   // Exactly the known keys: anything new needs a new format version. That a
   // floor belongs there is checked against the file name.
   if (Object.keys(body).length !== 4 + (covers !== undefined ? 1 : 0) + (frontier !== undefined ? 1 : 0) + (floor !== undefined ? 1 : 0)) {
-    throw new ByobError("BYOB_FORMAT", "Segment body has a key its format does not define");
+    throw new DeaddropError("DEADDROP_FORMAT", "Segment body has a key its format does not define");
   }
   if (typeof dataset !== "string" || typeof site !== "string" || typeof seq !== "bigint" || !Array.isArray(cells)) {
-    throw new ByobError("BYOB_FORMAT", "Segment body is missing fields");
+    throw new DeaddropError("DEADDROP_FORMAT", "Segment body is missing fields");
   }
-  if (seq < 1n || seq > BigInt(Number.MAX_SAFE_INTEGER)) throw new ByobError("BYOB_FORMAT", "Segment seq is out of range");
+  if (seq < 1n || seq > BigInt(Number.MAX_SAFE_INTEGER)) throw new DeaddropError("DEADDROP_FORMAT", "Segment seq is out of range");
   return {
     dataset,
     site,
@@ -280,7 +280,7 @@ function readBody(body: CborValue, kind: FileKind): Segment {
 }
 
 function readTime(value: CborValue): number {
-  if (typeof value !== "bigint" || value < 0n || value > MAX_TIME) throw new ByobError("BYOB_FORMAT", "Snapshot floor is out of range");
+  if (typeof value !== "bigint" || value < 0n || value > MAX_TIME) throw new DeaddropError("DEADDROP_FORMAT", "Snapshot floor is out of range");
   return Number(value);
 }
 
@@ -290,11 +290,11 @@ const MAX_TIME = (1n << 47n) - 1n;
 const MAX_INTEGER = (1n << 63n) - 1n;
 
 function readCell(raw: CborValue): Cell {
-  if (!Array.isArray(raw) || raw.length !== 6) throw new ByobError("BYOB_FORMAT", "Segment cell is malformed");
+  if (!Array.isArray(raw) || raw.length !== 6) throw new DeaddropError("DEADDROP_FORMAT", "Segment cell is malformed");
   const [table, pk, column, hlc, site, value] = raw as readonly CborValue[];
   if (typeof table !== "string" || typeof column !== "string" || typeof hlc !== "bigint" || typeof site !== "string" ||
       hlc < 0n || hlc > MAX_INTEGER || !isSqlValue(pk) || !isSqlValue(value)) {
-    throw new ByobError("BYOB_FORMAT", "Segment cell is malformed");
+    throw new DeaddropError("DEADDROP_FORMAT", "Segment cell is malformed");
   }
   return { table, pk: pk as SqlValue, column, hlc, site, value: value as SqlValue };
 }

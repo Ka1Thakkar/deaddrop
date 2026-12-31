@@ -1,7 +1,7 @@
 /**
  * The merge: SQL generated from the registration, run over the cells staged in
- * `temp.byob_incoming`. It parks what this app version does not know, merges
- * the rest into `byob_cells`, keeps the values that lost where the column's
+ * `temp.deaddrop_incoming`. It parks what this app version does not know, merges
+ * the rest into `deaddrop_cells`, keeps the values that lost where the column's
  * policy asks for it, and projects the touched rows into the app tables.
  *
  * A live row is added to its app table once the row it belongs to, if any, is
@@ -11,7 +11,7 @@
  * and shows its default.
  */
 
-import { ByobError } from "./errors.ts";
+import { DeaddropError } from "./errors.ts";
 import { hlcPhysical } from "./hlc.ts";
 import type { SqlDriver, SqlRow, SqlValue } from "./ports.ts";
 import {
@@ -65,18 +65,18 @@ export function mergePlan(schema: Schema, hooks: TestHooks = {}, shapes: TableSh
 }
 
 /** Local changes, leaving out losing values: a merge may queue those (see `keepLosers`), and nothing else. */
-const COUNT_DIRTY = "SELECT count(*) AS n FROM byob_dirty WHERE instr(col, '!') = 0";
+const COUNT_DIRTY = "SELECT count(*) AS n FROM deaddrop_dirty WHERE instr(col, '!') = 0";
 const CAPTURE_OFF = [
-  `UPDATE byob_site SET capture = 0 WHERE id = 1;`,
-  `CREATE TEMP TABLE IF NOT EXISTS byob_dirty_before (n INTEGER NOT NULL);`,
-  `DELETE FROM temp.byob_dirty_before;`,
-  `INSERT INTO temp.byob_dirty_before ${COUNT_DIRTY};`,
+  `UPDATE deaddrop_site SET capture = 0 WHERE id = 1;`,
+  `CREATE TEMP TABLE IF NOT EXISTS deaddrop_dirty_before (n INTEGER NOT NULL);`,
+  `DELETE FROM temp.deaddrop_dirty_before;`,
+  `INSERT INTO temp.deaddrop_dirty_before ${COUNT_DIRTY};`,
 ];
 const CAPTURE_ON = [
-  `UPDATE byob_site SET capture = 1 WHERE id = 1;`,
-  `CREATE TEMP TABLE IF NOT EXISTS byob_no_echo (ok INTEGER NOT NULL CONSTRAINT byob_no_echo CHECK (ok = 1));`,
-  `INSERT INTO temp.byob_no_echo SELECT (${COUNT_DIRTY}) = (SELECT n FROM temp.byob_dirty_before);`,
-  `DELETE FROM temp.byob_no_echo;`,
+  `UPDATE deaddrop_site SET capture = 1 WHERE id = 1;`,
+  `CREATE TEMP TABLE IF NOT EXISTS deaddrop_no_echo (ok INTEGER NOT NULL CONSTRAINT deaddrop_no_echo CHECK (ok = 1));`,
+  `INSERT INTO temp.deaddrop_no_echo SELECT (${COUNT_DIRTY}) = (SELECT n FROM temp.deaddrop_dirty_before);`,
+  `DELETE FROM temp.deaddrop_no_echo;`,
 ];
 
 /**
@@ -141,59 +141,59 @@ export function mergeStatements(schema: Schema, hooks: TestHooks = {}, shapes: T
   const included = Object.entries(schema).filter(([table]) => tables.includes(table));
   const statements = [...CAPTURE_OFF];
   if (!hooks.skipHlcObserve) {
-    statements.push(`UPDATE byob_site SET hlc = max(hlc, (SELECT coalesce(max(hlc), 0) FROM temp.byob_incoming)) WHERE id = 1;`);
+    statements.push(`UPDATE deaddrop_site SET hlc = max(hlc, (SELECT coalesce(max(hlc), 0) FROM temp.deaddrop_incoming)) WHERE id = 1;`);
   }
   const unknown = `NOT ${isRegistered("i", schema)}`;
   if (!hooks.dropParked) {
-    statements.push(`INSERT INTO byob_parked (tbl, pk, col, site, hlc, value)
-      SELECT i.tbl, i.pk, i.col, i.site, i.hlc, i.value FROM temp.byob_incoming i WHERE ${unknown}
+    statements.push(`INSERT INTO deaddrop_parked (tbl, pk, col, site, hlc, value)
+      SELECT i.tbl, i.pk, i.col, i.site, i.hlc, i.value FROM temp.deaddrop_incoming i WHERE ${unknown}
       ON CONFLICT (tbl, pk, col, site) DO UPDATE SET hlc = excluded.hlc, value = excluded.value
-      WHERE ${incomingWins("byob_parked", hooks)};`);
+      WHERE ${incomingWins("deaddrop_parked", hooks)};`);
   }
   statements.push(
-    `DELETE FROM temp.byob_incoming AS i WHERE ${unknown};`,
-    `CREATE TEMP TABLE IF NOT EXISTS byob_touched (tbl TEXT NOT NULL, pk NOT NULL, PRIMARY KEY (tbl, pk)) WITHOUT ROWID;`,
-    `DELETE FROM temp.byob_touched;`,
-    `INSERT OR IGNORE INTO temp.byob_touched (tbl, pk) SELECT tbl, pk FROM temp.byob_incoming;`,
+    `DELETE FROM temp.deaddrop_incoming AS i WHERE ${unknown};`,
+    `CREATE TEMP TABLE IF NOT EXISTS deaddrop_touched (tbl TEXT NOT NULL, pk NOT NULL, PRIMARY KEY (tbl, pk)) WITHOUT ROWID;`,
+    `DELETE FROM temp.deaddrop_touched;`,
+    `INSERT OR IGNORE INTO temp.deaddrop_touched (tbl, pk) SELECT tbl, pk FROM temp.deaddrop_incoming;`,
   );
   const tracked = included.flatMap(([table, spec]) =>
     Object.entries(spec.columns).filter(([, policy]) => tracksVersions(policy)).map(([column]) => ({ table, column })));
   if (tracked.length > 0) {
     statements.push(
-      `CREATE TEMP TABLE IF NOT EXISTS byob_versions (tbl TEXT NOT NULL, pk NOT NULL, col TEXT NOT NULL, run, hlc INTEGER NOT NULL, site TEXT NOT NULL, value, stored INTEGER NOT NULL);`,
-      `DELETE FROM temp.byob_versions;`,
+      `CREATE TEMP TABLE IF NOT EXISTS deaddrop_versions (tbl TEXT NOT NULL, pk NOT NULL, col TEXT NOT NULL, run, hlc INTEGER NOT NULL, site TEXT NOT NULL, value, stored INTEGER NOT NULL);`,
+      `DELETE FROM temp.deaddrop_versions;`,
       ...tracked.flatMap(({ table, column }) => stageVersions(table, column)),
     );
   }
-  statements.push(foldSql("byob_cells", "temp.byob_incoming", hooks));
+  statements.push(foldSql("deaddrop_cells", "temp.deaddrop_incoming", hooks));
   for (const { table, column } of tracked) statements.push(...keepLosers(table, column, hooks));
 
   if (included.some(([, spec]) => spec.parent)) {
-    statements.push(`INSERT OR IGNORE INTO temp.byob_touched (tbl, pk) ${ARRIVED_PARENTS};`);
+    statements.push(`INSERT OR IGNORE INTO temp.deaddrop_touched (tbl, pk) ${ARRIVED_PARENTS};`);
   }
   for (const [table, spec] of included) statements.push(...projectTable(table, spec, shapes[table] ?? {}, hooks));
   return [...statements, ...CAPTURE_ON];
 }
 
 /** Waiting rows whose parent is now known, whether it arrived or the app created it here. */
-const ARRIVED_PARENTS = `SELECT q.tbl, q.pk FROM byob_waiting q
-  CROSS JOIN byob_cells e ON e.tbl = q.parent_tbl AND e.pk = q.parent_pk AND e.col = '${EXISTS_COLUMN}'`;
+const ARRIVED_PARENTS = `SELECT q.tbl, q.pk FROM deaddrop_waiting q
+  CROSS JOIN deaddrop_cells e ON e.tbl = q.parent_tbl AND e.pk = q.parent_pk AND e.col = '${EXISTS_COLUMN}'`;
 
 /** Collect every value of a column that is in play: the stored winner and what is coming in. */
 function stageVersions(table: string, column: string): string[] {
   const tableText = quoteText(table);
   const columnText = quoteText(column);
   return [
-    `INSERT INTO temp.byob_versions
+    `INSERT INTO temp.deaddrop_versions
       SELECT w.tbl, w.pk, w.col, r.value, w.hlc, w.site, w.value, 1
-      FROM temp.byob_touched t
-      CROSS JOIN byob_cells w ON w.tbl = t.tbl AND w.pk = t.pk AND w.col = ${columnText}
-      CROSS JOIN byob_cells r ON ${runOf("r", "w", column)}
+      FROM temp.deaddrop_touched t
+      CROSS JOIN deaddrop_cells w ON w.tbl = t.tbl AND w.pk = t.pk AND w.col = ${columnText}
+      CROSS JOIN deaddrop_cells r ON ${runOf("r", "w", column)}
       WHERE t.tbl = ${tableText};`,
-    `INSERT INTO temp.byob_versions
+    `INSERT INTO temp.deaddrop_versions
       SELECT w.tbl, w.pk, w.col, r.value, w.hlc, w.site, w.value, 0
-      FROM temp.byob_incoming w
-      CROSS JOIN temp.byob_incoming r ON ${runOf("r", "w", column)}
+      FROM temp.deaddrop_incoming w
+      CROSS JOIN temp.deaddrop_incoming r ON ${runOf("r", "w", column)}
       WHERE w.tbl = ${tableText} AND w.col = ${columnText};`,
   ];
 }
@@ -206,17 +206,17 @@ function stageVersions(table: string, column: string): string[] {
  */
 function keepLosers(table: string, column: string, hooks: TestHooks): string[] {
   const name = versionColumn(column, "v.run", "v.site");
-  const losers = `FROM temp.byob_versions v
-      CROSS JOIN byob_cells w ON w.tbl = v.tbl AND w.pk = v.pk AND w.col = v.col
-      CROSS JOIN byob_cells r ON ${runOf("r", "w", column)}
+  const losers = `FROM temp.deaddrop_versions v
+      CROSS JOIN deaddrop_cells w ON w.tbl = v.tbl AND w.pk = v.pk AND w.col = v.col
+      CROSS JOIN deaddrop_cells r ON ${runOf("r", "w", column)}
       WHERE v.tbl = ${quoteText(table)} AND v.col = ${quoteText(column)} AND (v.run IS NOT r.value OR v.site <> w.site)`;
-  const statements = [upsertWinners("byob_cells", `SELECT v.tbl, v.pk, ${name}, v.hlc, v.site, v.value ${losers}`)];
+  const statements = [upsertWinners("deaddrop_cells", `SELECT v.tbl, v.pk, ${name}, v.hlc, v.site, v.value ${losers}`)];
   if (!hooks.skipConflictPublish) {
-    statements.push(`INSERT OR IGNORE INTO byob_dirty (tbl, pk, col)
+    statements.push(`INSERT OR IGNORE INTO deaddrop_dirty (tbl, pk, col)
       SELECT v.tbl, v.pk, ${name} ${losers} AND v.stored = 1
-        AND EXISTS (SELECT 1 FROM byob_cells k WHERE k.tbl = v.tbl AND k.pk = v.pk AND k.col = ${name} AND k.hlc = v.hlc)
-        AND (EXISTS (SELECT 1 FROM byob_dirty d WHERE d.tbl = v.tbl AND d.pk = v.pk AND d.col = v.col)
-          OR EXISTS (SELECT 1 FROM byob_own o WHERE o.tbl = v.tbl AND o.pk = v.pk AND o.col = v.col AND o.hlc = v.hlc AND o.site = v.site));`);
+        AND EXISTS (SELECT 1 FROM deaddrop_cells k WHERE k.tbl = v.tbl AND k.pk = v.pk AND k.col = ${name} AND k.hlc = v.hlc)
+        AND (EXISTS (SELECT 1 FROM deaddrop_dirty d WHERE d.tbl = v.tbl AND d.pk = v.pk AND d.col = v.col)
+          OR EXISTS (SELECT 1 FROM deaddrop_own o WHERE o.tbl = v.tbl AND o.pk = v.pk AND o.col = v.col AND o.hlc = v.hlc AND o.site = v.site));`);
   }
   return statements;
 }
@@ -225,40 +225,40 @@ function projectTable(table: string, spec: TableSpec, shapes: Readonly<Record<st
   const t = quoteIdentifier(table);
   const pk = quoteIdentifier(spec.pk);
   const tableText = quoteText(table);
-  const touched = `SELECT pk FROM temp.byob_touched WHERE tbl = ${tableText}`;
+  const touched = `SELECT pk FROM temp.deaddrop_touched WHERE tbl = ${tableText}`;
   const statements = [`DELETE FROM ${t} WHERE ${pk} IN (
-      SELECT e.pk FROM byob_cells e
+      SELECT e.pk FROM deaddrop_cells e
       WHERE e.tbl = ${tableText} AND e.col = '${EXISTS_COLUMN}' AND e.value = 0 AND e.pk IN (${touched}));`];
   // CROSS JOIN fixes the join order in SQLite: touched keys first, then one
   // primary-key lookup per cell. Left to itself the planner may start from
   // every cell of the table, making a one-cell pull cost the table's size.
   const live = `FROM (${touched}) r
-      CROSS JOIN byob_cells e ON e.tbl = ${tableText} AND e.pk = r.pk AND e.col = '${EXISTS_COLUMN}' AND e.value = 1`;
+      CROSS JOIN deaddrop_cells e ON e.tbl = ${tableText} AND e.pk = r.pk AND e.col = '${EXISTS_COLUMN}' AND e.value = 1`;
   const required = Object.keys(spec.columns).filter((column) => shapes[column]?.required);
   const waits = mayWait(spec, shapes);
   const notShown = hooks.staleOrphans ? "1" : `NOT EXISTS (SELECT 1 FROM ${t} s WHERE s.${pk} = r.pk)`;
-  if (waits) statements.push(`DELETE FROM byob_waiting WHERE tbl = ${tableText} AND pk IN (${touched});`);
+  if (waits) statements.push(`DELETE FROM deaddrop_waiting WHERE tbl = ${tableText} AND pk IN (${touched});`);
   if (spec.parent) {
     const parentText = quoteText(spec.parent.table);
     statements.push(
-      `INSERT INTO byob_waiting (tbl, pk, parent_tbl, parent_pk)
+      `INSERT INTO deaddrop_waiting (tbl, pk, parent_tbl, parent_pk)
         SELECT ${tableText}, r.pk, ${parentText}, p.value ${live}
-        CROSS JOIN byob_cells p ON p.tbl = ${tableText} AND p.pk = r.pk AND p.col = ${quoteText(spec.parent.column)} AND p.value IS NOT NULL
-        WHERE ${notShown} AND NOT EXISTS (SELECT 1 FROM byob_cells x WHERE x.tbl = ${parentText} AND x.pk = p.value AND x.col = '${EXISTS_COLUMN}');`,
+        CROSS JOIN deaddrop_cells p ON p.tbl = ${tableText} AND p.pk = r.pk AND p.col = ${quoteText(spec.parent.column)} AND p.value IS NOT NULL
+        WHERE ${notShown} AND NOT EXISTS (SELECT 1 FROM deaddrop_cells x WHERE x.tbl = ${parentText} AND x.pk = p.value AND x.col = '${EXISTS_COLUMN}');`,
     );
   }
   if (required.length > 0 && !hooks.settleHidden) {
-    const missing = required.map((column) => `NOT EXISTS (SELECT 1 FROM byob_cells c WHERE c.tbl = ${tableText} AND c.pk = r.pk AND c.col = ${quoteText(column)})`);
-    statements.push(`INSERT OR IGNORE INTO byob_waiting (tbl, pk, parent_tbl, parent_pk)
+    const missing = required.map((column) => `NOT EXISTS (SELECT 1 FROM deaddrop_cells c WHERE c.tbl = ${tableText} AND c.pk = r.pk AND c.col = ${quoteText(column)})`);
+    statements.push(`INSERT OR IGNORE INTO deaddrop_waiting (tbl, pk, parent_tbl, parent_pk)
       SELECT ${tableText}, r.pk, '', '' ${live} WHERE ${notShown} AND (${missing.join(" OR ")});`);
   }
   // One lookup per column rather than one join: planning a join of many
   // tables costs more than running it, and SQLite allows at most 64.
   const columns = Object.entries(spec.columns);
-  const conditions = waits ? [`NOT EXISTS (SELECT 1 FROM byob_waiting q WHERE q.tbl = ${tableText} AND q.pk = r.pk)`] : [];
+  const conditions = waits ? [`NOT EXISTS (SELECT 1 FROM deaddrop_waiting q WHERE q.tbl = ${tableText} AND q.pk = r.pk)`] : [];
   const values = columns.map(([column, policy]) => {
     if (policy.kind === "counter") return counterSum(table, "r.pk", column);
-    const cell = `FROM byob_cells c WHERE c.tbl = ${tableText} AND c.pk = r.pk AND c.col = ${quoteText(column)}`;
+    const cell = `FROM deaddrop_cells c WHERE c.tbl = ${tableText} AND c.pk = r.pk AND c.col = ${quoteText(column)}`;
     const shape = shapes[column];
     if (shape?.required) conditions.push(`EXISTS (SELECT 1 ${cell})`);
     const value = `(SELECT c.value ${cell})`;
@@ -273,12 +273,12 @@ function projectTable(table: string, spec: TableSpec, shapes: Readonly<Record<st
 }
 
 /**
- * Merge the cells staged in `temp.byob_incoming`. Call inside a transaction.
+ * Merge the cells staged in `temp.deaddrop_incoming`. Call inside a transaction.
  * Returns the columns whose resolver failed, with the first error of each.
  */
 export async function mergeIncoming(db: SqlDriver, plan: MergePlan): Promise<ResolverErrors> {
-  const errors = new Map<string, ByobError>();
-  const staged = new Set((await db.all("SELECT DISTINCT tbl FROM temp.byob_incoming")).map((row) => String(row["tbl"])));
+  const errors = new Map<string, DeaddropError>();
+  const staged = new Set((await db.all("SELECT DISTINCT tbl FROM temp.deaddrop_incoming")).map((row) => String(row["tbl"])));
   await execCaptureOff(db, plan.sqlFor(staged));
   for (const [table, spec] of Object.entries(plan.schema)) {
     for (const [column, policy] of Object.entries(spec.columns)) {
@@ -290,30 +290,30 @@ export async function mergeIncoming(db: SqlDriver, plan: MergePlan): Promise<Res
   return errors;
 }
 
-export type ResolverErrors = ReadonlyMap<string, ByobError>;
+export type ResolverErrors = ReadonlyMap<string, DeaddropError>;
 
 /** Show rows waiting for a parent that is there by now: the app can create one without a merge. Call inside a transaction. */
 export async function releaseWaiting(db: SqlDriver, plan: MergePlan): Promise<ResolverErrors> {
   return projectAgain(db, plan, ARRIVED_PARENTS);
 }
 
-const RECHECKED_TABLE_SQL = `CREATE TEMP TABLE IF NOT EXISTS byob_rechecked (tbl TEXT NOT NULL, pk NOT NULL);
-  DELETE FROM temp.byob_rechecked;`;
+const RECHECKED_TABLE_SQL = `CREATE TEMP TABLE IF NOT EXISTS deaddrop_rechecked (tbl TEXT NOT NULL, pk NOT NULL);
+  DELETE FROM temp.deaddrop_rechecked;`;
 
 /** After an upgrade, which may have dropped the reason: project every waiting row again. Call inside a transaction. */
 export async function recheckWaiting(db: SqlDriver, plan: MergePlan): Promise<ResolverErrors> {
-  if ((await db.all("SELECT 1 FROM byob_waiting LIMIT 1")).length === 0) return new Map();
+  if ((await db.all("SELECT 1 FROM deaddrop_waiting LIMIT 1")).length === 0) return new Map();
   // The projection clears only the entries of tables that still have a reason to wait.
   await db.exec(`${RECHECKED_TABLE_SQL}
-    INSERT INTO temp.byob_rechecked SELECT tbl, pk FROM byob_waiting WHERE tbl IN (${Object.keys(plan.schema).map(quoteText).join(", ")});
-    DELETE FROM byob_waiting WHERE (tbl, pk) IN (SELECT tbl, pk FROM temp.byob_rechecked);`);
-  return projectAgain(db, plan, "SELECT tbl, pk FROM temp.byob_rechecked");
+    INSERT INTO temp.deaddrop_rechecked SELECT tbl, pk FROM deaddrop_waiting WHERE tbl IN (${Object.keys(plan.schema).map(quoteText).join(", ")});
+    DELETE FROM deaddrop_waiting WHERE (tbl, pk) IN (SELECT tbl, pk FROM temp.deaddrop_rechecked);`);
+  return projectAgain(db, plan, "SELECT tbl, pk FROM temp.deaddrop_rechecked");
 }
 
 export async function projectAgain(db: SqlDriver, plan: MergePlan, rows: string): Promise<ResolverErrors> {
-  await db.exec(`${INCOMING_TABLE_SQL} INSERT INTO temp.byob_incoming (tbl, pk, col, hlc, site, value)
+  await db.exec(`${INCOMING_TABLE_SQL} INSERT INTO temp.deaddrop_incoming (tbl, pk, col, hlc, site, value)
     SELECT c.tbl, c.pk, c.col, c.hlc, c.site, c.value FROM (${rows}) a
-    CROSS JOIN byob_cells c ON c.tbl = a.tbl AND c.pk = a.pk AND c.col = '${EXISTS_COLUMN}';`);
+    CROSS JOIN deaddrop_cells c ON c.tbl = a.tbl AND c.pk = a.pk AND c.col = '${EXISTS_COLUMN}';`);
   return mergeIncoming(db, plan);
 }
 
@@ -322,12 +322,12 @@ export async function parentsArrived(db: SqlDriver): Promise<boolean> {
 }
 
 /**
- * After `byob_cells` was replaced: take rows out of the app tables that a new
+ * After `deaddrop_cells` was replaced: take rows out of the app tables that a new
  * device would not show, because they are not live, or miss a required value.
  * Call inside a transaction.
  */
 export async function sweepRows(db: SqlDriver, plan: MergePlan): Promise<ResolverErrors> {
-  const cell = (table: string, pk: string, column: string) => `EXISTS (SELECT 1 FROM byob_cells c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${pk} AND c.col = ${quoteText(column)}`;
+  const cell = (table: string, pk: string, column: string) => `EXISTS (SELECT 1 FROM deaddrop_cells c WHERE c.tbl = ${quoteText(table)} AND c.pk = ${pk} AND c.col = ${quoteText(column)}`;
   const tables = Object.entries(plan.schema).map(([table, spec]) => {
     const pk = `${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)}`;
     const required = Object.keys(spec.columns).filter((column) => plan.shapes[table]?.[column]?.required);
@@ -338,21 +338,21 @@ export async function sweepRows(db: SqlDriver, plan: MergePlan): Promise<Resolve
     ...CAPTURE_OFF,
     RECHECKED_TABLE_SQL,
     ...tables.flatMap(({ table, pk, live, incomplete }) => [
-      `INSERT INTO temp.byob_rechecked SELECT ${quoteText(table)}, ${pk} FROM ${quoteIdentifier(table)} WHERE ${live} AND (${incomplete});`,
+      `INSERT INTO temp.deaddrop_rechecked SELECT ${quoteText(table)}, ${pk} FROM ${quoteIdentifier(table)} WHERE ${live} AND (${incomplete});`,
       `DELETE FROM ${quoteIdentifier(table)} WHERE NOT ${live} OR ${incomplete};`,
     ]),
     ...CAPTURE_ON,
   ].join("\n"));
   // Now that they are not shown, this makes them wait.
-  return projectAgain(db, plan, "SELECT tbl, pk FROM temp.byob_rechecked");
+  return projectAgain(db, plan, "SELECT tbl, pk FROM temp.deaddrop_rechecked");
 }
 
 async function execCaptureOff(db: SqlDriver, sql: string): Promise<void> {
   try {
     await db.exec(sql);
   } catch (error) {
-    if (error instanceof Error && error.message.includes("byob_no_echo")) {
-      throw new ByobError("BYOB_INVARIANT", "Applying incoming changes recorded new local changes");
+    if (error instanceof Error && error.message.includes("deaddrop_no_echo")) {
+      throw new DeaddropError("DEADDROP_INVARIANT", "Applying incoming changes recorded new local changes");
     }
     throw error;
   }
@@ -366,16 +366,16 @@ async function execCaptureOff(db: SqlDriver, sql: string): Promise<void> {
  * fails must not stop the sync: the newest value then stays, and the first
  * error is returned.
  */
-async function resolveColumn(db: SqlDriver, table: string, spec: TableSpec, column: string, resolve: Resolver): Promise<ByobError | undefined> {
+async function resolveColumn(db: SqlDriver, table: string, spec: TableSpec, column: string, resolve: Resolver): Promise<DeaddropError | undefined> {
   const rows = await db.all(`SELECT w.pk, w.hlc AS newest_hlc, w.site AS newest_site, w.value AS newest, x.hlc, x.site, x.value
-    FROM temp.byob_touched t
-    CROSS JOIN byob_cells w ON w.tbl = t.tbl AND w.pk = t.pk AND w.col = ${quoteText(column)}
-    CROSS JOIN byob_cells r ON ${runOf("r", "w", column)}
-    CROSS JOIN byob_cells x ON x.tbl = t.tbl AND x.pk = t.pk AND ${isVersionOf("x.col", column)}
+    FROM temp.deaddrop_touched t
+    CROSS JOIN deaddrop_cells w ON w.tbl = t.tbl AND w.pk = t.pk AND w.col = ${quoteText(column)}
+    CROSS JOIN deaddrop_cells r ON ${runOf("r", "w", column)}
+    CROSS JOIN deaddrop_cells x ON x.tbl = t.tbl AND x.pk = t.pk AND ${isVersionOf("x.col", column)}
     WHERE t.tbl = ${quoteText(table)} AND x.value IS NOT NULL AND x.col <> ${versionColumn(column, "r.value", "w.site")}
     ORDER BY t.pk, x.hlc, x.site`);
   if (rows.length === 0) return undefined;
-  let failure: ByobError | undefined;
+  let failure: DeaddropError | undefined;
   const groups = new Map<string, SqlRow[]>();
   for (const row of rows) {
     const key = `${typeof row["pk"]}:${String(row["pk"])}`;
@@ -383,8 +383,8 @@ async function resolveColumn(db: SqlDriver, table: string, spec: TableSpec, colu
     if (group) group.push(row);
     else groups.set(key, [row]);
   }
-  await db.exec(`CREATE TEMP TABLE IF NOT EXISTS byob_resolved (pk NOT NULL, hlc INTEGER NOT NULL, site TEXT NOT NULL, value);
-    DELETE FROM temp.byob_resolved;`);
+  await db.exec(`CREATE TEMP TABLE IF NOT EXISTS deaddrop_resolved (pk NOT NULL, hlc INTEGER NOT NULL, site TEXT NOT NULL, value);
+    DELETE FROM temp.deaddrop_resolved;`);
   for (const group of groups.values()) {
     const first = group[0]!;
     const candidates = group.map((row) => candidate(row["value"]!, row["hlc"], row["site"]));
@@ -398,9 +398,9 @@ async function resolveColumn(db: SqlDriver, table: string, spec: TableSpec, colu
         return winner;
       });
     } catch (error) {
-      failure ??= new ByobError("BYOB_RESOLVER", `The resolver of ${table}.${column} failed: ${error instanceof Error ? error.message : String(error)}`);
+      failure ??= new DeaddropError("DEADDROP_RESOLVER", `The resolver of ${table}.${column} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-    await db.run("INSERT INTO temp.byob_resolved (pk, hlc, site, value) VALUES (?, ?, ?, ?)",
+    await db.run("INSERT INTO temp.deaddrop_resolved (pk, hlc, site, value) VALUES (?, ?, ?, ?)",
       [first["pk"]!, first["newest_hlc"]!, first["newest_site"]!, chosen.value]);
   }
   // The app may have written since the rows were read. Its write replaced the
@@ -409,7 +409,7 @@ async function resolveColumn(db: SqlDriver, table: string, spec: TableSpec, colu
   await execCaptureOff(db, [
     ...CAPTURE_OFF,
     `UPDATE ${quoteIdentifier(table)} SET ${name} = v.value
-      FROM temp.byob_resolved v CROSS JOIN byob_cells w ON w.tbl = ${quoteText(table)} AND w.pk = v.pk AND w.col = ${quoteText(column)} AND w.hlc = v.hlc AND w.site = v.site
+      FROM temp.deaddrop_resolved v CROSS JOIN deaddrop_cells w ON w.tbl = ${quoteText(table)} AND w.pk = v.pk AND w.col = ${quoteText(column)} AND w.hlc = v.hlc AND w.site = v.site
       WHERE ${quoteIdentifier(table)}.${quoteIdentifier(spec.pk)} = v.pk;`,
     ...CAPTURE_ON,
   ].join("\n"));

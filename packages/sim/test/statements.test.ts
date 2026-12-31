@@ -2,7 +2,7 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { counter, custom, lww, type Schema } from "@byob-sync/core";
+import { counter, custom, lww, type Schema } from "@deaddrop/core";
 import { memoryStore, openDevice, settle } from "./devices.ts";
 
 const SCHEMA: Schema = {
@@ -62,15 +62,15 @@ describe("a row without a primary key", () => {
         const a = await openDevice(store, SCHEMA, "", {}, database);
         a.at(1, "INSERT INTO notes (id, title) VALUES ('x', 'old'), ('y', 'old')");
         await settle(a, b);
-        const guard = /SELECT RAISE\(ABORT, 'byob-sync: a synced row needs a primary key'\)[^;]*;/;
-        const { sql } = database.prepare("SELECT sql FROM sqlite_master WHERE name = 'byob_notes_ai'").get() as { sql: string };
+        const guard = /SELECT RAISE\(ABORT, 'deaddrop: a synced row needs a primary key'\)[^;]*;/;
+        const { sql } = database.prepare("SELECT sql FROM sqlite_master WHERE name = 'deaddrop_notes_ai'").get() as { sql: string };
         expect(sql).toMatch(guard);
-        database.exec(`DROP TRIGGER byob_notes_ai; ${sql.replace(guard, "")}`);
+        database.exec(`DROP TRIGGER deaddrop_notes_ai; ${sql.replace(guard, "")}`);
       }
       database.exec("INSERT OR IGNORE INTO notes (title) VALUES ('kept'), ('dropped')");
 
       const error: unknown = await openDevice(store, SCHEMA, "", {}, database).catch((reason: unknown) => reason);
-      expect(error).toMatchObject({ code: "BYOB_SCHEMA", message: expect.stringContaining("Table notes has 2 rows without a primary key (id is NULL)") as string });
+      expect(error).toMatchObject({ code: "DEADDROP_SCHEMA", message: expect.stringContaining("Table notes has 2 rows without a primary key (id is NULL)") as string });
       const [off = "", on = ""] = [...(error as Error).message.matchAll(/"(UPDATE [^"]*;)"/g)].map((match) => match[1]!);
       expect(off === "").toBe(before === "the table was first synced");
       database.exec(`BEGIN; ${off} UPDATE notes SET id = 'k' WHERE title = 'kept'; DELETE FROM notes WHERE id IS NULL; ${on} COMMIT`);
@@ -92,7 +92,7 @@ describe("a row without a primary key", () => {
     const [a, b] = [await openDevice(store, SCHEMA, DDL, {}, database), await openDevice(store, SCHEMA, DDL)];
     a.at(1, "INSERT INTO notes (id, title) VALUES ('x', 'old')");
     await settle(a, b);
-    database.exec("UPDATE byob_site SET capture = 0; INSERT INTO notes (title) VALUES ('kept'); UPDATE byob_site SET capture = 1");
+    database.exec("UPDATE deaddrop_site SET capture = 0; INSERT INTO notes (title) VALUES ('kept'); UPDATE deaddrop_site SET capture = 1");
     return { store, database, b };
   }
   const messageOf = (opening: Promise<unknown>) => opening.then(() => "", (error: unknown) => (error as Error).message);
@@ -101,10 +101,10 @@ describe("a row without a primary key", () => {
     const { store, database } = await withKeyless();
     const warning = "Change nothing else in this table until openSync succeeds, as that would not sync";
     expect(await messageOf(openDevice(store, SCHEMA, "", {}, database))).not.toContain(warning);
-    database.exec("DROP TRIGGER byob_notes_ai; DROP TRIGGER byob_notes_au; DROP TRIGGER byob_notes_ad");
+    database.exec("DROP TRIGGER deaddrop_notes_ai; DROP TRIGGER deaddrop_notes_au; DROP TRIGGER deaddrop_notes_ad");
     const message = await messageOf(openDevice(store, SCHEMA, "", {}, database));
     expect(message).toContain(warning);
-    expect(message).not.toContain("UPDATE byob_site");
+    expect(message).not.toContain("UPDATE deaddrop_site");
   });
 
   it("can be repaired as the error says after its table was renamed", async () => {

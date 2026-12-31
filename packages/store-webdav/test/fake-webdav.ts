@@ -1,6 +1,6 @@
 /**
  * A small in-process WebDAV server for tests, on 127.0.0.1 only. It behaves
- * like the strict servers byob-sync must cope with: PUT into a missing
+ * like the strict servers deaddrop must cope with: PUT into a missing
  * folder answers 409, MKCOL creates one folder level at a time, PROPFIND
  * refuses `Depth: infinity`, and every request needs Basic auth.
  *
